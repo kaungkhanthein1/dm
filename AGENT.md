@@ -90,6 +90,14 @@ controls it through a Telegram bot. Tenant brand knowledge lives in
     and only reports progress it can prove; a short `webSnippet.body` gets
     its own `repairBody()` call, because re-emitting the whole package to fix
     one field makes the model compress that field.
+21. **"Latest row" needs a tiebreak, and failure alerts must be state-based.**
+    Tier A writes several rows per sweep, often inside the same millisecond;
+    ordering only by `createdAt DESC` can return the *older* row, which made
+    a watch re-report a change that never happened. Every "latest snapshot /
+    check / run" query ends with `sql\`rowid DESC\``. Alerts likewise fire on
+    a *transition*: `shouldNotifyFailure(prev, cur)` notifies when a task
+    moves into failure and stays quiet while it keeps failing, otherwise one
+    dead endpoint pings you every single day.
 20. **The dashboard is off until a password is set, and `/` is a contract.**
     With `DASHBOARD_PASSWORD` empty (or under 8 chars) `/` must keep
     returning the plain JSON health body — Elastic Beanstalk's health check
@@ -114,11 +122,12 @@ controls it through a Telegram bot. Tenant brand knowledge lives in
 ## Verifying changes
 
 ```bash
-npm test                # typecheck + smoke + pipeline + render + web (must pass)
+npm test                # typecheck + smoke + pipeline + render + web + intel
 npm run smoke           # offline: tenants, DB, scorers, formatters
 npm run test:pipeline   # full pipeline vs mock LLM: research, create, job states
 npm run test:render     # PNG dimensions, Chromium cleanup, approval + publishers
 npm run test:web        # dashboard auth gate, routes, escaping, traversal guard
+npm run test:intel      # Tier A: page diffing, rank maths, scheduler sweep
 npm run quality         # LIVE: research → content vs the real LLM (uses .env)
 npm run route           # LIVE: free-text intent routing vs the real LLM
 npm run dev             # only with real .env keys
@@ -160,6 +169,19 @@ LLM so the whole draft → repair → editor chain is asserted offline.
   else gets a short reply; deterministic fast paths for obvious shapes),
   JSON-LD moved to `/jsonld <jobId>`, and design headlines are clamped at a
   sentence/clause boundary instead of mid-phrase. Verify with `npm run route`.
+- **Web dashboard (done)**: password-gated, read-only server-rendered views
+  over the data the bot already writes — `/`, `/jobs`, `/research`, `/intel`,
+  `/assets` for PNGs. Stateless HMAC session, constant-time password check,
+  login throttle, everything escaped, assets confined to `OUTPUT_DIR`.
+  Disabled unless `DASHBOARD_PASSWORD` is set, and `/` keeps returning the
+  plain JSON health body Elastic Beanstalk checks. Verify with
+  `npm run test:web`.
+- **Tier A intelligence (done)**: `tenants/<slug>/intelligence.yaml` switches
+  on competitor page watching (fetch → text → hash → diff → LLM one-liner),
+  rank tracking on the tenant's own keywords, and a daily digest queued as a
+  normal research job. `src/intel/scheduler.ts` runs due tasks every 15 min,
+  one at a time, alerting only on real movement and on failure *transitions*.
+  Verify with `npm run test:intel`; discover rivals with `npm run discover`.
 - **Next**: publish scheduling, more channel APIs (X/Threads).
 
 Jobs in `awaiting_approval` are waiting on the inline buttons; the state

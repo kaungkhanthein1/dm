@@ -64,6 +64,7 @@ const NAV = [
   ["/", "Overview"],
   ["/jobs", "Jobs"],
   ["/research", "Research"],
+  ["/intel", "Intel"],
 ] as const;
 
 export function layout(title: string, body: string, active = ""): string {
@@ -645,4 +646,151 @@ export function researchDetailPage(
      )}</div></details>`,
     "/research"
   );
+}
+
+// ── Tier A intelligence ──────────────────────────────────────────────────
+export interface IntelRank {
+  keyword: string;
+  position: number | null;
+  previous: number | null;
+  delta: number | null;
+  entered: boolean;
+  left: boolean;
+  checkedAt: number;
+  top: Array<{ title: string; url: string }>;
+}
+
+export interface IntelCompetitor {
+  name: string;
+  url: string;
+  status: string;
+  summary: string | null;
+  error: string | null;
+  textLength: number;
+  createdAt: number;
+}
+
+export interface IntelView {
+  tenantSlug: string;
+  site: string;
+  scheduleNote: string;
+  ranks: IntelRank[];
+  competitors: IntelCompetitor[];
+  changes: Array<{ name: string; summary: string | null; createdAt: number }>;
+  runs: Array<{
+    kind: string;
+    status: string;
+    detail: string;
+    alerts: number;
+    error: string | null;
+    startedAt: number;
+  }>;
+}
+
+function rankCell(r: IntelRank): string {
+  if (r.entered) return `<span class="chip" style="color:#4ADE80;border-color:#4ADE8040;background:#4ADE8014">#${r.position ?? "?"} new</span>`;
+  if (r.left) return `<span class="chip" style="color:#F87171;border-color:#F8717140;background:#F8717114">left top 10</span>`;
+  if (r.position === null) return `<span class="muted">not in top 10</span>`;
+  const move =
+    r.delta === null
+      ? `<span class="muted">—</span>`
+      : r.delta > 0
+        ? `<span style="color:#4ADE80">▲ ${r.delta}</span>`
+        : `<span style="color:#FBBF24">▼ ${Math.abs(r.delta)}</span>`;
+  return `<strong>#${r.position}</strong> <span class="muted" style="font-size:12px">was #${
+    r.previous ?? "—"
+  }</span> ${move}`;
+}
+
+export function intelPage(views: IntelView[]): string {
+  if (!views.length) {
+    return layout(
+      "Intel",
+      `<h1>Tier A intelligence</h1>
+       <p class="sub">Competitor watch, rank tracking and the daily market digest.</p>
+       <div class="empty">No tenant has an <span class="mono">intelligence.yaml</span> yet.<br>
+       Add <span class="mono">tenants/&lt;slug&gt;/intelligence.yaml</span> to switch monitoring on.</div>`,
+      "/intel"
+    );
+  }
+
+  const blocks = views.map((v) => {
+    const rankRows = v.ranks.length
+      ? v.ranks
+          .map(
+            (r) => `<tr>
+          <td>${esc(r.keyword)}</td>
+          <td>${rankCell(r)}</td>
+          <td class="muted" style="white-space:nowrap">${fmtDate(r.checkedAt)}</td>
+          <td>${
+            r.top.length
+              ? `<details><summary class="muted">${r.top.length} ranked above</summary><ul>${r.top
+                  .map((t) => `<li>${safeLink(t.url, t.title)}</li>`)
+                  .join("")}</ul></details>`
+              : `<span class="muted">—</span>`
+          }</td>
+        </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="4" class="muted">No rank checks yet — first sweep runs a minute after boot.</td></tr>`;
+
+    const compRows = v.competitors.length
+      ? v.competitors
+          .map(
+            (c) => `<tr>
+          <td><strong>${esc(c.name)}</strong><div class="mono">${safeLink(c.url)}</div></td>
+          <td>${chip(c.status)}${
+            c.status === "error"
+              ? `<div class="mono" style="color:#F87171;margin-top:5px">${esc(c.error ?? "")}</div>`
+              : `<div class="muted" style="font-size:12px;margin-top:5px">${c.textLength.toLocaleString()} chars</div>`
+          }</td>
+          <td>${esc(c.summary ?? (c.status === "ok" ? "no change since last check" : ""))}</td>
+          <td class="muted" style="white-space:nowrap">${fmtDate(c.createdAt)}</td>
+        </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="4" class="muted">No competitors configured.</td></tr>`;
+
+    const changeRows = v.changes.length
+      ? v.changes
+          .map(
+            (c) => `<li><strong>${esc(c.name)}</strong> — ${esc(c.summary ?? "content changed")}
+            <span class="muted" style="font-size:12px">· ${fmtDate(c.createdAt)}</span></li>`
+          )
+          .join("")
+      : `<li class="muted">No changes detected yet.</li>`;
+
+    const runRows = v.runs.length
+      ? v.runs
+          .map(
+            (r) => `<tr>
+          <td>${esc(r.kind)}</td>
+          <td>${chip(r.status)}</td>
+          <td>${esc(r.detail)}</td>
+          <td class="muted" style="white-space:nowrap">${fmtDate(r.startedAt)}</td>
+        </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="4" class="muted">No runs recorded yet.</td></tr>`;
+
+    return `<h1 style="margin-top:8px">${esc(v.tenantSlug)} · Tier A</h1>
+      <p class="sub">${safeLink(v.site)} · ${esc(v.scheduleNote)}</p>
+
+      <h2>Rank tracking</h2>
+      <table><thead><tr><th>Keyword</th><th>Position</th><th>Checked</th><th>Above us</th></tr></thead>
+      <tbody>${rankRows}</tbody></table>
+
+      <h2>Competitor watch</h2>
+      <table><thead><tr><th>Site</th><th>Status</th><th>Last change</th><th>When</th></tr></thead>
+      <tbody>${compRows}</tbody></table>
+
+      <h2>Change log</h2>
+      <div class="card"><ul style="margin:0">${changeRows}</ul></div>
+
+      <h2>Scheduler runs</h2>
+      <table><thead><tr><th>Task</th><th>Status</th><th>Detail</th><th>Started</th></tr></thead>
+      <tbody>${runRows}</tbody></table>`;
+  });
+
+  return layout("Intel", blocks.join('<hr style="border:none;border-top:1px solid var(--line);margin:34px 0">'), "/intel");
 }

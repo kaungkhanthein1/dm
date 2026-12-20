@@ -255,13 +255,25 @@ async function run(): Promise<void> {
 
     // 8. Research views.
     const researchList = await get("/research", cookie);
-    check("/research lists briefs", researchList.status === 200 && (await researchList.text()).includes("design sprint pricing"));
-    const byBrief = await get(`/research/${BRIEF_ID}`, cookie);
+    check("/research lists briefs", researchList.status === 200 && (await researchList.text()).includes("design sprint pricing"));    const byBrief = await get(`/research/${BRIEF_ID}`, cookie);
     const briefBody = await byBrief.text();
     check("brief detail shows pain points", briefBody.includes("Unclear deliverables"));
     check("brief detail links sources", briefBody.includes("https://example.com/pricing"));
     const byJob = await get(`/research/${RESEARCH_JOB}`, cookie);
     check("brief reachable by job id", byJob.status === 200 && (await byJob.text()).includes("Unclear deliverables"));
+
+    const intel = await get("/intel", cookie);
+    const intelBody = await intel.text();
+    check(
+      "/intel renders for a tenant with no monitoring",
+      intel.status === 200 && intelBody.includes("Tier A intelligence"),
+      `status ${intel.status}`
+    );
+    const anonIntel = await get("/intel");
+    check(
+      "/intel without a session → login, not data",
+      (await anonIntel.text()).includes("Password")
+    );
 
     // 9. Assets: served inside OUTPUT_ROOT, blocked outside it.
     const png = await get(`/assets/${assetRel.split("\\").join("/")}`, cookie);

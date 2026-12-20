@@ -3,8 +3,18 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { extname, join, relative, resolve, sep } from "node:path";
 import { and, desc, eq, or, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
-import { approvals, jobs, publications, researchBriefs } from "../db/schema.js";
+import {
+  approvals,
+  competitorSnapshots,
+  intelRuns,
+  jobs,
+  publications,
+  rankChecks,
+  researchBriefs,
+} from "../db/schema.js";
 import { OUTPUT_ROOT } from "../render/renderer.js";
+import { listTenants } from "../tenants/loader.js";
+import { loadIntelligence } from "../intel/config.js";
 import {
   checkPassword,
   clearCookie,
@@ -15,12 +25,14 @@ import {
 } from "./auth.js";
 import {
   esc,
+  intelPage,
   jobPage,
   jobsPage,
   loginPage,
   overviewPage,
   researchDetailPage,
   researchListPage,
+  type IntelView,
 } from "./html.js";
 
 const MIME: Record<string, string> = {
@@ -320,6 +332,125 @@ async function researchDetail(id: string): Promise<string | null> {
 
 export type SystemInfo = () => Record<string, unknown>;
 
+/** Latest Tier A state per tenant — read-only over the intel tables. */
+async function intelPageHtml(): Promise<string> {
+  const views: IntelView[] = [];
+
+  for (const slug of listTenants()) {
+    let cfg: ReturnType<typeof loadIntelligence> = null;
+    try {
+      cfg = loadIntelligence(slug);
+    } catch (err) {
+      console.warn(`[web] ${slug} intelligence config invalid:`, err);
+    }
+
+    const [snaps, checks, runs] = await Promise.all([
+      db
+        .select()
+        .from(competitorSnapshots)
+        .where(eq(competitorSnapshots.tenantSlug, slug))
+        .orderBy(desc(competitorSnapshots.createdAt), sql`rowid DESC`)
+        .limit(300),
+      db
+        .select()
+        .from(rankChecks)
+        .where(eq(rankChecks.tenantSlug, slug))
+        .orderBy(desc(rankChecks.createdAt), sql`rowid DESC`)
+        .limit(600),
+      db
+        .select()
+        .from(intelRuns)
+        .where(eq(intelRuns.tenantSlug, slug))
+        .orderBy(desc(intelRuns.startedAt), sql`rowid DESC`)
+        .limit(12),
+    ]);
+
+    // A tenant with neither config nor history is simply not monitored.
+    if (!cfg && !snaps.length && !checks.length && !runs.length) continue;
+
+    // Newest snapshot per URL = current state of each competitor.
+    const latestByUrl = new Map<string, (typeof snaps)[number]>();
+    for (const s of snaps) if (!latestByUrl.has(s.url)) latestByUrl.set(s.url, s);
+
+    // Two newest checks per keyword = current position and the one before it.
+    const byKeyword = new Map<string, Array<(typeof checks)[number]>>();
+    for (const c of checks) {
+      const arr = byKeyword.get(c.keyword) ?? [];
+      if (arr.length < 2) arr.push(c);
+      byKeyword.set(c.keyword, arr);
+    }
+
+    const ranks = [...byKeyword.entries()].map(([keyword, arr]) => {
+      const cur = arr[0]!;
+      const prev = arr[1];
+      const position = cur.position;
+      const previous = prev?.position ?? null;
+      const hasPrev = Boolean(prev);
+      const delta =
+        hasPrev && previous !== null && position !== null && previous !== position
+          ? previous - position
+          : null;
+      let top: Array<{ title: string; url: string }> = [];
+      try {
+        top = JSON.parse(cur.resultsJson ?? "[]") as typeof top;
+      } catch {
+        top = [];
+      }
+      return {
+        keyword,
+        position,
+        previous,
+        delta,
+        entered: hasPrev && previous === null && position !== null,
+        left: hasPrev && previous !== null && position === null,
+        checkedAt: cur.createdAt.getTime(),
+        top,
+      };
+    });
+    ranks.sort((a, b) => {
+      if (a.position === null) return b.position === null ? 0 : 1;
+      if (b.position === null) return -1;
+      return a.position - b.position;
+    });
+
+    views.push({
+      tenantSlug: slug,
+      site: cfg?.site ?? "",
+      scheduleNote: cfg
+        ? `competitors every ${cfg.schedule.competitorsHours}h · ranks every ${cfg.schedule.ranksHours}h · digest every ${cfg.schedule.digestHours}h`
+        : "intelligence.yaml missing — showing recorded data only",
+      ranks,
+      competitors: [...latestByUrl.values()].map((s) => ({
+        name: s.name,
+        url: s.url,
+        status: s.status,
+        summary: s.summary,
+        error: s.error,
+        textLength: s.textLength,
+        createdAt: s.createdAt.getTime(),
+      })),
+      changes: snaps
+        .filter((s) => s.changed)
+        .slice(0, 10)
+        .map((s) => ({
+          name: s.name,
+          summary: s.summary,
+          createdAt: s.createdAt.getTime(),
+        })),
+      runs: runs.map((r) => ({
+        kind: r.kind,
+        status: r.status,
+        detail: r.detail ?? "",
+        alerts: r.alerts,
+        error: r.error,
+        startedAt: r.startedAt.getTime(),
+      })),
+    });
+  }
+
+  return intelPage(views);
+}
+
 /**
  * One handler for the whole box: Elastic Beanstalk's health check, the
  * dashboard, and the rendered PNGs. `/health` keeps returning the JSON
@@ -406,6 +537,10 @@ export function createHandler(getSystem: SystemInfo) {
         return page
           ? html(res, 200, page)
           : html(res, 404, `<h1>Brief not found</h1><p><a href="/research">← Back</a></p>`);
+      }
+
+      if (path === "/intel" && req.method === "GET") {
+        return html(res, 200, await intelPageHtml());
       }
 
       html(res, 404, `<h1>Not found</h1><p><a href="/">← Overview</a></p>`);

@@ -1,0 +1,40 @@
+# Tier A — internal intelligence for Co-define. Read-only monitoring:
+# competitor page diffs, rank tracking on the real keywords, daily digest.
+# Not a product feature; tuned to this tenant only.
+
+enabled: true
+site: https://co-define.vercel.app
+
+# Sites fetched once a day; a content change becomes a Telegram alert.
+# Keep this list small — every entry is a fetch + an LLM diff summary.
+competitors:
+  - name: LowCode Agency
+    url: https://www.lowcode.agency/
+  - name: Monterail
+    url: https://monterail.com/
+  - name: Artkai
+    url: https://artkai.io/
+
+# Where you stand for the money keywords. Defaults to seo-aeo.yaml
+# primaryKeywords when omitted.
+rankKeywords:
+  - custom software agency
+  - mobile app development agency
+  - ui ux design agency
+  - pos system development
+  - web development company
+
+digest:
+  enabled: true
+  topic: >
+    Weekly market digest for a software & product agency selling custom
+    software, mobile apps, POS systems and UI/UX design to startups and
+    growing businesses. Cover what changed in buyer demand, pricing
+    conversations, notable competitor moves, and tooling or platform
+    shifts a founder would care about — with angles we could publish this
+    week.
+
+schedule:
+  competitorsHours: 24
+  ranksHours: 24
+  digestHours: 24

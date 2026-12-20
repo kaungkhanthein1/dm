@@ -12,9 +12,12 @@
     "test:pipeline": "tsx scripts/pipeline-test.ts",
     "test:render": "tsx scripts/render-test.ts",
     "test:web": "tsx scripts/web-test.ts",
+    "test:intel": "tsx scripts/intel-test.ts",
+    "intel:check": "tsx scripts/intel-live.ts",
     "quality": "tsx scripts/quality-live.ts",
     "route": "tsx scripts/route-live.ts",
-    "test": "npm run typecheck && npm run smoke && npm run test:pipeline && npm run test:render && npm run test:web",
+    "discover": "tsx scripts/competitor-discovery.ts",
+    "test": "npm run typecheck && npm run smoke && npm run test:pipeline && npm run test:render && npm run test:web && npm run test:intel",
     "typecheck": "tsc --noEmit && tsc --noEmit --strict --target es2022 --module nodenext --moduleResolution nodenext --skipLibCheck scripts/*.ts"
   },
   "dependencies": {

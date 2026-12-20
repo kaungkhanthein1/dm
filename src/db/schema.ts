@@ -17,6 +17,13 @@ export type JobStatus = (typeof jobStatus)[number];
 export const jobType = ["research", "create"] as const;
 export type JobType = (typeof jobType)[number];
 
+/** Tier A: scheduled intelligence runs (competitor watch, ranks, digest). */
+export const intelKind = ["competitors", "ranks", "digest"] as const;
+export type IntelKind = (typeof intelKind)[number];
+
+export const intelStatus = ["ok", "error"] as const;
+export type IntelStatus = (typeof intelStatus)[number];
+
 export const tenants = sqliteTable("tenants", {
   slug: text("slug").primaryKey(),
   name: text("name").notNull(),
@@ -81,3 +88,52 @@ export type Job = typeof jobs.$inferSelect;
 export type Approval = typeof approvals.$inferSelect;
 export type ResearchBriefRow = typeof researchBriefs.$inferSelect;
 export type Publication = typeof publications.$inferSelect;
+
+export const intelRuns = sqliteTable("intel_runs", {
+  id: text("id").primaryKey(),
+  tenantSlug: text("tenant_slug")
+    .notNull()
+    .references(() => tenants.slug),
+  kind: text("kind", { enum: intelKind }).notNull(),
+  status: text("status", { enum: intelStatus }).notNull(),
+  detail: text("detail"),
+  alerts: integer("alerts").notNull().default(0),
+  error: text("error"),
+  startedAt: integer("started_at", { mode: "timestamp_ms" }).notNull(),
+  finishedAt: integer("finished_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+export const competitorSnapshots = sqliteTable("competitor_snapshots", {
+  id: text("id").primaryKey(),
+  tenantSlug: text("tenant_slug")
+    .notNull()
+    .references(() => tenants.slug),
+  name: text("name").notNull(),
+  url: text("url").notNull(),
+  hash: text("hash").notNull(),
+  /** Extracted page text (capped) — kept so the next run can diff for real. */
+  pageText: text("page_text"),
+  textLength: integer("text_length").notNull(),
+  changed: integer("changed", { mode: "boolean" }).notNull().default(false),
+  summary: text("summary"),
+  status: text("status", { enum: intelStatus }).notNull(),
+  error: text("error"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+export const rankChecks = sqliteTable("rank_checks", {
+  id: text("id").primaryKey(),
+  tenantSlug: text("tenant_slug")
+    .notNull()
+    .references(() => tenants.slug),
+  keyword: text("keyword").notNull(),
+  /** 1-based position of the tenant's own site, null = not in the top N. */
+  position: integer("position"),
+  /** Top results as JSON [{title,url}] — who is above you right now. */
+  resultsJson: text("results_json"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+export type IntelRun = typeof intelRuns.$inferSelect;
+export type CompetitorSnapshot = typeof competitorSnapshots.$inferSelect;
+export type RankCheck = typeof rankChecks.$inferSelect;

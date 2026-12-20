@@ -61,6 +61,45 @@ const OTHER_DDL = `
 
     CREATE INDEX IF NOT EXISTS idx_jobs_status  ON jobs(status);
     CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS intel_runs (
+      id           TEXT PRIMARY KEY,
+      tenant_slug  TEXT NOT NULL REFERENCES tenants(slug),
+      kind         TEXT NOT NULL CHECK (kind IN ('competitors','ranks','digest')),
+      status       TEXT NOT NULL CHECK (status IN ('ok','error')),
+      detail       TEXT,
+      alerts       INTEGER NOT NULL DEFAULT 0,
+      error        TEXT,
+      started_at   INTEGER NOT NULL,
+      finished_at  INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_intel_runs_kind ON intel_runs(tenant_slug, kind, started_at DESC);
+
+    CREATE TABLE IF NOT EXISTS competitor_snapshots (
+      id           TEXT PRIMARY KEY,
+      tenant_slug  TEXT NOT NULL REFERENCES tenants(slug),
+      name         TEXT NOT NULL,
+      url          TEXT NOT NULL,
+      hash         TEXT NOT NULL,
+      page_text    TEXT,
+      text_length  INTEGER NOT NULL,
+      changed      INTEGER NOT NULL DEFAULT 0,
+      summary      TEXT,
+      status       TEXT NOT NULL CHECK (status IN ('ok','error')),
+      error        TEXT,
+      created_at   INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_snapshots_url ON competitor_snapshots(tenant_slug, url, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS rank_checks (
+      id           TEXT PRIMARY KEY,
+      tenant_slug  TEXT NOT NULL REFERENCES tenants(slug),
+      keyword      TEXT NOT NULL,
+      position     INTEGER,
+      results_json TEXT,
+      created_at   INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_rank_checks_kw ON rank_checks(tenant_slug, keyword, created_at DESC);
 `;
 
 /** Rebuild `jobs` when its status CHECK predates a newer status value. */

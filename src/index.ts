@@ -21,9 +21,11 @@ import { chromium } from "playwright";
  * Must run before any socket is opened.
  */
 setDefaultAutoSelectFamily(false);
-import { env } from "./config.js";
-import { syncTenants } from "./jobs/runner.js";
+import { env, ADMIN_CHAT_ID } from "./config.js";
+import { enqueue, syncTenants } from "./jobs/runner.js";
 import { createBot } from "./telegram/bot.js";
+import { splitMessage } from "./telegram/format.js";
+import { startScheduler } from "./intel/scheduler.js";
 import { listTenants, loadTenant, defaultTenantSlug } from "./tenants/loader.js";
 import { searchEnabled } from "./research/search.js";
 import { createHandler } from "./web/server.js";
@@ -353,6 +355,19 @@ async function main(): Promise<void> {
       console.error("   Check TELEGRAM_BOT_TOKEN in .env (get a fresh token from @BotFather).");
       process.exit(1);
     });
+
+  // Tier A: competitor watch, rank tracking and the daily digest. Alerts go
+  // to the same admin chat the bot uses; the digest is queued as a normal
+  // research job so it is delivered and stored like any other brief.
+  startScheduler({
+    notify: async (text: string) => {
+      for (const chunk of splitMessage(text)) {
+        await bot.api.sendMessage(Number(ADMIN_CHAT_ID), chunk);
+      }
+    },
+    runDigest: (tenantSlug, prompt) => enqueue(tenantSlug, "research", prompt, { source: "schedule" }),
+    log: (message) => console.log(message),
+  });
 
   const shutdown = (): void => {
     console.log("\nShutting down…");

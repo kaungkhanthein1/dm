@@ -311,6 +311,44 @@ served before sign-in, every database/LLM value is HTML-escaped (captions
 are model output), assets cannot escape `OUTPUT_DIR`, and the EB health
 contract holds with the dashboard disabled.
 
+## Tier A intelligence
+
+Internal, read-only monitoring tuned to Co-define. Config lives in
+`tenants/<slug>/intelligence.yaml` — a tenant without that file simply has
+no monitoring, so the file is the switch.
+
+```yaml
+enabled: true
+site: https://co-define.vercel.app
+competitors:            # fetched daily; a copy change becomes an alert
+  - { name: Monterail, url: https://monterail.com/ }
+rankKeywords: [...]     # omitted → seo-aeo.yaml primaryKeywords
+digest: { enabled: true, topic: "…" }
+schedule: { competitorsHours: 24, ranksHours: 24, digestHours: 24 }
+```
+
+| Task | What it does | Alert |
+|---|---|---|
+| `competitors` | fetch → strip tags → hash → diff against stored text | one message per site that actually changed, with an LLM one-liner |
+| `ranks` | live search per keyword, position of your own domain | only on movement (▲/▼, entered, left top 10) |
+| `digest` | queues a normal `research` job on the existing pipeline | delivered by the usual job handlers |
+
+Design notes: a snapshot is only stored when it says something new (first
+baseline, a real change, or a status flip), identical failures are not
+repeated daily, and a task that starts failing notifies **once** — silence
+after that until it recovers, so a dead API can't spam the chat. All three
+share the LLM/search quota with the bot, so the sweep runs tasks one at a
+time every 15 minutes and checks cadence from the last recorded run.
+
+```bash
+npm run discover        # live search → which domains rank for your keywords
+npm run test:intel      # offline: extraction, diffing, rank maths, sweep
+```
+
+Dashboard: **`/intel`** — current rank per keyword with the sites above
+you, competitor status and last change, a change log, and the scheduler's
+run history.
+
 ## Testing
 
 ```bash
@@ -325,6 +363,7 @@ npm run test:render     # renders all design sets, verifies PNG dimensions
                         #   and the full publisher chain against local mock
                         #   endpoints (webhook + Meta Graph + LinkedIn REST)
 npm run test:web        # dashboard: auth gate, routes, escaping, traversal
+npm run test:intel      # Tier A: extraction, diffing, rank maths, scheduler
 ```
 
 Live paths (LLM, Telegram) need real `.env` values; run `npm run dev` and
