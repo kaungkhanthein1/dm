@@ -90,6 +90,15 @@ controls it through a Telegram bot. Tenant brand knowledge lives in
     and only reports progress it can prove; a short `webSnippet.body` gets
     its own `repairBody()` call, because re-emitting the whole package to fix
     one field makes the model compress that field.
+20. **The dashboard is off until a password is set, and `/` is a contract.**
+    With `DASHBOARD_PASSWORD` empty (or under 8 chars) `/` must keep
+    returning the plain JSON health body — Elastic Beanstalk's health check
+    depends on it, so never put HTML, auth redirects or a 302 on `/` in that
+    state. Every value that reaches HTML passes through `esc()` first:
+    captions, briefs and errors are LLM output, i.e. untrusted. `/assets/`
+    resolves inside `OUTPUT_DIR` only and rejects anything that escapes it.
+    Sessions are HMAC-signed cookies derived from the password — no session
+    table, no way to mint one without knowing it.
 
 ## Conventions
 
@@ -105,10 +114,11 @@ controls it through a Telegram bot. Tenant brand knowledge lives in
 ## Verifying changes
 
 ```bash
-npm test                # typecheck + smoke + pipeline + render (must pass)
+npm test                # typecheck + smoke + pipeline + render + web (must pass)
 npm run smoke           # offline: tenants, DB, scorers, formatters
 npm run test:pipeline   # full pipeline vs mock LLM: research, create, job states
 npm run test:render     # PNG dimensions, Chromium cleanup, approval + publishers
+npm run test:web        # dashboard auth gate, routes, escaping, traversal guard
 npm run quality         # LIVE: research → content vs the real LLM (uses .env)
 npm run route           # LIVE: free-text intent routing vs the real LLM
 npm run dev             # only with real .env keys

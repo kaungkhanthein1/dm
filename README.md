@@ -282,6 +282,35 @@ fast with a readable error instead of producing bad content.
 > ⚠️ YAML gotcha: quote any list item containing `: ` (e.g. `- "scaling problems: …"`),
 > otherwise YAML parses it as an object and validation fails.
 
+## Web dashboard
+
+The same Node process that runs the bot also serves a read-only dashboard
+over the SQLite history the bot already writes — research briefs, content
+packages, scores, rendered PNGs, approval decisions and publications.
+
+```bash
+# enable it on Elastic Beanstalk (never commit a real value)
+eb setenv DASHBOARD_PASSWORD='<a long random password>'
+
+# locally
+DASHBOARD_PASSWORD=… npm run dev
+```
+
+- `DASHBOARD_PASSWORD` unset or shorter than 8 characters → dashboard off:
+  `/` keeps returning the plain JSON health body Elastic Beanstalk checks,
+  everything else 404s. Nothing changes for the platform.
+- Sign-in is a single password checked in constant time; the session is a
+  24-hour HMAC-signed `HttpOnly` cookie, so a restart neither logs you out
+  nor lets anyone forge one. Ten wrong passwords in ten minutes → 429.
+- Routes: `/` overview · `/jobs` (+ `?status=`) · `/jobs/<id>` ·
+  `/research` · `/research/<briefId>` · `/assets/<path>` for PNGs ·
+  `/logout`. `/health` stays public JSON diagnostics.
+
+Guarantees enforced by `scripts/web-test.ts` (29 assertions): no data is
+served before sign-in, every database/LLM value is HTML-escaped (captions
+are model output), assets cannot escape `OUTPUT_DIR`, and the EB health
+contract holds with the dashboard disabled.
+
 ## Testing
 
 ```bash
@@ -295,6 +324,7 @@ npm run test:render     # renders all design sets, verifies PNG dimensions
                         #   (IHDR), Chromium cleanup, approval transitions,
                         #   and the full publisher chain against local mock
                         #   endpoints (webhook + Meta Graph + LinkedIn REST)
+npm run test:web        # dashboard: auth gate, routes, escaping, traversal
 ```
 
 Live paths (LLM, Telegram) need real `.env` values; run `npm run dev` and

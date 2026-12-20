@@ -26,6 +26,7 @@ import { syncTenants } from "./jobs/runner.js";
 import { createBot } from "./telegram/bot.js";
 import { listTenants, loadTenant, defaultTenantSlug } from "./tenants/loader.js";
 import { searchEnabled } from "./research/search.js";
+import { createHandler } from "./web/server.js";
 
 /**
  * Boot state, reported by the health endpoint.
@@ -265,36 +266,29 @@ function chromiumState(): "present" | "missing" {
 }
 
 /**
- * Tiny HTTP server for Elastic Beanstalk health checks (and local ping).
- * The bot itself uses Telegram long-polling — this only exists so the
- * platform sees a 200 on / and /health.
+ * One HTTP server for the whole box: Elastic Beanstalk health checks, the
+ * web dashboard and the rendered PNGs. The bot itself uses Telegram
+ * long-polling — this exists so the platform always sees a 200.
  */
 function startHealthServer(status: BootStatus): void {
-  const port = env.PORT;
-  const server = createServer((req, res) => {
-    const path = (req.url ?? "/").split("?")[0];
-    if (path === "/" || path === "/health") {
-      const body = JSON.stringify({
-        ok: true,
-        bot: status.bot,
-        ...(status.botUsername ? { botUser: status.botUsername } : {}),
-        ...(status.botError ? { botError: status.botError } : {}),
-        ...(status.slow ? { slow: true } : {}),
-        ...(status.probe ? { probe: status.probe } : {}),
-        ...(status.net ? { net: status.net } : {}),
-        chromium: chromiumState(),
-        tenants: status.tenants,
-        uptimeSec: Math.round((Date.now() - status.startedAt) / 1000),
-      });
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(body);
-      return;
-    }
-    res.writeHead(404, { "content-type": "text/plain" });
-    res.end("not found");
+  const getSystem = () => ({
+    bot: status.bot,
+    ...(status.botUsername ? { botUser: status.botUsername } : {}),
+    ...(status.botError ? { botError: status.botError } : {}),
+    ...(status.slow ? { slow: true } : {}),
+    ...(status.probe ? { probe: status.probe } : {}),
+    ...(status.net ? { net: status.net } : {}),
+    chromium: chromiumState(),
+    tenants: status.tenants,
+    uptimeSec: Math.round((Date.now() - status.startedAt) / 1000),
   });
-  server.listen(port, () => {
-    console.log(`🩺 health server on :${port} (GET / and /health → 200)`);
+
+  const handler = createHandler(getSystem);
+  const server = createServer((req, res) => {
+    void handler(req, res);
+  });
+  server.listen(env.PORT, () => {
+    console.log(`🩺 http server on :${env.PORT} (health / · dashboard / · health JSON /health)`);
   });
 }
 

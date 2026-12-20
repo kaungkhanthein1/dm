@@ -18,6 +18,10 @@ const envSchema = z.object({
 
   DATABASE_PATH: z.string().default("./data/dm-agent.db"),
   PORT: z.coerce.number().int().default(3000),
+  // Web dashboard password. Empty = dashboard disabled (routes 404, `/`
+  // keeps serving the plain health string Elastic Beanstalk expects).
+  // Never commit a real value — set it with `eb setenv`.
+  DASHBOARD_PASSWORD: z.string().default(""),
   // Where Playwright's browsers live. Set by .ebextensions on Elastic
   // Beanstalk (a persistent /opt path); empty locally means Playwright's
   // default user cache is used.

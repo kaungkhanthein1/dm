@@ -1,0 +1,329 @@
+/**
+ * Web dashboard test: boots the real HTTP handler against an isolated
+ * database seeded with fixtures, then asserts the routes, the auth gate and
+ * the path-traversal guard end to end. No bot, no LLM, no network.
+ */
+import "./web-env.js";
+import { createServer } from "node:http";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import type { AddressInfo } from "node:net";
+import { initDb, db } from "../src/db/client.js";
+import { approvals, jobs, publications, researchBriefs, tenants } from "../src/db/schema.js";
+import { createHandler } from "../src/web/server.js";
+import { SESSION_COOKIE } from "../src/web/auth.js";
+import { env } from "../src/config.js";
+
+initDb();
+
+// ── fixtures ─────────────────────────────────────────────────────────────
+const TENANT = "web-test";
+const RESEARCH_JOB = "wt-research-01";
+const CREATE_JOB = "wt-create-01";
+const FAILED_JOB = "wt-fail-01";
+const BRIEF_ID = "brief-wt-01";
+const NOW = Date.now() - 3_600_000;
+
+const brief = {
+  topic: "Co-define: product design sprint pricing",
+  objective: "Find where founders stall when buying a design sprint.",
+  painPoints: ["Unclear deliverables", "No fixed price"],
+  trendingAngles: ["Sprint in a week", "Fixed-scope pricing"],
+  outreachAngles: ["Offer a teardown"],
+  contentIdeas: ["What a sprint actually ships"],
+  keywordClusters: [{ cluster: "design sprint", keywords: ["design sprint cost", "sprint agency"] }],
+  communities: [
+    { name: "r/startups", platform: "reddit", why: "Founders scoping work", url: "https://reddit.com/r/startups" },
+  ],
+  sources: [{ title: "Example source", url: "https://example.com/pricing" }],
+};
+
+const pkg = {
+  serviceSlug: "design-sprint",
+  channels: [
+    { channel: "instagram", caption: "A sprint that ships in five days. <script>alert(1)</script>", charLimit: 2200 },
+    { channel: "linkedin", caption: "Founders stall on scope, not price.", charLimit: 3000 },
+  ],
+  shortFormScript: "Hook: five days, one shipped flow.",
+  webSnippet: {
+    title: "Design sprint pricing",
+    metaDescription: "Fixed-scope design sprints.",
+    headings: ["What you get", "What it costs"],
+    body: "A body long enough to render. ".repeat(20),
+  },
+  seoReport: {},
+  aeoReport: { answerBlock: { question: "What does a design sprint cost?", answer: "A fixed price for five days." } },
+  geoReport: {},
+  substanceReport: {},
+  jsonLd: { "@type": "Service" },
+  targetCommunities: brief.communities,
+  quality: { grounded: true, sources: 12, repaired: false },
+  grounding: { source: "linked", topic: brief.topic },
+  scores: { seo: 94, aeo: 100, geo: 88, substance: 96, total: 95 },
+};
+
+const seed = async (): Promise<void> => {
+  await db
+    .insert(tenants)
+    .values({ slug: TENANT, name: "Web Test", configPath: "tenants/web-test.yaml", createdAt: new Date(NOW) })
+    .onConflictDoNothing();
+
+  await db
+    .insert(jobs)
+    .values([
+      {
+        id: RESEARCH_JOB,
+        tenantSlug: TENANT,
+        type: "research",
+        prompt: "Research design sprint pricing",
+        status: "completed",
+        outputJson: JSON.stringify(brief),
+        createdAt: new Date(NOW),
+        updatedAt: new Date(NOW + 1000),
+      },
+      {
+        id: CREATE_JOB,
+        tenantSlug: TENANT,
+        type: "create",
+        prompt: "Create a launch post for design sprints",
+        status: "awaiting_approval",
+        outputJson: JSON.stringify(pkg),
+        createdAt: new Date(NOW + 2000),
+        updatedAt: new Date(NOW + 3000),
+      },
+      {
+        id: FAILED_JOB,
+        tenantSlug: TENANT,
+        type: "create",
+        prompt: 'Failed job with <script>alert("xss")</script> in it',
+        status: "failed",
+        error: "LLM 429 after 6 attempts",
+        createdAt: new Date(NOW + 4000),
+        updatedAt: new Date(NOW + 5000),
+      },
+    ])
+    .onConflictDoNothing();
+
+  await db
+    .insert(researchBriefs)
+    .values({
+      id: BRIEF_ID,
+      jobId: RESEARCH_JOB,
+      topic: brief.topic,
+      briefJson: JSON.stringify(brief),
+      createdAt: new Date(NOW + 1000),
+    })
+    .onConflictDoNothing();
+
+  await db
+    .insert(approvals)
+    .values({
+      id: "appr-wt-01",
+      jobId: CREATE_JOB,
+      decision: "approve",
+      decidedByChatId: "2098454973",
+      decidedAt: new Date(NOW + 4000),
+    })
+    .onConflictDoNothing();
+
+  await db
+    .insert(publications)
+    .values({
+      id: "pub-wt-01",
+      jobId: CREATE_JOB,
+      channel: "instagram",
+      adapter: "dryrun",
+      status: "dry_run",
+      publishedAt: new Date(NOW + 5000),
+    })
+    .onConflictDoNothing();
+};
+
+// ── assertions ───────────────────────────────────────────────────────────
+let passed = 0;
+let failed = 0;
+
+function check(name: string, ok: boolean, detail = ""): void {
+  if (ok) {
+    passed++;
+    console.log(`✅ ${name}`);
+  } else {
+    failed++;
+    console.log(`❌ ${name}${detail ? ` — ${detail}` : ""}`);
+  }
+}
+
+async function run(): Promise<void> {
+  await seed();
+
+  // A real PNG so the asset route has something to serve.
+  const assetRel = join(TENANT, "wt-create-01", "hero.png");
+  const assetAbs = resolve(process.env.OUTPUT_DIR ?? "output", assetRel);
+  mkdirSync(dirname(assetAbs), { recursive: true });
+  writeFileSync(
+    assetAbs,
+    Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "base64"
+    )
+  );
+
+  const handler = createHandler(() => ({ bot: "test", uptimeSec: 1 }));
+  const server = createServer((req, res) => {
+    void handler(req, res);
+  });
+  await new Promise<void>((r) => server.listen(0, r));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  const get = (path: string, cookie?: string) =>
+    fetch(base + path, { redirect: "manual", headers: cookie ? { cookie } : {} });
+  const postLogin = (password: string) =>
+    fetch(base + "/login", {
+      method: "POST",
+      redirect: "manual",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ password }).toString(),
+    });
+
+  try {
+    // 1. Health — the contract Elastic Beanstalk relies on.
+    const health = await fetch(`${base}/health`);
+    const healthJson = (await health.json()) as Record<string, unknown>;
+    check("/health returns 200 + ok:true", health.status === 200 && healthJson.ok === true);
+
+    // 2. Unauthenticated / shows the login form, never data.
+    const anon = await get("/");
+    const anonBody = await anon.text();
+    check(
+      "anonymous / → login form, no data leak",
+      anon.status === 200 && anonBody.includes("Password") && !anonBody.includes("Recent jobs"),
+      `status ${anon.status}`
+    );
+    check(
+      "HTML is noindex",
+      (anon.headers.get("x-robots-tag") ?? "").includes("noindex")
+    );
+
+    // 3. Wrong password.
+    const bad = await postLogin("definitely-wrong");
+    check("wrong password → 401", bad.status === 401, `status ${bad.status}`);
+
+    // 4. Correct password issues a session cookie.
+    const good = await postLogin("web-test-password-123");
+    const setCookie = good.headers.get("set-cookie") ?? "";
+    check(
+      "correct password → 302 + HttpOnly cookie",
+      good.status === 302 && setCookie.includes(`${SESSION_COOKIE}=`) && setCookie.includes("HttpOnly"),
+      `status ${good.status} cookie=${setCookie.slice(0, 40)}`
+    );
+    const cookie = setCookie.split(";")[0] as string;
+
+    // 5. Authenticated overview.
+    const home = await get("/", cookie);
+    const homeBody = await home.text();
+    check("authenticated / → overview with stats", home.status === 200 && homeBody.includes("Awaiting approval"));
+    check("overview shows the seeded failed job", homeBody.includes("Failed job with"));
+
+    // 6. Jobs list + filter.
+    const jobList = await get("/jobs", cookie);
+    check("/jobs lists prompts", jobList.status === 200 && (await jobList.text()).includes("design sprints"));
+    const failedList = await get("/jobs?status=failed", cookie);
+    const failedBody = await failedList.text();
+    check(
+      "status filter works and escapes HTML",
+      failedList.status === 200 && failedBody.includes("&lt;script&gt;") && !failedBody.includes("<script>alert"),
+      `status ${failedList.status}`
+    );
+
+    // 7. Job detail: scores, captions, approvals, publications.
+    const createDetail = await get(`/jobs/${CREATE_JOB}`, cookie);
+    const createBody = await createDetail.text();
+    check("create job shows scores", createBody.includes(">95<"));
+    check("create job shows channel captions", createBody.includes("Founders stall on scope"));
+    check("create job shows approval history", createBody.includes("2098454973"));
+    check("create job shows publication row", createBody.includes("dryrun"));
+    check("caption HTML is escaped", createBody.includes("&lt;script&gt;") && !createBody.includes("<script>alert"));
+
+    const researchDetail = await get(`/jobs/${RESEARCH_JOB}`, cookie);
+    check(
+      "research job links its brief",
+      researchDetail.status === 200 && (await researchDetail.text()).includes(`/research/${RESEARCH_JOB}`)
+    );
+
+    const missingJob = await get("/jobs/does-not-exist", cookie);
+    check("unknown job → 404", missingJob.status === 404, `status ${missingJob.status}`);
+
+    // 8. Research views.
+    const researchList = await get("/research", cookie);
+    check("/research lists briefs", researchList.status === 200 && (await researchList.text()).includes("design sprint pricing"));
+    const byBrief = await get(`/research/${BRIEF_ID}`, cookie);
+    const briefBody = await byBrief.text();
+    check("brief detail shows pain points", briefBody.includes("Unclear deliverables"));
+    check("brief detail links sources", briefBody.includes("https://example.com/pricing"));
+    const byJob = await get(`/research/${RESEARCH_JOB}`, cookie);
+    check("brief reachable by job id", byJob.status === 200 && (await byJob.text()).includes("Unclear deliverables"));
+
+    // 9. Assets: served inside OUTPUT_ROOT, blocked outside it.
+    const png = await get(`/assets/${assetRel.split("\\").join("/")}`, cookie);
+    check("asset inside OUTPUT_ROOT → 200 png", png.status === 200 && (png.headers.get("content-type") ?? "") === "image/png", `status ${png.status}`);
+
+    const traversal = await get("/assets/%2e%2e%2f%2e%2e%2f.env", cookie);
+    check("path traversal → 403", traversal.status === 403, `status ${traversal.status}`);
+    // `%2e%2e/` is a dot-segment, so the URL parser removes it before the
+    // handler runs — it must never reach the filesystem either way.
+    const traversal2 = await get("/assets/%2e%2e/%2e%2e/.env", cookie);
+    const traversal2Body = await traversal2.text();
+    check(
+      "path traversal (dot-segment) blocked",
+      (traversal2.status === 403 || traversal2.status === 404) && !traversal2Body.includes("TELEGRAM_BOT_TOKEN"),
+      `status ${traversal2.status}`
+    );
+    const missingAsset = await get("/assets/nope/nothing.png", cookie);
+    check("missing asset → 404", missingAsset.status === 404, `status ${missingAsset.status}`);
+
+    // 10. Assets never work without a session.
+    const anonAsset = await get(`/assets/${assetRel.split("\\").join("/")}`);
+    check("asset without session → 401", anonAsset.status === 401, `status ${anonAsset.status}`);
+
+    // 11. Logout clears the session.
+    const out = await get("/logout", cookie);
+    const afterOut = await get("/", out.headers.get("set-cookie")?.split(";")[0]);
+    check("logout → 302 then back to login", out.status === 302 && afterOut.status === 200 && (await afterOut.text()).includes("Password"));
+
+    // 12. Dashboard disabled must not change what Elastic Beanstalk sees.
+    const realPassword = env.DASHBOARD_PASSWORD;
+    try {
+      env.DASHBOARD_PASSWORD = "";
+      const ebRoot = await fetch(`${base}/`);
+      const ebJson = (await ebRoot.json()) as Record<string, unknown>;
+      check(
+        "dashboard off → / still 200 JSON for EB",
+        ebRoot.status === 200 && ebJson.ok === true,
+        `status ${ebRoot.status}`
+      );
+      const ebDash = await get("/jobs");
+      check("dashboard off → routes 404", ebDash.status === 404, `status ${ebDash.status}`);
+    } finally {
+      env.DASHBOARD_PASSWORD = realPassword;
+    }
+
+    // 13. Brute-force throttle (last: it poisons the counter for 10 minutes).
+    let last = 0;
+    for (let i = 0; i < 11; i++) last = (await postLogin("nope")).status;
+    check("11th wrong password inside the window → 429", last === 429, `status ${last}`);
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+    rmSync(resolve(process.env.OUTPUT_DIR ?? "output", TENANT, "wt-create-01"), {
+      recursive: true,
+      force: true,
+    });
+  }
+
+  console.log(`\n🌐 WEB TEST ${failed === 0 ? "PASSED" : "FAILED"} — ${passed} passed, ${failed} failed`);
+  if (failed > 0) process.exit(1);
+}
+
+run().catch((err) => {
+  console.error("web test crashed:", err);
+  process.exit(1);
+});
