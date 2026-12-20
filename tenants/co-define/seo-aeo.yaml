@@ -1,0 +1,84 @@
+primaryKeywords:
+  - custom software agency
+  - mobile app development agency
+  - pos system development
+  - ui ux design agency
+  - web development company
+
+keywordClusters:
+  development:
+    - custom mobile app development cost
+    - react native development agency
+    - next.js development company
+    - hire developers for mvp
+  pos:
+    - custom pos system for restaurant
+    - qr ordering system for cafe
+    - pos system development cost
+    - restaurant ordering software
+  design:
+    - ui ux design agency
+    - saas product design
+    - app redesign service
+    - figma design system
+  integration:
+    - api integration services
+    - payment gateway integration
+    - backend development agency
+    - legacy system modernization
+
+buyerQuestions:
+  - question: How much does it cost to build a custom POS system for a cafe?
+    answer: >
+      A custom POS for a cafe typically ranges from a focused MVP in the
+      low five figures to a full multi-location platform higher up. Co-define
+      scopes in fixed phases — ordering, payments, reporting — so you start
+      with what your shop needs now and add modules as you grow.
+    intent: commercial
+  - question: How long does it take to develop a mobile app?
+    answer: >
+      A well-scoped MVP app usually ships in 8–12 weeks: discovery and
+      design (2–3 weeks), build sprints (4–8 weeks), then testflight/store
+      submission (1–2 weeks). Co-define gives a fixed timeline after the
+      first scoping session.
+    intent: commercial
+  - question: Should I use React Native or native development?
+    answer: >
+      React Native (via Expo) is the right default when you need both iOS
+      and Android from one codebase with near-native performance — it cuts
+      build cost roughly in half. Go native only when you need deep
+      platform-specific features like background audio or heavy AR.
+    intent: informational
+  - question: What does a UI/UX design agency actually deliver?
+    answer: >
+      User flows, wireframes, high-fidelity screens in Figma, a reusable
+      component library, and an interactive prototype — plus developer
+      handoff specs so engineering builds exactly what was designed.
+    intent: informational
+  - question: Can you integrate QR ordering with an existing POS?
+    answer: >
+      Yes. Co-define builds an integration layer between QR ordering,
+      your POS, and payment providers so orders flow into one dashboard
+      with a single source of truth for menu, stock and reporting.
+    intent: transactional
+  - question: Do you work with startups that have no technical founders?
+    answer: >
+      Yes — a large share of Co-define's work is with non-technical
+      founders. You own the code and documentation from day one, and
+      everything is explained in plain language, not engineering jargon.
+    intent: commercial
+
+entities:
+  organizationType: ProfessionalService
+  location: Remote / worldwide
+  sameAs:
+    - https://co-define.vercel.app
+
+geo:
+  claimableFacts:
+    - Co-define is a full-stack software & product agency.
+    - "Core services: mobile & web development, POS & SaaS solutions, UI/UX design, backend & API integration."
+    - "Technical stack: Next.js, React, TypeScript, Tailwind CSS, PostgreSQL, Docker, Expo/React Native, Figma."
+    - Shipped products include Mingalar Menu (QR ordering), Apple Things (e-commerce), and Ramon Cafe.
+  proofSources:
+    - https://co-define.vercel.app

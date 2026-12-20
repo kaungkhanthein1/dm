@@ -1,0 +1,454 @@
+import { Bot, GrammyError, HttpError, InputFile, InlineKeyboard } from "grammy";
+import { readdirSync, existsSync } from "node:fs";
+import { resolve } from "node:path";
+import { env, ADMIN_CHAT_ID } from "../config.js";
+import { enqueue, getJob, recentJobs, runJob, setJobHandlers } from "../jobs/runner.js";
+import { loadTenant, listTenants, defaultTenantSlug } from "../tenants/loader.js";
+import type { ContentPackage } from "../content/copywriter.js";
+import { renderDesign, type DesignBatch } from "../render/pipeline.js";
+import { jobOutputDir } from "../render/renderer.js";
+import {
+  approveAndPublish,
+  saveDraft,
+  regenerateCopy,
+  loadPackage,
+  getDesignVersion,
+  setDesignVersion,
+  ApprovalError,
+} from "../approvals/queue.js";
+import {
+  splitMessage,
+  formatResearch,
+  formatContent,
+  formatJsonLd,
+  formatStatus,
+  scoreLine,
+  qualityLine,
+} from "./format.js";
+import { routeFreeText } from "./intent.js";
+
+/** jobId → chat that triggered it (results are delivered back there). */
+const pendingChats = new Map<string, number>();
+/** jobId → summary message carrying the inline approval keyboard. */
+const summaries = new Map<string, { chatId: number; messageId: number; text: string }>();
+
+const HELP = `🤖 DM Agent — commands
+
+/research <topic>      Research pain points, angles, keywords & communities
+/create <brief>        Generate social copy + SEO/AEO/GEO package + design PNGs
+/create <brief> --research <jobId>   Reuse a research brief's context
+/status                Recent jobs and their states
+/tenants               List configured tenant brands
+/tenant <slug>         Switch active tenant (default: ${defaultTenantSlugSafe()})
+/jsonld <jobId>        Fetch the JSON-LD block for a finished content job
+/help                  This message
+
+Content jobs finish with a rendered design preview and buttons:
+✅ Approve & Publish · 🔄 Regenerate Design · ✍️ Regenerate Copy · 💾 Save Draft
+
+Anything you send that reads like a brief becomes a /create job; anything
+else is answered as a short chat reply.
+
+Current tenant: ${defaultTenantSlugSafe()} · switch with /tenant`;
+
+function defaultTenantSlugSafe(): string {
+  try {
+    return defaultTenantSlug();
+  } catch {
+    return "(none)";
+  }
+}
+
+/** Rendered PNGs for a job, from disk (survives bot restarts). */
+function renderedImages(tenantSlug: string, jobId: string): string[] {
+  const dir = jobOutputDir(tenantSlug, jobId);
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir)
+    .filter((f) => f.endsWith(".png"))
+    .sort()
+    .map((f) => resolve(dir, f));
+}
+
+function summaryText(
+  jobId: string,
+  pkg: ContentPackage,
+  batch: DesignBatch | null,
+  prompt: string
+): string {
+  const lines = [
+    `🎨 DESIGN PREVIEW · job ${jobId}`,
+    batch
+      ? `set "${batch.setName}" · ${batch.paths.length} PNG · 1080px wide`
+      : `⚠️ render unavailable (text-only delivery)`,
+    `🧩 ${pkg.serviceSlug} · ${prompt.slice(0, 60)}${prompt.length > 60 ? "…" : ""}`,
+    scoreLine(pkg),
+    qualityLine(pkg),
+    ``,
+    `Full copy + checklists below. Choose an action:`,
+    `🧾 JSON-LD on demand: /jsonld ${jobId}`,
+  ];
+  return lines.join("\n");
+}
+
+const approvalKeyboard = (jobId: string): InlineKeyboard =>
+  new InlineKeyboard()
+    .text("✅ Approve & Publish", `ap:${jobId}`)
+    .text("🔄 Regenerate Design", `rd:${jobId}`)
+    .row()
+    .text("✍️ Regenerate Copy", `rc:${jobId}`)
+    .text("💾 Save Draft", `sv:${jobId}`);
+
+export function createBot(): Bot {
+  const bot = new Bot(env.TELEGRAM_BOT_TOKEN);
+
+  // ── Strict admin auth: only TELEGRAM_ADMIN_CHAT_ID may talk to us.
+  // Covers message handlers AND callback_query handlers alike.
+  bot.use(async (ctx, next) => {
+    const chatId = ctx.chat?.id;
+    if (chatId === undefined || String(chatId) !== ADMIN_CHAT_ID) {
+      return; // silently ignore everyone else
+    }
+    await next();
+  });
+
+  const deliver = async (chatId: number, text: string): Promise<void> => {
+    for (const chunk of splitMessage(text)) {
+      await bot.api.sendMessage(chatId, chunk).catch((err) => {
+        console.error("[telegram] failed to deliver result:", err);
+      });
+    }
+  };
+
+  /** Send the rendered PNGs as an album (chunks of ≤10). */
+  const sendDesignMedia = async (
+    chatId: number,
+    paths: string[]
+  ): Promise<void> => {
+    for (let i = 0; i < paths.length; i += 10) {
+      const chunk = paths.slice(i, i + 10);
+      if (chunk.length === 1) {
+        await bot.api.sendPhoto(chatId, new InputFile(chunk[0]!), {
+          caption: chunk[0]!.split("/").pop(),
+        });
+      } else {
+        await bot.api.sendMediaGroup(
+          chatId,
+          chunk.map((p) => ({
+            type: "photo" as const,
+            media: new InputFile(p),
+            caption: p.split("/").pop(),
+          }))
+        );
+      }
+    }
+  };
+
+  /** Deliver a finished content package: media + buttons + detail + JSON-LD. */
+  const deliverContent = async (jobId: string, pkg: ContentPackage): Promise<void> => {
+    const job = getJob(jobId);
+    if (!job) return;
+    const chatId = pendingChats.get(jobId) ?? Number(ADMIN_CHAT_ID);
+    const tenant = loadTenant(job.tenantSlug);
+
+    // 1. Render design (on-demand Chromium, closed in finally).
+    let batch: DesignBatch | null = null;
+    try {
+      batch = await renderDesign(tenant, jobId, pkg, getDesignVersion(job));
+    } catch (err) {
+      console.error(`[render] job ${jobId} design failed:`, err);
+    }
+
+    // 2. Media + summary with approval keyboard.
+    const paths = batch?.paths ?? renderedImages(tenant.slug, jobId);
+    try {
+      if (paths.length) await sendDesignMedia(chatId, paths);
+      const text = summaryText(jobId, pkg, batch, job.prompt);
+      const msg = await bot.api.sendMessage(chatId, text, {
+        reply_markup: approvalKeyboard(jobId),
+      });
+      summaries.set(jobId, { chatId, messageId: msg.message_id, text });
+    } catch (err) {
+      console.error(`[telegram] job ${jobId} preview delivery failed:`, err);
+      await deliver(chatId, summaryText(jobId, pkg, null, job.prompt));
+    }
+
+    // 3. Full copy + checklists. JSON-LD is fetched on demand with
+    //    /jsonld <jobId> — dumping raw schema every time is noise.
+    await deliver(chatId, formatContent(pkg, jobId, job.prompt));
+  };
+
+  setJobHandlers({
+    onCompleted: async (jobId, type, output) => {
+      const chatId = pendingChats.get(jobId) ?? Number(ADMIN_CHAT_ID);
+      pendingChats.delete(jobId);
+      if (type === "research") {
+        await deliver(chatId, formatResearch(output as never, jobId));
+      } else {
+        await deliverContent(jobId, output as ContentPackage);
+      }
+    },
+    onFailed: async (jobId, error) => {
+      const chatId = pendingChats.get(jobId) ?? Number(ADMIN_CHAT_ID);
+      pendingChats.delete(jobId);
+      await deliver(
+        chatId,
+        `❌ Job ${jobId} failed:\n${error.slice(0, 1500)}\n\nFix the input or try again with /create or /research.`
+      );
+    },
+  });
+
+  // ── Simple commands ────────────────────────────────────────────────
+  bot.command("start", (ctx) => ctx.reply(HELP));
+  bot.command("help", (ctx) => ctx.reply(HELP));
+
+  bot.command("tenants", (ctx) => {
+    const lines = listTenants().map((s) => {
+      const t = loadTenant(s);
+      return `• ${s} — ${t.brand.name} (${t.services.length} services)`;
+    });
+    ctx.reply(`🏗 TENANTS\n${lines.join("\n") || "(none)"}`);
+  });
+
+  bot.command("tenant", async (ctx) => {
+    const slug = (ctx.match ?? "").toString().trim();
+    if (!slug) return ctx.reply(`Usage: /tenant <slug>\nAvailable: ${listTenants().join(", ")}`);
+    try {
+      loadTenant(slug); // validates
+      activeTenant = slug;
+      await ctx.reply(`✅ Active tenant switched to "${slug}" for this session.`);
+    } catch (err) {
+      await ctx.reply(`⚠️ ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
+  bot.command("status", (ctx) => {
+    const rows = recentJobs(12).map((j) => ({
+      id: j.id,
+      type: j.type,
+      status: j.status,
+      prompt: j.prompt,
+      createdAt: j.createdAt,
+      error: j.error,
+    }));
+    return ctx.reply(formatStatus(rows));
+  });
+
+  // ── /jsonld <jobId> (raw schema is opt-in, not part of every delivery)
+  bot.command("jsonld", async (ctx) => {
+    const jobId = (ctx.match ?? "").toString().trim();
+    if (!jobId) {
+      return ctx.reply("Usage: /jsonld <jobId>\ne.g. /jsonld a94705ca");
+    }
+    const job = getJob(jobId);
+    if (!job?.outputJson) {
+      return ctx.reply(`❌ No stored content for job ${jobId}.`);
+    }
+    try {
+      const pkg = JSON.parse(job.outputJson) as ContentPackage;
+      await deliver(ctx.chat.id, formatJsonLd(pkg));
+    } catch (err) {
+      await ctx.reply(`⚠️ ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
+  // ── /research ──────────────────────────────────────────────────────
+  bot.command("research", async (ctx) => {
+    const topic = (ctx.match ?? "").toString().trim();
+    if (!topic) return ctx.reply("Usage: /research <topic>\ne.g. /research custom POS for cafes");
+    try {
+      const jobId = await enqueue(activeTenant, "research", topic);
+      pendingChats.set(jobId, ctx.chat.id);
+      await ctx.reply(
+        `🔬 Research queued · job ${jobId}\nTenant: ${activeTenant}\nI'll post the brief here when it's done.`
+      );
+    } catch (err) {
+      await ctx.reply(`⚠️ ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
+  // ── /create (also handles free text) ───────────────────────────────
+  interface ReplyCtx {
+    reply(text: string): Promise<unknown>;
+    chat: { id: number };
+  }
+  const handleCreate = async (ctx: ReplyCtx, raw: string): Promise<void> => {
+    let brief = raw.trim();
+    let researchJobId: string | undefined;
+
+    const withResearch = brief.match(/--research\s+(\S+)/);
+    if (withResearch) {
+      researchJobId = withResearch[1];
+      brief = brief.replace(withResearch[0], "").trim();
+    }
+    if (!brief) {
+      await ctx.reply(
+        "Usage: /create <campaign brief>\ne.g. /create LinkedIn post about our QR ordering system for cafes"
+      );
+      return;
+    }
+    try {
+      const jobId = await enqueue(
+        activeTenant,
+        "create",
+        brief,
+        researchJobId ? { researchJobId } : undefined
+      );
+      pendingChats.set(jobId, ctx.chat.id);
+      await ctx.reply(
+        `✍️ Content job queued · job ${jobId}\nTenant: ${activeTenant}${researchJobId ? `\nUsing research brief: ${researchJobId}` : ""}\nCopy + design preview + approval buttons will arrive here shortly.`
+      );
+    } catch (err) {
+      await ctx.reply(`⚠️ ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  bot.command("create", async (ctx) => {
+    await handleCreate(ctx, (ctx.match ?? "").toString());
+  });
+
+  bot.on("message:text", async (ctx) => {
+    const text = ctx.message.text.trim();
+    if (text.startsWith("/")) {
+      await ctx.reply("Unknown command. Try /help.");
+      return;
+    }
+    // Route by intent: a brief becomes a job, anything else gets a short
+    // conversational reply instead of silently spawning a content pipeline.
+    try {
+      const routed = await routeFreeText(text);
+      if (routed.intent === "create") {
+        await handleCreate(ctx, text);
+      } else {
+        await ctx.reply(routed.reply);
+      }
+    } catch (err) {
+      await ctx.reply(`⚠️ ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
+  // ── Approval queue callbacks ───────────────────────────────────────
+  const finalizeSummary = async (
+    jobId: string,
+    statusLine: string,
+    keepKeyboard = false
+  ): Promise<void> => {
+    const summary = summaries.get(jobId);
+    if (!summary) return;
+    try {
+      await bot.api.editMessageText(summary.chatId, summary.messageId, `${summary.text}\n\n${statusLine}`, keepKeyboard
+        ? { reply_markup: approvalKeyboard(jobId) }
+        : { reply_markup: { inline_keyboard: [] } });
+    } catch (err) {
+      console.error(`[telegram] summary edit failed for ${jobId}:`, err);
+    }
+  };
+
+  bot.on("callback_query:data", async (ctx) => {
+    const data = ctx.callbackQuery.data;
+    const [action, jobId] = data.split(":");
+    const chatId = ctx.chat?.id ?? Number(ADMIN_CHAT_ID);
+
+    try {
+      const job = getJob(jobId ?? "");
+      if (!job || job.type !== "create") {
+        await ctx.answerCallbackQuery({ text: `❌ Unknown content job "${jobId}"` });
+        return;
+      }
+      const pkg = loadPackage(job);
+      if (!pkg) {
+        await ctx.answerCallbackQuery({ text: `❌ Job ${jobId} has no stored content` });
+        return;
+      }
+
+      switch (action) {
+        case "ap": {
+          await ctx.answerCallbackQuery({ text: "🚀 Publishing…" });
+          const images = renderedImages(job.tenantSlug, job.id);
+          const outcome = await approveAndPublish(job.id, chatId, pkg, images);
+          const details = outcome.results
+            .map((r) => `${r.ok ? "✅" : "❌"} ${r.adapter}: ${r.detail}`)
+            .join("\n");
+          await finalizeSummary(
+            job.id,
+            outcome.published
+              ? `✅ PUBLISHED · ${new Date().toISOString().slice(0, 16).replace("T", " ")}\n${details}`
+              : `⚠️ APPROVED, publish had issues:\n${details}`,
+            false
+          );
+          await deliver(chatId, outcome.published
+            ? `🚀 Job ${job.id} published via ${outcome.results.map((r) => r.adapter).join(", ")}.\n${details}`
+            : `⚠️ Job ${job.id} approved but not fully published:\n${details}`);
+          break;
+        }
+
+        case "sv": {
+          await ctx.answerCallbackQuery({ text: "💾 Saved as draft (archived)" });
+          saveDraft(job.id, chatId);
+          await finalizeSummary(job.id, `💾 SAVED DRAFT · archived locally, nothing published.`, false);
+          break;
+        }
+
+        case "rd": {
+          await ctx.answerCallbackQuery({ text: "🎨 Rendering a new design set…" });
+          const version = (getDesignVersion(job) + 1) % 3;
+          setDesignVersion(job.id, version);
+          const tenant = loadTenant(job.tenantSlug);
+          const batch = await renderDesign(tenant, job.id, pkg, version);
+          await finalizeSummary(
+            job.id,
+            `🔄 REGENERATED DESIGN · set "${batch.setName}" below (old buttons stay valid).`,
+            true
+          );
+          await sendDesignMedia(chatId, batch.paths);
+          const msg = await bot.api.sendMessage(
+            chatId,
+            summaryText(job.id, pkg, batch, job.prompt),
+            { reply_markup: approvalKeyboard(job.id) }
+          );
+          summaries.set(job.id, { chatId, messageId: msg.message_id, text: summaryText(job.id, pkg, batch, job.prompt) });
+          break;
+        }
+
+        case "rc": {
+          await ctx.answerCallbackQuery({ text: "✍️ Regenerating copy…" });
+          const childId = regenerateCopy(job.id);
+          pendingChats.set(childId, chatId);
+          await finalizeSummary(job.id, `✍️ COPY REGENERATING · new job ${childId} will arrive with fresh copy + design.`, false);
+          void runJob(childId);
+          break;
+        }
+
+        default:
+          await ctx.answerCallbackQuery({ text: `Unknown action "${action}"` });
+      }
+    } catch (err) {
+      const msg =
+        err instanceof ApprovalError || err instanceof Error ? err.message : String(err);
+      console.error(`[approval] ${data} failed:`, err);
+      await ctx
+        .answerCallbackQuery({ text: `❌ ${msg.slice(0, 180)}` })
+        .catch(() => undefined);
+    }
+  });
+
+  // ── Error handling ─────────────────────────────────────────────────
+  bot.catch((err) => {
+    const e = err.error;
+    if (e instanceof GrammyError) {
+      console.error("[telegram] API error:", e.description);
+    } else if (e instanceof HttpError) {
+      console.error("[telegram] network error:", e);
+    } else {
+      console.error("[telegram] unknown error:", e);
+    }
+  });
+
+  return bot;
+}
+
+/** Session-level active tenant (first configured tenant by default). */
+let activeTenant = defaultTenantSlugSafe();
+
+export function getActiveTenant(): string {
+  return activeTenant;
+}

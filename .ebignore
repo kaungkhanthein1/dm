@@ -1,0 +1,28 @@
+# Source bundle exclusions for `eb deploy`.
+# NOTE: this file replaces .gitignore for EB packaging, so it must list
+# everything that must NOT reach the server.
+
+# Secrets — never leave the machine. Set these with `eb setenv` instead.
+.env
+.env.*
+!.env.example
+
+# Built/installed on the instance by the platform.
+node_modules
+
+# Local state: SQLite database and rendered/published PNGs live on the
+# instance (OUTPUT_DIR/DATABASE_PATH point outside /var/app/current).
+data
+output
+*.db
+*.db-wal
+*.db-shm
+
+# Editor/OS noise.
+.DS_Store
+*.log
+.idea
+.vscode
+
+# Local caches (Docker preflight browser binaries) — never uploaded.
+.cache

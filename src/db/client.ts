@@ -1,0 +1,117 @@
+import Database from "better-sqlite3";
+import { drizzle } from "drizzle-orm/better-sqlite3";
+import { mkdirSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { env } from "../config.js";
+import * as schema from "./schema.js";
+
+const dbPath = resolve(env.DATABASE_PATH);
+mkdirSync(dirname(dbPath), { recursive: true });
+
+const sqlite = new Database(dbPath);
+sqlite.pragma("journal_mode = WAL");
+sqlite.pragma("foreign_keys = ON");
+
+export const db = drizzle(sqlite, { schema });
+
+const JOBS_DDL = `CREATE TABLE jobs (
+      id             TEXT PRIMARY KEY,
+      tenant_slug    TEXT NOT NULL REFERENCES tenants(slug),
+      type           TEXT NOT NULL CHECK (type IN ('research','create')),
+      prompt         TEXT NOT NULL,
+      status         TEXT NOT NULL CHECK (status IN
+        ('queued','running','awaiting_approval','approved','published',
+         'draft','regenerating','completed','archived','failed')),
+      input_json     TEXT,
+      output_json    TEXT,
+      parent_job_id  TEXT,
+      error          TEXT,
+      created_at     INTEGER NOT NULL,
+      updated_at     INTEGER NOT NULL
+    )`;
+
+const OTHER_DDL = `
+    CREATE TABLE IF NOT EXISTS approvals (
+      id                 TEXT PRIMARY KEY,
+      job_id             TEXT NOT NULL REFERENCES jobs(id),
+      decision           TEXT NOT NULL CHECK (decision IN ('approve','regenerate','draft')),
+      decided_by_chat_id TEXT NOT NULL,
+      decided_at         INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS research_briefs (
+      id         TEXT PRIMARY KEY,
+      job_id     TEXT NOT NULL REFERENCES jobs(id),
+      topic      TEXT NOT NULL,
+      brief_json TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS publications (
+      id           TEXT PRIMARY KEY,
+      job_id       TEXT NOT NULL REFERENCES jobs(id),
+      channel      TEXT NOT NULL,
+      adapter      TEXT NOT NULL,
+      status       TEXT NOT NULL,
+      external_id  TEXT,
+      payload_json TEXT,
+      error        TEXT,
+      published_at INTEGER
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_jobs_status  ON jobs(status);
+    CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at DESC);
+`;
+
+/** Rebuild `jobs` when its status CHECK predates a newer status value. */
+function migrateJobsStatusIfNeeded(): void {
+  const row = sqlite
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'jobs'")
+    .get() as { sql?: string } | undefined;
+  if (!row?.sql) return; // not created yet — JOBS_DDL below creates it
+  if (row.sql.includes("'archived'")) return; // already current
+
+  console.log("[db] migrating jobs table: adding 'archived' status …");
+  sqlite.pragma("foreign_keys = OFF");
+  try {
+    sqlite.transaction(() => {
+      sqlite.exec(`CREATE TABLE jobs_migrated (${JOBS_DDL.replace(/^CREATE TABLE jobs \(/, "")}`);
+      sqlite.exec(
+        `INSERT INTO jobs_migrated (id, tenant_slug, type, prompt, status, input_json, output_json,
+                                    parent_job_id, error, created_at, updated_at)
+         SELECT id, tenant_slug, type, prompt, status, input_json, output_json,
+                parent_job_id, error, created_at, updated_at FROM jobs`
+      );
+      sqlite.exec("DROP TABLE jobs");
+      sqlite.exec("ALTER TABLE jobs_migrated RENAME TO jobs");
+    })();
+  } finally {
+    sqlite.pragma("foreign_keys = ON");
+  }
+}
+
+/**
+ * Idempotent bootstrap: create tables if they don't exist yet, migrate
+ * older CHECK constraints, keep indices in sync.
+ */
+export function initDb(): void {
+  sqlite.exec(`
+    CREATE TABLE IF NOT EXISTS tenants (
+      slug        TEXT PRIMARY KEY,
+      name        TEXT NOT NULL,
+      config_path TEXT NOT NULL,
+      created_at  INTEGER NOT NULL
+    );
+  `);
+
+  migrateJobsStatusIfNeeded();
+
+  const exists = sqlite
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'jobs'")
+    .get();
+  if (!exists) {
+    sqlite.exec(`CREATE TABLE IF NOT EXISTS ${JOBS_DDL.slice("CREATE TABLE ".length)}`);
+  }
+
+  sqlite.exec(OTHER_DDL);
+}

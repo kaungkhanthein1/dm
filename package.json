@@ -1,0 +1,35 @@
+{
+  "name": "dm-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Multi-tenant Digital Marketing & Growth Agent controlled via Telegram Bot",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "tsx src/index.ts",
+    "db:generate": "drizzle-kit generate",
+    "smoke": "tsx scripts/smoke.ts",
+    "test:pipeline": "tsx scripts/pipeline-test.ts",
+    "test:render": "tsx scripts/render-test.ts",
+    "quality": "tsx scripts/quality-live.ts",
+    "route": "tsx scripts/route-live.ts",
+    "test": "npm run typecheck && npm run smoke && npm run test:pipeline && npm run test:render",
+    "typecheck": "tsc --noEmit && tsc --noEmit --strict --target es2022 --module nodenext --moduleResolution nodenext --skipLibCheck scripts/*.ts"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.7.0",
+    "dotenv": "^16.4.7",
+    "drizzle-orm": "^0.38.3",
+    "grammy": "^1.31.0",
+    "playwright": "^1.66.0",
+    "tsx": "^4.19.2",
+    "yaml": "^2.7.0",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^22.10.5",
+    "drizzle-kit": "^0.30.1",
+    "typescript": "^5.7.3"
+  }
+}

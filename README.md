@@ -1,0 +1,316 @@
+# DM Agent — Multi-tenant Digital Marketing & Growth Agent
+
+A Telegram-controlled growth agent for multiple brand tenants. One operator,
+one bot: research markets, generate channel-native copy, score it for
+SEO / AEO / GEO, render branded PNG graphics on demand, approve via inline
+buttons, and publish through pluggable adapters.
+
+**Current phase: Phase 3** — Meta Graph + LinkedIn publisher adapters are in,
+chained after the local dry-run bundle. Publish confirmations with permalinks
+come back in Telegram.
+
+## Architecture
+
+```
+Telegram (you, admin-only)
+   │  /research  /create  /status  + inline approval buttons
+   ▼
+src/telegram/        grammY bot, strict chat-id auth, callback handlers
+src/jobs/            job state machine (SQLite via Drizzle)
+src/research/        web search + LLM → structured research brief
+src/content/         copywriter + deterministic SEO/AEO/GEO scorers
+src/render/          deterministic slide builder + Playwright HTML→PNG
+src/approvals/       approve / regenerate / draft state transitions
+src/publishers/      PublisherAdapter: dry-run + webhook + Meta + LinkedIn
+src/tenants/         zod-validated YAML loader  ← tenants/<slug>/ is DATA
+src/db/              schema + bootstrap DDL + CHECK migrations
+```
+
+Adding a new tenant (cafe, retail shop, …) = create `tenants/<name>/` with
+four YAML files. No core code changes.
+
+## Setup
+
+### 1. Telegram bot
+
+1. Message [@BotFather](https://t.me/BotFather) → `/newbot` → copy the token.
+2. Message [@userinfobot](https://t.me/userinfobot) → copy your numeric user id.
+   (This becomes `TELEGRAM_ADMIN_CHAT_ID`; only this chat can control the bot.)
+
+### 2. Environment
+
+```bash
+cp .env.example .env
+```
+
+| Variable | Required | Purpose |
+|---|---|---|
+| `TELEGRAM_BOT_TOKEN` | ✅ | BotFather token |
+| `TELEGRAM_ADMIN_CHAT_ID` | ✅ | Your numeric Telegram id — strict auth |
+| `LLM_API_KEY` | ✅ | OpenAI-compatible API key |
+| `LLM_BASE_URL` | | defaults to `https://api.openai.com/v1` (works with DeepSeek, Groq, Ollama, …) |
+| `LLM_MODEL` | | defaults to `gpt-4o-mini` |
+| `SEARCH_PROVIDER` | | `tavily` \| `serper` \| `brave` — enables live web research |
+| `SEARCH_API_KEY` | | key for the chosen provider (optional; falls back to LLM knowledge) |
+| `DATABASE_PATH` | | defaults to `./data/dm-agent.db` (SQLite) |
+| `PUBLISHER` | | `dryrun` (default) or `webhook` |
+| `PUBLISHER_WEBHOOK_URL` | | Make/n8n/Zapier endpoint when `PUBLISHER=webhook` |
+| `META_PAGE_ID` | | Facebook Page id — Meta adapter activates when set with the token |
+| `META_ACCESS_TOKEN` | | long-lived Page token (`pages_manage_posts`, `pages_read_user_content`) |
+| `META_GRAPH_BASE_URL` | | defaults to `https://graph.facebook.com/v23.0` |
+| `LINKEDIN_ORGANIZATION_ID` | | organization id — LinkedIn adapter activates when set with the token |
+| `LINKEDIN_ACCESS_TOKEN` | | OAuth token with `w_organization_social` + `r_organization_social` |
+| `LINKEDIN_API_BASE` | | defaults to `https://api.linkedin.com` |
+
+### 3. Playwright (design renderer)
+
+```bash
+npx playwright install chromium   # one-time ~200 MB download
+```
+
+Chromium is launched **on demand per render batch** and always closed in a
+`finally` block — no browser process stays resident between jobs.
+
+### 4. Run
+
+```bash
+npm install
+npm test           # typecheck + smoke + pipeline + render tests (offline)
+npm run dev        # starts the Telegram bot (long polling)
+```
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `/research <topic>` | Pain points, trending angles, keyword clusters, high-signal communities, outreach angles, sources |
+| `/create <brief>` | Multi-channel captions (LinkedIn/Facebook/X/Threads) + short-form script + web snippet + AEO answer block, each with SEO/AEO/GEO checklists |
+| `/create <brief> --research <jobId>` | Reuses a research brief's pain points & communities |
+| `/jsonld <jobId>` | Fetch the JSON-LD block for a finished content job (not dumped on every delivery) |
+| `/status` | Recent jobs and states |
+| `/tenants`, `/tenant <slug>` | List / switch the active brand tenant |
+| free text | **Routed by intent** (`src/telegram/intent.ts`): a brief becomes a `/create` job, anything else gets a short conversational reply |
+
+### Approval queue (inline buttons)
+
+Every content job arrives as: **rendered PNG album → summary message with
+buttons (+ `/jsonld` hint) → full copy + SEO/AEO/GEO checklists**.
+
+| Button | Transition |
+|---|---|
+| ✅ Approve & Publish | `awaiting_approval → approved → published` (runs `PUBLISHER` adapter, writes `output/published/<jobId>/`) |
+| 🔄 Regenerate Design | Re-renders the next design set (`full → cards → carousel-only`), same job, buttons stay valid |
+| ✍️ Regenerate Copy | Spawns a child job with the same brief; parent → `regenerating` |
+| 💾 Save Draft | `awaiting_approval → archived` (local only, nothing published) |
+
+Job states: `queued → running → awaiting_approval → approved / published /
+archived`, plus `regenerating`, `completed` (research) and `failed`.
+
+### Design renderer
+
+- `hero` 1080×1080 insight card · `proof` 1080×1350 case-study card ·
+  `carousel` 4-slide 1080×1350 set (hook → insight → proof → CTA)
+- Slide copy is extracted **deterministically** from the content package +
+  tenant YAML — no extra LLM calls, no fabricated proof.
+- Styled purely from `brand.yaml` tokens (Co-define: `#0E1512` / `#16201B`
+  surface, `#4ADE80` mint, `#A3B3AC` sage) with a subtle grid, mint glow
+  and glass card. **System font stack only — zero network font fetches.**
+- PNGs land in `output/<tenant>/<jobId>/`; a re-render clears the previous
+  set so publishing never picks up stale images.
+
+### Publishers
+
+The approval button runs **every configured adapter in order** (chain in
+`src/publishers/index.ts`), and the Telegram confirmation lists each
+adapter's verdict with its permalink:
+
+1. **dry-run — always first**: writes a ready-to-post bundle to
+   `output/published/<jobId>/` — `bundle.json`, `post-<channel>.txt` per
+   channel, `jsonld.json`, copied PNGs, hashtags, `MANIFEST.txt`. This is
+   the durable local record even if a live channel fails mid-publish.
+2. **webhook** — when `PUBLISHER=webhook`: POSTs the same payload to
+   `PUBLISHER_WEBHOOK_URL` (Make / n8n / Zapier).
+3. **Meta** — when `META_PAGE_ID` + `META_ACCESS_TOKEN` are set:
+   `POST /<page>/photos` with the hero PNG + Facebook caption, then
+   resolves the `permalink_url`.
+4. **LinkedIn** — when `LINKEDIN_ORGANIZATION_ID` + `LINKEDIN_ACCESS_TOKEN`
+   are set: register upload → PUT the PNG → `POST /rest/posts` with the
+   LinkedIn caption; **falls back to text-only** if media upload fails so
+   copy never gets stuck. Permalink: `linkedin.com/feed/update/<urn>`.
+
+Each adapter implements `PublisherAdapter` (`publish(assets) →
+PublishResult`) from `src/publishers/types.ts`; `DryRunPublisher` is the
+reference implementation. New channels register in
+`src/publishers/index.ts`.
+
+### Going live (Phase 3)
+
+**Meta (Facebook Page):** Graph Explorer → your app → add
+`pages_manage_posts` + `pages_read_user_content` + `pages_read_engagement`
+→ get a user token → exchange for a **long-lived Page token**
+(`GET /oauth/access_token?grant_type=fb_exchange_token…` then
+`GET /<page>?fields=access_token`). Put the Page id + token in `.env`.
+
+**LinkedIn (organization page):** create an app at
+`developer.linkedin.com` → add the *Sign In with LinkedIn using OpenID*
+product if needed → OAuth 2 with `w_organization_social` +
+`r_organization_social` → copy the organization id from
+`/v2/organizationMembers?q=me` → put id + token in `.env`.
+
+Adapters activate automatically once their env pair is present — nothing
+else to wire. Unconfigured adapters simply never run.
+
+## Deployment (AWS Elastic Beanstalk)
+
+The bot long-polls Telegram from a single `t3.micro` in `ap-southeast-2`
+(Node.js 22 platform), so it keeps answering without the Mac awake. The
+existing `tourapp-server` application is untouched.
+
+**What ships, and what deliberately doesn't**
+
+| File | Role |
+|---|---|
+| `.ebignore` | Keeps `.env`, `node_modules/`, `data/` and `output/` out of the source bundle. **Secrets are never uploaded.** |
+| `.ebextensions/10-runtime.config` | Persistent paths (`DATABASE_PATH`/`OUTPUT_DIR` → `/var/app/data`, which survives redeploys), `PLAYWRIGHT_BROWSERS_PATH`, 1 GB swap for Chromium on 1 GB RAM, and a one-time Chromium install to `/opt`. |
+| `.ebextensions/20-chromium.config` | The RPM list Chromium needs. Playwright's `install-deps` only speaks apt, so Amazon Linux 2023 needs these names by hand — each one verified against the `amazonlinux:2023` image. |
+
+**Deploy**
+
+```bash
+scripts/verify-eb-stack.sh        # local preflight: same packages, same Node
+                                  #   major, real PNG rendering in Docker —
+                                  #   catches config errors before AWS charges
+eb init dm-agent --region ap-southeast-2 --platform node.js-22   # once
+eb create dm-agent-env --single --instance_type t3.micro --timeout 30 \
+        --envvars TELEGRAM_BOT_TOKEN=… TELEGRAM_ADMIN_CHAT_ID=… \
+                  LLM_BASE_URL=… LLM_API_KEY=… LLM_MODEL=… \
+                  SEARCH_PROVIDER=tavily SEARCH_API_KEY=…   # from .env
+eb deploy
+eb events                          # deploy progress
+eb health                          # per-instance health, no log perms needed
+```
+
+Secrets (`TELEGRAM_*`, `LLM_API_KEY`, `SEARCH_API_KEY`) go in `.env` and are
+passed with `--envvars` / `eb setenv` — never committed, never in
+`.ebextensions`. Add or change them later with `eb setenv KEY=value`, which
+restarts the app.
+
+`eb logs` fails with **403** under the current IAM user (`Chase` has no
+`elasticbeanstalk:RetrieveLogs`), and there is no key pair for `eb ssh`
+(`ec2:CreateKeyPair` is denied too). Read application output this way instead
+— `retrieve-environment-info` returns a pre-signed S3 URL, fetched directly
+with `s3:GetObject`, which the same user does have:
+
+```bash
+aws elasticbeanstalk request-environment-info \
+  --environment-name dm-agent-env --info-type tail --region ap-southeast-2
+aws elasticbeanstalk retrieve-environment-info \
+  --environment-name dm-agent-env --info-type tail --region ap-southeast-2 \
+  --query 'EnvironmentInfo[0].Message' --output text > /tmp/url.txt
+KEY=$(sed 's|https://[^/]*/||' /tmp/url.txt | cut -d'?' -f1)
+aws s3 cp "s3://elasticbeanstalk-ap-southeast-2-544341920404/$KEY" /tmp/tail.log
+grep 'web\[' /tmp/tail.log        # app stdout
+```
+
+The tail is **cached** — if it looks stale, re-run `request-environment-info`
+first, and expect `None` back if a snapshot isn't ready yet.
+
+Four platform behaviours worth knowing before changing anything:
+
+- **Do not set `PORT`.** The platform injects it with the port nginx
+  proxies to; overriding it fails the health check. It comes up as `:8080`.
+- **`/var/app/current` is replaced on every deploy.** The SQLite database
+  and rendered PNGs live in `/var/app/data` for that reason.
+- **Run one long-poller.** Once AWS is polling, stop the local
+  `npm run dev` — two pollers on one token fight over updates.
+- **The box is IPv4-only but has an IPv6 address.** `ens5` carries a global
+  IPv6 with no route, so Node's happy-eyeballs (`autoSelectFamily`, default
+  on since v20) picks the IPv6 candidate for `api.telegram.org` and dies at
+  its 250 ms attempt timeout — grammY then retries forever and the bot never
+  comes online while `/health` stays 200. `src/index.ts` calls
+  `setDefaultAutoSelectFamily(false)` at import time, and
+  `.ebextensions/10-runtime.config` sets `NODE_OPTIONS=--dns-result-order=ipv4first`.
+  Remove either and the bot silently stops. `/health` reports `bot`,
+  `probe` and `net` so this is visible without SSH.
+
+## Content quality
+
+Deterministic scores can be fooled — copy with a hook, a CTA and a number
+still reads like soup. `/create` therefore runs a three-stage loop:
+
+1. **Draft** — one LLM call, strict JSON shape.
+2. **Hard-spec repair** — `src/content/specs.ts` checks the things an LLM
+   happily requests and then ignores: char limits per channel, 3+ line
+   structure, hook length, explicit CTA, 400–1200-word body, 30–110-word
+   AEO answer, 3–5 headings, and communities copied from the research
+   brief. Failures are sent back **once** as an exact, numbered list.
+3. **Substance → adaptive editor** — `src/content/substance.ts` scores
+   what the copy actually *says*: clichéd openers, corporate filler,
+   claimable-fact boilerplate splices, naked fact sentences in the body,
+   concrete-vs-abstract density, sentence variety and vague sentences.
+   Only parts below `SUBSTANCE_PASS_SCORE` (90) get rewritten, and the
+   rewrite is kept only if it scores better and still passes the specs.
+   A clean draft costs **zero** extra calls.
+
+**Grounding is mandatory.** `/create` without `--research` runs a
+lightweight research pass first, and `targetCommunities` is filtered to
+brief entries only — venues can never be invented.
+
+**Scoring is honest:** `total = 0.4 × substance + 0.6 × avg(seo, aeo, geo)`,
+so vague copy cannot report 96/100. Telegram shows the substance score,
+whether the brief was linked/auto, and which repair/editor passes ran.
+
+```bash
+npm run quality                 # live run against the real LLM (uses .env)
+npm run quality "your topic"    # …with a custom topic
+DEBUG_QUALITY=1 npm run quality # also prints why a pass was skipped
+```
+
+## Tenant configuration
+
+```
+tenants/co-define/
+├── brand.yaml         identity, voice rules, visual tokens (#0E1512 / #4ADE80 …)
+├── services.yaml      service catalog: pains, deliverables, stack, keywords
+├── case-studies.yaml  verifiable portfolio proof (GEO)
+└── seo-aeo.yaml       primary keywords, clusters, buyer Q&A, entities, JSON-LD facts
+```
+
+All four files are validated with zod at startup — a broken tenant fails
+fast with a readable error instead of producing bad content.
+
+> ⚠️ YAML gotcha: quote any list item containing `: ` (e.g. `- "scaling problems: …"`),
+> otherwise YAML parses it as an object and validation fails.
+
+## Testing
+
+```bash
+npm test                # everything below, in order
+npm run typecheck       # strict TypeScript (src + scripts)
+npm run smoke           # offline: tenant YAML, DB, scorers, formatters
+npm run test:pipeline   # full pipeline vs mock LLM: research, create, quality
+                        #   loop (draft → repair → editor), free-text intent
+                        #   routing, auto-research grounding, job states
+npm run test:render     # renders all design sets, verifies PNG dimensions
+                        #   (IHDR), Chromium cleanup, approval transitions,
+                        #   and the full publisher chain against local mock
+                        #   endpoints (webhook + Meta Graph + LinkedIn REST)
+```
+
+Live paths (LLM, Telegram) need real `.env` values; run `npm run dev` and
+send `/research qr ordering for cafes` from your admin account, or exercise
+one path directly:
+
+```bash
+npm run quality "QR ordering for cafes"   # research → content, prints the package
+npm run route                             # free-text intent routing, 5 messages
+```
+
+## Roadmap
+
+- **Phase 3 (done)** — Meta Graph + LinkedIn adapters, chained publishing,
+  per-adapter verdicts and permalinks back in Telegram.
+- Later: publish scheduling, per-tenant font bundling, carousel copy
+  variants, more channels (X/Threads APIs).
+
+See `AGENT.md` for the rules that keep this codebase consistent.

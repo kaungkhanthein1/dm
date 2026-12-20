@@ -1,0 +1,35 @@
+caseStudies:
+  - slug: mingalar-menu
+    client: Mingalar Menu
+    summary: >
+      QR-based digital menu and ordering system for restaurants — customers
+      scan, browse, and order from their phones; staff manage the menu and
+      orders from a single dashboard.
+    metrics:
+      - paper menus replaced with live QR ordering
+      - orders managed end-to-end from one dashboard
+    tech: [Next.js, React, TypeScript, Tailwind CSS, PostgreSQL]
+    url: https://co-define.vercel.app
+
+  - slug: apple-things
+    client: Apple Things
+    summary: >
+      E-commerce storefront built for a modern retail brand — fast product
+      browsing, smooth checkout, and a maintainable codebase the client's
+      team can extend.
+    metrics:
+      - "full storefront: catalog, cart and checkout flow"
+      - production deployment with handover docs
+    tech: [Next.js, React, TypeScript, Tailwind CSS]
+    url: https://co-define.vercel.app
+
+  - slug: ramon-cafe
+    client: Ramon Cafe
+    summary: >
+      Digital presence for a cafe brand — clean, minimalist web experience
+      reflecting the in-store identity and driving visit and order intent.
+    metrics:
+      - brand-aligned minimalist web experience
+      - mobile-first layout tuned for local search traffic
+    tech: [Next.js, React, Tailwind CSS]
+    url: https://co-define.vercel.app

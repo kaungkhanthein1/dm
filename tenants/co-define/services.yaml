@@ -1,0 +1,93 @@
+services:
+  - slug: mobile-web-development
+    name: Mobile & Web Development
+    description: >
+      Native and cross-platform mobile apps (iOS, Android, Expo/React Native)
+      and custom web platforms built with Next.js, React and TypeScript —
+      from MVP to production scale.
+    painPoints:
+      - existing agency or freelancer work is buggy and hard to maintain
+      - no in-house engineering team, so every iteration is slow and expensive
+      - app Store submission and release processes are a black box
+      - the current website or app can't handle growing traffic or features
+      - "vendor lock-in: previous codebase is undocumented and unportable"
+    deliverables:
+      - production mobile app (iOS + Android)
+      - production web application
+      - CI/CD pipeline and deployment setup
+      - handover documentation and source code ownership
+    techStack: [Next.js, React, TypeScript, Expo, React Native, Tailwind CSS]
+    keywordClusters:
+      - custom mobile app development
+      - react native app agency
+      - next.js web development
+      - hire app developers for mvp
+
+  - slug: pos-saas-solutions
+    name: POS & SaaS Solutions
+    description: >
+      Custom point-of-sale systems and multi-tenant SaaS platforms — ordering,
+      payments, inventory, and reporting — engineered for real operating
+      environments like cafes, restaurants and retail.
+    painPoints:
+      - off-the-shelf POS charges per-terminal fees and can't be customized
+      - staff find the current system slow, confusing, or offline-fragile
+      - "data is trapped: no reporting across locations or channels"
+      - QR ordering and delivery integrations don't talk to the POS
+      - replacing a legacy POS without interrupting daily operations
+    deliverables:
+      - custom POS application (tablet + web)
+      - menu/inventory/catalog management dashboard
+      - payments, QR ordering and receipt integrations
+      - analytics and reporting views
+    techStack: [Next.js, TypeScript, PostgreSQL, Docker, Tailwind CSS]
+    keywordClusters:
+      - custom pos system for restaurant
+      - pos system development cost
+      - qr ordering system for cafe
+      - saas platform development agency
+
+  - slug: ui-ux-design
+    name: UI/UX Design
+    description: >
+      Research-driven product design: user flows, wireframes, and polished
+      interface systems delivered in Figma and handed off ready to build.
+    painPoints:
+      - product looks dated or inconsistent across screens
+      - developers guessing at layouts because design isn't systematized
+      - users abandoning onboarding or checkout flows
+      - redesign proposals with no user research to justify them
+    deliverables:
+      - user flows and wireframes
+      - high-fidelity UI in Figma with a component library
+      - interactive prototype for validation
+      - developer handoff specs
+    techStack: [Figma, Tailwind CSS]
+    keywordClusters:
+      - ui ux design agency
+      - saas product design
+      - app redesign service
+      - figma design system
+
+  - slug: backend-api-integration
+    name: Backend & API Integration
+    description: >
+      Solid APIs and backend services that connect payment gateways, delivery
+      platforms, CRMs and third-party tools — with PostgreSQL, Dockerized
+      deployments and integrations that don't break at 2am.
+    painPoints:
+      - integrations break silently and no one notices until customers do
+      - no documentation or tests on the existing API layer
+      - data sync issues between POS, delivery apps and accounting
+      - "scaling problems: slow queries, no caching, single points of failure"
+    deliverables:
+      - documented REST/JSON API layer
+      - third-party integrations (payments, delivery, CRM, messaging)
+      - database schema design and optimization
+      - monitoring, logging and deployment pipeline
+    techStack: [PostgreSQL, Docker, Next.js, TypeScript]
+    keywordClusters:
+      - api integration services
+      - backend development agency
+      - payment gateway integration
+      - legacy system modernization

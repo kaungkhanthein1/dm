@@ -1,0 +1,16 @@
+node_modules/
+dist/
+data/
+output/
+.cache/
+.qodo/
+.env
+*.db
+*.db-shm
+*.db-wal
+.DS_Store
+
+# Elastic Beanstalk Files
+.elasticbeanstalk/*
+!.elasticbeanstalk/*.cfg.yml
+!.elasticbeanstalk/*.global.yml

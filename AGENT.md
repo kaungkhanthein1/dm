@@ -1,0 +1,157 @@
+# AGENT.md — Rules for working in this codebase
+
+## What this project is
+
+Multi-tenant Digital Marketing & Growth Agent ("DM Agent"). A single operator
+controls it through a Telegram bot. Tenant brand knowledge lives in
+`tenants/<slug>/` YAML — core code must stay tenant-agnostic.
+
+## Hard rules
+
+1. **Tenants are data, never code.** Never hardcode a brand name, color,
+   service, client, or keyword in `src/`. If a brand detail is needed, it
+   belongs in the tenant YAML and must be read through
+   `src/tenants/loader.ts`. New tenant = new folder, zero core changes.
+2. **Never fabricate proof.** Client names, metrics, testimonials, and
+   portfolio claims may only come from `case-studies.yaml`. Prompts must
+   instruct the LLM not to invent clients or numbers, and stay that way.
+3. **Scoring stays deterministic.** `src/content/seo.ts`, `aeo.ts`, and
+   `geo.ts` are pure functions with no LLM calls. LLM drafts; checkers score.
+   Don't move scoring into prompts.
+4. **Admin auth is strict.** Only `TELEGRAM_ADMIN_CHAT_ID` may trigger any
+   action. The middleware in `src/telegram/bot.ts` must silently ignore all
+   other chats — no exceptions, no "admin-like" fallbacks.
+5. **Secrets only via env.** Read configuration through `src/config.ts`
+   (zod-validated). Never read `process.env` elsewhere, never commit `.env`.
+6. **Validate at the boundary.** Any LLM JSON output must pass a zod schema
+   (`researchBriefSchema`, `contentPackageSchema`, tenant schemas) before use.
+   Failed validation = job failure with a readable error, not silent garbage.
+7. **Respect Telegram limits.** Messages cap at 4096 chars — always send
+   long output through `splitMessage()` in `src/telegram/format.ts`.
+8. **Lightweight by design.** No resident browser/model daemons. The
+   Playwright renderer launches on demand per job and MUST always close the
+   browser in a `finally` block (see `src/render/renderer.ts`).
+9. **No dead adapters.** Publishers implement `PublisherAdapter`
+   (`publish(assets) → PublishResult`) from `src/publishers/types.ts`;
+   `DryRunPublisher` is the reference implementation. New channels
+   register in `src/publishers/index.ts` and MUST activate from env
+   config only (no code change to turn one on) — dry-run always runs
+   first so a live failure never loses the local bundle.
+10. **Slide copy stays deterministic.** `src/render/design.ts` extracts
+    slide text from the content package + tenant YAML only — never add an
+    LLM call to the renderer, never invent proof on a card.
+11. **One design set per job.** Re-rendering clears previous PNGs in
+    `output/<tenant>/<jobId>/` so approval/publish can't pick up stale art.
+12. **Approval transitions are centralized.** All button outcomes go through
+    `src/approvals/queue.ts` (`approveAndPublish`, `saveDraft`,
+    `regenerateCopy`, design-version helpers) — callback handlers in
+    `src/telegram/bot.ts` must not update job status directly.
+13. **Substance is scored, not asserted.** `src/content/substance.ts` and
+    `src/content/specs.ts` are pure functions (no LLM calls) and are the
+    only thing that decides whether copy is weak. The adaptive editor pass
+    in `src/content/copywriter.ts` may run **only** when they report a
+    failure, and its output is kept only if it scores better and still
+    passes the specs. Never weaken a checker to make a score look better.
+14. **Grounding beats fluency.** A content job without a linked brief runs
+    research first (`src/jobs/runner.ts`), and `targetCommunities` is
+    filtered to brief entries. Invented venues are a bug, not a fallback —
+    if research fails, ship with an empty community list instead.
+15. **Free text is routed, never assumed.** `bot.on("message:text")` must go
+    through `routeFreeText()` in `src/telegram/intent.ts` — casual messages
+    get a short reply, only briefs spawn jobs. Never wire raw text straight
+    into `handleCreate`, and never dump JSON-LD into the chat (it is
+    `/jsonld <jobId>` on demand).
+16. **Deployment invariants.** Never set `PORT` in `.ebextensions` or
+    `eb setenv` — Elastic Beanstalk injects it with the port nginx proxies
+    to, and overriding it fails the health check. Never put a secret in
+    `.ebextensions` (they are committed; secrets go in `eb setenv`). State
+    that must survive a redeploy — `DATABASE_PATH`, `OUTPUT_DIR` — lives
+    under `/var/app/data`, because `/var/app/current` is replaced wholesale.
+    Verify renderer assumptions with `scripts/verify-eb-stack.sh` before
+    deploying.
+17. **Keep `setDefaultAutoSelectFamily(false)`.** The instance has a global
+    IPv6 address on `ens5` with no IPv6 route, so Node's happy-eyeballs picks
+    the IPv6 candidate and times out after 250 ms instead of falling back to
+    IPv4 — every Telegram call fails, grammY retries forever, and the bot
+    never starts while `/health` still returns 200. It is called at import
+    time in `src/index.ts` (before any socket opens) alongside
+    `NODE_OPTIONS=--dns-result-order=ipv4first` in `.ebextensions`. Diagnose
+    with the `/health` `probe` and `net` fields — never by SSH, which this
+    account cannot do.
+18. **LLM failures are per-model and per-shape; diagnose before swapping
+    keys.** A persistent 429 is usually *that model's* quota, not the key —
+    `gemini-3-flash-preview` was exhausted while `gemini-2.5-flash` answered
+    8/8, and the key itself was fine. 503s here are load-dependent and hit
+    large `max_tokens` + `response_format: json_object` requests hardest.
+    `src/llm/client.ts` backs off ~45 s for 429/503 — do not shorten it.
+19. **A repair must verify the thing it repaired.** `repairSpecs` used to
+    return as soon as the *schema* parsed, so `repaired: true` could ship a
+    353-word body against a 400-word minimum. It now re-runs `validateSpecs`
+    and only reports progress it can prove; a short `webSnippet.body` gets
+    its own `repairBody()` call, because re-emitting the whole package to fix
+    one field makes the model compress that field.
+
+## Conventions
+
+- TypeScript strict, ESM, NodeNext — imports use explicit `.js` extensions.
+- File-per-responsibility; pipelines in `src/<module>/pipeline.ts`.
+- Naming: `runX()` for pipelines (`runResearch`, `runCreate`), `scoreX()` for
+  checkers, `formatX()` for Telegram rendering.
+- Errors thrown from pipelines are user-facing: they surface verbatim in
+  Telegram job failures, so make them actionable.
+- Tenant YAML list items containing `: ` must be quoted, or YAML parses them
+  as objects (validation will catch it — fix by quoting).
+
+## Verifying changes
+
+```bash
+npm test                # typecheck + smoke + pipeline + render (must pass)
+npm run smoke           # offline: tenants, DB, scorers, formatters
+npm run test:pipeline   # full pipeline vs mock LLM: research, create, job states
+npm run test:render     # PNG dimensions, Chromium cleanup, approval + publishers
+npm run quality         # LIVE: research → content vs the real LLM (uses .env)
+npm run route           # LIVE: free-text intent routing vs the real LLM
+npm run dev             # only with real .env keys
+scripts/verify-eb-stack.sh # Docker: AL2023 + Chromium + full suite, no AWS spend
+```
+
+When changing content logic, extend `scripts/smoke.ts` (or
+`scripts/pipeline-test.ts` / `scripts/render-test.ts`) with a case that
+would have failed before the change. `scripts/pipeline-test.ts` mocks the
+LLM so the whole draft → repair → editor chain is asserted offline.
+
+## Phase status
+
+- **Phase 1 (done)**: Telegram bot, tenant config, research + content
+  pipeline, SQLite job state, SEO/AEO/GEO scoring, JSON-LD, formatting.
+- **Phase 2 (done)**: Playwright HTML→PNG renderer (hero / proof / 4-slide
+  carousel, tenant-token styled, Inter bundled as a data URI plus a system
+  fallback so every host renders identically with zero network requests,
+  on-demand browser with `finally` cleanup), Telegram media delivery + inline
+  approval queue
+  (approve / regenerate design / regenerate copy / save draft), state
+  transitions `awaiting_approval → approved → published → archived`,
+  DryRunPublisher bundle output + WebhookPublisher.
+- **Phase 3 (done)**: Meta Graph + LinkedIn adapters behind the same
+  `PublisherAdapter` interface. `publishAssets()` in
+  `src/publishers/index.ts` runs a fixed chain — dry-run bundle first
+  (durable local record), then webhook, Meta, LinkedIn for each adapter
+  whose env pair is configured. Per-adapter verdicts + permalinks flow
+  back into the Telegram confirmation and the `publications` table.
+- **Quality layer (done)**: deterministic substance checkers
+  (`src/content/substance.ts`) + hard-spec validator
+  (`src/content/specs.ts`), one targeted repair call when specs fail, an
+  adaptive editor pass that fires only below the substance pass score,
+  auto-research grounding for unlinked `/create`, honest scoring
+  (`total` is 40% substance), and a retrying JSON parser in
+  `src/llm/client.ts`. Verify live with `npm run quality`.
+- **Routing & delivery (done)**: free text is classified by
+  `src/telegram/intent.ts` (one model call → brief becomes a job, anything
+  else gets a short reply; deterministic fast paths for obvious shapes),
+  JSON-LD moved to `/jsonld <jobId>`, and design headlines are clamped at a
+  sentence/clause boundary instead of mid-phrase. Verify with `npm run route`.
+- **Next**: publish scheduling, more channel APIs (X/Threads).
+
+Jobs in `awaiting_approval` are waiting on the inline buttons; the state
+machine in `src/approvals/queue.ts` is the single source of truth — extend
+it, don't bypass it.

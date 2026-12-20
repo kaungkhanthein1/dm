@@ -1,0 +1,37 @@
+slug: co-define
+name: Co-define
+tagline: Simple, easy-to-use digital products
+description: >
+  Co-define is a full-stack software & product agency that designs, builds,
+  and ships simple, easy-to-use digital products — mobile apps, web platforms,
+  POS systems, and SaaS tools — for startups and growing businesses.
+
+voice:
+  tone:
+    - confident but not boastful
+    - plain-spoken and practical
+    - technically credible
+    - friendly and partnership-oriented
+  do:
+    - lead with the user/customer outcome, not the tech
+    - use concrete proof (real projects, real stack) to back claims
+    - keep sentences short; prefer active voice
+    - speak to founders, operators and business owners as peers
+  dont:
+    - buzzword soup ("synergy", "disrupt", "cutting-edge solutions")
+    - unverifiable superlatives ("best agency in the world")
+    - long jargon-heavy paragraphs
+    - promises of timelines or pricing that aren't in the brief
+
+links:
+  website: https://co-define.vercel.app
+
+visual:
+  colors:
+    bg: "#0E1512"        # dark forest / charcoal
+    surface: "#16201B"   # raised card surface
+    primary: "#4ADE80"   # vibrant mint green accent
+    text: "#FFFFFF"      # crisp white typography
+    muted: "#A3B3AC"     # sage-gray secondary text
+  radius: 16px
+  font: "Inter, sans-serif"

@@ -1,0 +1,58 @@
+import "dotenv/config";
+import { z } from "zod";
+
+const envSchema = z.object({
+  TELEGRAM_BOT_TOKEN: z.string().min(1, "TELEGRAM_BOT_TOKEN is required"),
+  TELEGRAM_ADMIN_CHAT_ID: z
+    .string()
+    .min(1, "TELEGRAM_ADMIN_CHAT_ID is required"),
+
+  LLM_BASE_URL: z.string().url().default("https://api.openai.com/v1"),
+  LLM_API_KEY: z.string().default(""),
+  LLM_MODEL: z.string().default("gpt-4o-mini"),
+
+  SEARCH_PROVIDER: z
+    .enum(["", "tavily", "serper", "brave"])
+    .default(""),
+  SEARCH_API_KEY: z.string().default(""),
+
+  DATABASE_PATH: z.string().default("./data/dm-agent.db"),
+  PORT: z.coerce.number().int().default(3000),
+  // Where Playwright's browsers live. Set by .ebextensions on Elastic
+  // Beanstalk (a persistent /opt path); empty locally means Playwright's
+  // default user cache is used.
+  PLAYWRIGHT_BROWSERS_PATH: z.string().default(""),
+
+  PUBLISHER: z.enum(["dryrun", "webhook"]).default("dryrun"),
+  PUBLISHER_WEBHOOK_URL: z.string().default(""),
+
+  // Meta (Facebook Pages) — adapter activates when both are set
+  META_PAGE_ID: z.string().default(""),
+  META_ACCESS_TOKEN: z.string().default(""),
+  META_GRAPH_BASE_URL: z.string().default("https://graph.facebook.com/v23.0"),
+
+  // LinkedIn — adapter activates when both are set
+  LINKEDIN_ORGANIZATION_ID: z.string().default(""),
+  LINKEDIN_ACCESS_TOKEN: z.string().default(""),
+  LINKEDIN_API_BASE: z.string().default("https://api.linkedin.com"),
+});
+
+export type Env = z.infer<typeof envSchema>;
+
+function loadEnv(): Env {
+  const parsed = envSchema.safeParse(process.env);
+  if (!parsed.success) {
+    const issues = parsed.error.issues
+      .map((i) => `  - ${i.path.join(".")}: ${i.message}`)
+      .join("\n");
+    console.error(`Invalid environment configuration:\n${issues}`);
+    console.error("\nCopy .env.example to .env and fill in the values.");
+    process.exit(1);
+  }
+  return parsed.data;
+}
+
+export const env: Env = loadEnv();
+
+/** Only this chat id may control the bot. */
+export const ADMIN_CHAT_ID = env.TELEGRAM_ADMIN_CHAT_ID;

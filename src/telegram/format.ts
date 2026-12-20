@@ -1,0 +1,222 @@
+import type { ResearchBrief } from "../research/pipeline.js";
+import type { ContentPackage, ChannelVariant } from "../content/copywriter.js";
+import type { SeoCheck, SeoReport } from "../content/seo.js";
+import type { AeoReport } from "../content/aeo.js";
+import type { GeoReport } from "../content/geo.js";
+
+const TG_LIMIT = 4096;
+
+/** Split a long string into Telegram-safe chunks on line boundaries. */
+export function splitMessage(text: string, limit = TG_LIMIT - 200): string[] {
+  if (text.length <= limit) return [text];
+  const chunks: string[] = [];
+  let remaining = text;
+  while (remaining.length > limit) {
+    let cut = remaining.lastIndexOf("\n", limit);
+    if (cut < limit * 0.5) cut = limit;
+    chunks.push(remaining.slice(0, cut));
+    remaining = remaining.slice(cut).replace(/^\n+/, "");
+  }
+  if (remaining.trim()) chunks.push(remaining);
+  return chunks;
+}
+
+function failedChecks(checks: SeoCheck[]): string {
+  const failed = checks.filter((c) => !c.passed);
+  if (!failed.length) return "✅ all checks passed";
+  return failed.map((c) => `  ✗ ${c.name} — ${c.detail}`).join("\n");
+}
+
+function reportLine(name: string, r: { score: number; maxScore: number }): string {
+  return `${name}: ${r.score}/${r.maxScore}`;
+}
+
+export function formatResearch(brief: ResearchBrief, jobId: string): string {
+  const lines: string[] = [];
+  lines.push(`🔬 RESEARCH BRIEF  ·  job ${jobId}`);
+  lines.push(`📌 ${brief.topic}`);
+  lines.push("");
+  lines.push(`🎯 ${brief.objective}`);
+  lines.push("");
+  lines.push(`😖 PAIN POINTS (${brief.painPoints.length})`);
+  brief.painPoints.forEach((p, i) => lines.push(`${i + 1}. ${p}`));
+  lines.push("");
+  lines.push(`📈 TRENDING ANGLES`);
+  brief.trendingAngles.forEach((a, i) => lines.push(`${i + 1}. ${a}`));
+  lines.push("");
+  lines.push(`🔑 KEYWORD CLUSTERS`);
+  for (const c of brief.keywordClusters) {
+    lines.push(`• ${c.cluster}: ${c.keywords.join(", ")}`);
+  }
+  lines.push("");
+  lines.push(`🌐 HIGH-SIGNAL COMMUNITIES (${brief.communities.length})`);
+  brief.communities.forEach((c, i) => {
+    lines.push(`${i + 1}. ${c.name} (${c.platform})${c.url ? `\n   ${c.url}` : ""}`);
+    lines.push(`   → ${c.why}`);
+  });
+  lines.push("");
+  lines.push(`💬 OUTREACH ANGLES`);
+  brief.outreachAngles.forEach((a, i) => lines.push(`${i + 1}. ${a}`));
+  lines.push("");
+  lines.push(`💡 CONTENT IDEAS`);
+  brief.contentIdeas.forEach((a, i) => lines.push(`${i + 1}. ${a}`));
+  if (brief.sources.length) {
+    lines.push("");
+    lines.push(`📚 SOURCES`);
+    brief.sources.slice(0, 10).forEach((s) => lines.push(`• ${s.title} — ${s.url}`));
+  }
+  lines.push("");
+  lines.push(`Status: completed · full JSON stored in DB`);
+  return lines.join("\n");
+}
+
+function formatChannel(v: ChannelVariant): string {
+  return [
+    `━━ ${v.channel.toUpperCase()} ━━ ${v.caption.length}/${v.charLimit} chars${v.withinLimit ? " ✅" : " ❌ OVER LIMIT"}`,
+    `Score: ${v.report.score}/${v.report.maxScore}`,
+    "",
+    v.caption,
+    "",
+  ].join("\n");
+}
+
+export function formatContent(pkg: ContentPackage, jobId: string, brief: string): string {
+  const lines: string[] = [];
+  lines.push(`✍️ CONTENT PACKAGE  ·  job ${jobId}`);
+  lines.push(`📝 ${brief.slice(0, 120)}${brief.length > 120 ? "…" : ""}`);
+  lines.push(`🧩 service: ${pkg.serviceSlug}`);
+  const q = pkg.quality ?? {
+    grounded: false,
+    repaired: false,
+    editorApplied: false,
+    specFailures: [] as string[],
+    substanceIssues: [] as string[],
+  };
+  const groundingInfo = pkg.grounding ?? { source: "none" as const, topic: "" };
+  const substance: number | undefined = pkg.scores.substance;
+  lines.push(
+    `📊 scores — SEO ${pkg.scores.seo}/100 · AEO ${pkg.scores.aeo}/100 · GEO ${pkg.scores.geo}/100 · SUBSTANCE ${
+      substance === undefined ? "n/a" : `${substance}/100`
+    } · overall ${pkg.scores.total}/100`
+  );
+  const grounding =
+    groundingInfo.source === "none"
+      ? "⚠️ no research brief"
+      : `🔎 grounded: ${groundingInfo.source === "auto" ? "auto-research" : "linked brief"}${groundingInfo.topic ? ` (${groundingInfo.topic})` : ""}`;
+  const passes = [
+    q.repaired ? "🔧 spec-repair" : null,
+    q.editorApplied ? "🩺 editor pass" : null,
+    q.specFailures.length ? `❌ ${q.specFailures.length} spec failure(s)` : "✅ specs met",
+    q.substanceIssues.length
+      ? `⚠️ ${q.substanceIssues.length} substance issue(s)`
+      : "✅ substance clean",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  lines.push(`${grounding}\n${passes}`);
+  if (q.specFailures.length) {
+    q.specFailures.slice(0, 5).forEach((f) => lines.push(`  ✗ ${f}`));
+  }
+  if (q.substanceIssues.length) {
+    q.substanceIssues.slice(0, 5).forEach((f) => lines.push(`  ✗ ${f}`));
+  }
+  lines.push("");
+
+  for (const v of pkg.channels) lines.push(formatChannel(v));
+
+  lines.push("━━ SHORT-FORM SCRIPT ━━");
+  lines.push(pkg.shortFormScript);
+  lines.push("");
+
+  lines.push("━━ WEB / BLOG SNIPPET ━━");
+  lines.push(`Title: ${pkg.webSnippet.title}`);
+  lines.push(`Meta:  ${pkg.webSnippet.metaDescription}`);
+  lines.push(`H2/H3: ${pkg.webSnippet.headings.join(" | ")}`);
+  lines.push("");
+  lines.push(pkg.webSnippet.body);
+  lines.push("");
+
+  lines.push("━━ AEO ANSWER BLOCK ━━");
+  lines.push(`Q: ${pkg.aeoReport.answerBlock.question}`);
+  lines.push(`A: ${pkg.aeoReport.answerBlock.answer}`);
+  lines.push("");
+
+  lines.push("━━ CHECKLISTS ━━");
+  lines.push(
+    `SEO ${reportLine("", pkg.seoReport)} — failed:\n${failedChecks(pkg.seoReport.checks)}`
+  );
+  lines.push("");
+  lines.push(
+    `AEO ${reportLine("", pkg.aeoReport)} — failed:\n${failedChecks(pkg.aeoReport.checks)}`
+  );
+  lines.push("");
+  lines.push(
+    `GEO ${reportLine("", pkg.geoReport)} — failed:\n${failedChecks(pkg.geoReport.checks)}`
+  );
+  lines.push("");
+
+  lines.push(`🌐 TARGET COMMUNITIES (${pkg.targetCommunities.length})`);
+  pkg.targetCommunities.forEach((c, i) => {
+    lines.push(`${i + 1}. ${c.name} (${c.platform})${c.url ? ` — ${c.url}` : ""}`);
+    lines.push(`   → ${c.why}`);
+  });
+
+  lines.push("");
+  lines.push(
+    "🧬 JSON-LD follows in the next message · 🎨 design preview + approval buttons were sent above"
+  );
+  return lines.join("\n");
+}
+
+/** Scores line — tolerant of packages stored before substance existed. */
+export function scoreLine(pkg: ContentPackage): string {
+  const s = pkg.scores as Partial<ContentPackage["scores"]>;
+  const substance = s.substance;
+  return `📊 SEO ${s.seo} · AEO ${s.aeo} · GEO ${s.geo}${
+    typeof substance === "number" ? ` · substance ${substance}` : ""
+  } · overall ${s.total}/100`;
+}
+
+/** Grounding/quality provenance line — same tolerance for old jobs. */
+export function qualityLine(pkg: ContentPackage): string {
+  const q = pkg.quality as Partial<ContentPackage["quality"]> | undefined;
+  if (!q || typeof q.grounded !== "boolean") {
+    return "🔎 legacy package (no quality metadata)";
+  }
+  return q.grounded
+    ? `🔎 grounded · ${q.repaired ? "🔧 repaired" : "specs met"}${q.editorApplied ? " · 🩺 edited" : ""}`
+    : "⚠️ ungrounded (no research brief)";
+}
+
+export function formatJsonLd(pkg: ContentPackage): string {
+  return `🧬 JSON-LD STRUCTURED DATA (paste into <head>)\n\n${JSON.stringify(pkg.jsonLd, null, 2)}`;
+}
+
+export function formatStatus(
+  rows: Array<{ id: string; type: string; status: string; prompt: string; createdAt: Date; error: string | null }>
+): string {
+  if (!rows.length) return "📭 No jobs yet. Try /research <topic> or /create <brief>.";
+  const lines = ["📊 RECENT JOBS", ""];
+  for (const r of rows) {
+    const icon =
+      r.status === "failed" ? "❌" :
+      r.status === "awaiting_approval" ? "🟡" :
+      r.status === "completed" ? "✅" :
+      r.status === "running" ? "🔄" :
+      r.status === "published" ? "🚀" :
+      r.status === "approved" ? "🟢" :
+      r.status === "archived" ? "💾" :
+      r.status === "regenerating" ? "✍️" :
+      r.status === "draft" ? "📝" : "⏳";
+    lines.push(
+      `${icon} ${r.id} · ${r.type} · ${r.status} · ${r.createdAt.toISOString().slice(0, 16).replace("T", " ")}`
+    );
+    lines.push(`   ${r.prompt.slice(0, 90)}${r.prompt.length > 90 ? "…" : ""}`);
+    if (r.error) lines.push(`   error: ${r.error.slice(0, 120)}`);
+  }
+  lines.push("");
+  lines.push("Use /research <topic> · /create <brief> · /status");
+  return lines.join("\n");
+}
+
+export type { SeoReport, AeoReport, GeoReport };
