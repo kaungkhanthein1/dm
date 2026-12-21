@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { extname, join, relative, resolve, sep } from "node:path";
-import { and, desc, eq, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
 import {
   approvals,
@@ -166,8 +166,11 @@ async function overview(system: Record<string, unknown>): Promise<string> {
       failed: sql<number>`(select count(*) from jobs where status = 'failed')`,
       briefs: sql<number>`(select count(*) from research_briefs)`,
       approved: sql<number>`(select count(*) from jobs where status = 'approved')`,
-      // Truth rule: only non-dryrun, error-free attempts count as live.
-      dry: sql<number>`(select count(distinct job_id) from publications where adapter = 'dryrun')`,
+      // Truth rule: a job counts as live only if a real, error-free attempt
+      // exists; it counts as a dry run only when every attempt was a dry run.
+      dry: sql<number>`(select count(*) from jobs j
+        where exists (select 1 from publications p where p.job_id = j.id)
+          and not exists (select 1 from publications p where p.job_id = j.id and p.adapter <> 'dryrun'))`,
       live: sql<number>`(select count(distinct job_id) from publications where adapter <> 'dryrun' and error is null)`,
     })
     .from(jobs))[0]!;
@@ -261,15 +264,47 @@ async function overview(system: Record<string, unknown>): Promise<string> {
 }
 
 async function jobsList(filter: string): Promise<string> {
+  // Order: needs you first, then failures, then the rest — newest first.
+  const queue = sql<number>`case ${jobs.status} when 'awaiting_approval' then 0 when 'failed' then 1 else 2 end`;
+
+  // The Published filter mirrors isDryRun(): a job whose every publication
+  // is a dry run displays "dry run" and must not match this filter.
+  const publishedTruth = sql`(
+    not exists (select 1 from publications p where p.job_id = ${jobs.id})
+    or exists (select 1 from publications p where p.job_id = ${jobs.id} and p.adapter <> 'dryrun')
+  )`;
+
   const rows =
     filter === "all"
-      ? await db.select().from(jobs).orderBy(desc(jobs.createdAt)).limit(300)
-      : await db
-          .select()
-          .from(jobs)
-          .where(eq(jobs.status, filter as never))
-          .orderBy(desc(jobs.createdAt))
-          .limit(300);
+      ? await db.select().from(jobs).orderBy(queue, desc(jobs.createdAt)).limit(300)
+      : filter === "published"
+        ? await db
+            .select()
+            .from(jobs)
+            .where(and(eq(jobs.status, "published"), publishedTruth))
+            .orderBy(queue, desc(jobs.createdAt))
+            .limit(300)
+        : await db
+            .select()
+            .from(jobs)
+            .where(eq(jobs.status, filter as never))
+            .orderBy(queue, desc(jobs.createdAt))
+            .limit(300);
+
+  // Publication facts for the displayed status (dry-run truth rule).
+  const ids = rows.map((r) => r.id);
+  const pubRows = ids.length
+    ? await db
+        .select({ jobId: publications.jobId, adapter: publications.adapter })
+        .from(publications)
+        .where(inArray(publications.jobId, ids))
+    : [];
+  const pubsByJob = new Map<string, Array<{ adapter: string }>>();
+  for (const p of pubRows) {
+    const arr = pubsByJob.get(p.jobId) ?? [];
+    arr.push({ adapter: p.adapter });
+    pubsByJob.set(p.jobId, arr);
+  }
 
   return jobsPage(
     rows.map((j) => ({
@@ -281,6 +316,7 @@ async function jobsList(filter: string): Promise<string> {
       createdAt: j.createdAt.getTime(),
       updatedAt: j.updatedAt.getTime(),
       error: j.error,
+      pubs: pubsByJob.get(j.id) ?? [],
     })),
     filter
   );
@@ -370,7 +406,7 @@ async function researchDetail(id: string): Promise<string | null> {
 
 export type SystemInfo = () => Record<string, unknown>;
 
-/** Latest Tier A state per tenant — read-only over the intel tables. */
+/** Latest visibility state per tenant — read-only over the intel tables. */
 async function intelPageHtml(): Promise<string> {
   const views: IntelView[] = [];
 

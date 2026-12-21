@@ -71,30 +71,6 @@ const NAV = [
   ["/intel", "Visibility"],
 ] as const;
 
-/** What every job status means — shown wherever statuses appear. */
-const STATUS_MEANINGS: Array<[string, string]> = [
-  ["queued", "waiting for a free worker"],
-  ["running", "research or writing in progress"],
-  ["awaiting_approval", "finished — waiting for your tap in Telegram"],
-  ["approved", "you approved it; publishing is next"],
-  ["published", "posted to the channel"],
-  ["completed", "finished — research briefs skip approval"],
-  ["archived", "set aside, will not publish"],
-  ["failed", "errored — the error is on the job page"],
-];
-
-function statusLegend(): string {
-  return `<div class="glossary">${STATUS_MEANINGS.map(
-    ([s, m]) => `<div>${chip(s)}<span>${esc(m)}</span></div>`
-  ).join("")}</div>`;
-}
-
-/** Legend block for a page that shows statuses. */
-function legendBlock(title: string): string {
-  return `<div style="margin-top:14px;border-top:1px dotted var(--line);padding-top:12px">
-    <span class="legend-title">${esc(title)}</span>${statusLegend()}</div>`;
-}
-
 /** Small numbers as words in the headline ("Two drafts…"), digits in the sub-line. */
 const NUM_WORD = ["No", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"];
 function word(n: number): string {
@@ -159,10 +135,56 @@ function serviceFor(prompt: string, tenantSlug: string): string | null {
   return null;
 }
 
-/**
- * Truth rule: the dryrun adapter never posts anything, so it is a dry run
- * no matter what the stored status says.
- */
+// ── Truth: one place decides what a status means on screen ────────────────
+// A job whose every publication is a dry run never actually posted: it
+// shows "dry run", never "published". The Published filter in server.ts
+// mirrors isDryRun, so the list and the chip can never disagree.
+
+export interface PubFact {
+  adapter: string;
+}
+
+/** True when a job says published but every recorded attempt was a dry run. */
+export function isDryRun(status: string, pubs: ReadonlyArray<PubFact>): boolean {
+  return status === "published" && pubs.length > 0 && pubs.every((p) => p.adapter === "dryrun");
+}
+
+/** The status chip — the same words the Published filter agrees on. */
+export function jobChip(status: string, pubs: ReadonlyArray<PubFact> = []): string {
+  if (isDryRun(status, pubs)) return `<span class="chip chip-idle">dry run</span>`;
+  return chip(status);
+}
+
+/** What happens next — shown beside the status on the job page. */
+export function nextStep(status: string, pubs: ReadonlyArray<PubFact>): string {
+  if (isDryRun(status, pubs)) return "dry run — nothing was posted";
+  switch (status) {
+    case "queued":
+      return "waiting for a free worker";
+    case "running":
+      return "research or writing in progress";
+    case "awaiting_approval":
+      return "approve in Telegram to publish";
+    case "approved":
+      return "publishing is next";
+    case "draft":
+      return "saved as a draft in Telegram";
+    case "regenerating":
+      return "regenerating in Telegram";
+    case "completed":
+      return "done — research briefs skip approval";
+    case "archived":
+      return "set aside — it will not publish";
+    case "failed":
+      return "rerun the command in Telegram to try again";
+    case "published":
+      return "posted to its channels";
+    default:
+      return "";
+  }
+}
+
+/** Result of one publication attempt — same dry-run truth as the chip. */
 function pubState(adapter: string, error: string | null): { label: string; cls: string } {
   if (adapter === "dryrun") return { label: "Dry run, not posted", cls: "dry" };
   if (error) return { label: "Failed", cls: "fail" };
@@ -210,6 +232,20 @@ function brandTag(s: Shell): string {
   return `<span class="brand-dot"></span>${esc(s.label)}${kind}`;
 }
 
+/** The dark header every page shares (rule: one shell). */
+function headerBar(s: Shell, active: string, withSignout: boolean): string {
+  const nav = NAV.map(
+    ([href, label]) =>
+      `<a href="${href}" class="${active === href ? "on" : ""}">${label}</a>`
+  ).join("");
+  return `<header>
+  <a class="brand" href="/">${brandTag(s)}</a>
+  <nav>${nav}</nav>
+  <div class="spacer"></div>
+  ${withSignout ? `<a class="signout" href="/logout">Sign out</a>` : ""}
+</header>`;
+}
+
 export function layout(
   title: string,
   body: string,
@@ -218,29 +254,25 @@ export function layout(
   bodyClass = ""
 ): string {
   const s = shell();
-  const nav = NAV.map(
-    ([href, label]) =>
-      `<a href="${href}" class="${active === href ? "on" : ""}">${label}</a>`
-  ).join("");
   return `<!doctype html>
 <html lang="en">
 <head>
 ${head(title, s)}
 </head>
 <body${band ? ` class="today"` : bodyClass ? ` class="${esc(bodyClass)}"` : ""}>
-<header>
-  <a class="brand" href="/">${brandTag(s)}</a>
-  <nav>${nav}</nav>
-  <div class="spacer"></div>
-  <a class="signout" href="/logout">Sign out</a>
-</header>
+${headerBar(s, active, true)}
 <main${band ? ` class="flush"` : ""}>${body}</main>
 <footer><span>${esc(s.label)}${s.kind ? ` ${s.kind}` : ""} · read-only console</span><span>timestamps in UTC</span></footer>
 </body>
 </html>`;
 }
 
-/** 404 / 500 — same tokens, no nav (nothing to navigate yet). */
+/** The page head every content page shares: serif title, one line, hairline. */
+function pageHead(title: string, line: string, extra = ""): string {
+  return `<div class="pagehead"><h1>${title}</h1><p class="sub">${line}</p>${extra}</div>`;
+}
+
+/** 404 / 500 — same shell, same tokens. */
 export function errorPage(
   code: number,
   title: string,
@@ -255,7 +287,7 @@ export function errorPage(
 ${head(title, s)}
 </head>
 <body>
-<header><a class="brand" href="/">${brandTag(s)}</a></header>
+${headerBar(s, "", true)}
 <main class="error-page">
   <p class="code">${code}</p>
   <h1>${esc(title)}</h1>
@@ -275,6 +307,7 @@ export function loginPage(error?: string): string {
 ${head("Sign in", s)}
 </head>
 <body>
+${headerBar(s, "", false)}
 <form class="login" method="post" action="/login">
   <p class="head">${esc(s.label)}</p>
   <p class="tag">Read-only console — every action happens in Telegram.</p>
@@ -337,14 +370,15 @@ export function overviewPage(d: OverviewData): string {
   const nothingYet =
     d.awaitingTotal + d.failedTotal + d.briefs + d.approved + d.live + d.dry === 0;
 
+  // The headline already states failures on its own — never say it twice.
   const sub = nothingYet
     ? "No jobs have run yet."
     : [
-        ...(d.failedTotal > 0
+        ...(d.awaitingTotal > 0 && d.failedTotal > 0
           ? [`<span class="bad">${d.failedTotal} job${d.failedTotal === 1 ? "" : "s"} failed</span>`]
           : []),
         [
-          d.dry > 0 ? `${d.dry} post${d.dry === 1 ? " was" : "s were"} a dry run` : "",
+          d.dry > 0 ? `${d.dry} job${d.dry === 1 ? "" : "s"} ran as a dry run` : "",
           d.live > 0
             ? `${d.live} post${d.live === 1 ? " is" : "s are"} live`
             : "nothing is live yet",
@@ -355,12 +389,11 @@ export function overviewPage(d: OverviewData): string {
         .filter(Boolean)
         .join(". ") + ".";
 
-  // ── Pipeline: one hairline, four nodes ──
+  // ── Pipeline: three job counts on one hairline; briefs counted apart ──
   const pipe = (
     [
-      ["Research", d.briefs],
-      ["Drafts", d.awaitingTotal],
-      ["Approved", d.approved],
+      ["Waiting for you", d.awaitingTotal],
+      ["Ready to send", d.approved],
       ["Live", d.live],
     ] as Array<[string, number]>
   )
@@ -371,6 +404,11 @@ export function overviewPage(d: OverviewData): string {
         )}</span><span class="pnum">${n}</span></span>`
     )
     .join("");
+
+  const briefsLine =
+    d.briefs > 0
+      ? `<p class="band-briefs">${d.briefs} research brief${d.briefs === 1 ? "" : "s"} on file</p>`
+      : "";
 
   // ── Needs you ──
   const awaitingItems = d.awaiting
@@ -475,6 +513,7 @@ export function overviewPage(d: OverviewData): string {
         <h1 class="headline">${esc(headline)}</h1>
         <p class="band-sub">${sub}</p>
         <div class="pipeline">${pipe}</div>
+        ${briefsLine}
       </div>
     </div>
 
@@ -492,7 +531,7 @@ export function overviewPage(d: OverviewData): string {
           ${
             rankRows
               ? `<ul class="ranks">${rankRows}</ul>`
-              : `<p class="t-empty">Not checked yet — the first sweep runs after boot.</p>`
+              : `<p class="t-empty">Not checked yet — the first check runs after boot.</p>`
           }
 
           <h3>Recently sent</h3>
@@ -513,7 +552,7 @@ export function overviewPage(d: OverviewData): string {
   );
 }
 
-// ── Jobs list ────────────────────────────────────────────────────────────
+// ── Work list ────────────────────────────────────────────────────────────
 export function jobsPage(
   jobs: Array<{
     id: string;
@@ -524,6 +563,7 @@ export function jobsPage(
     createdAt: number;
     updatedAt: number;
     error: string | null;
+    pubs: Array<{ adapter: string }>;
   }>,
   filter: string
 ): string {
@@ -538,42 +578,36 @@ export function jobsPage(
 
   const rows = jobs.length
     ? jobs
-        .map(
-          (j) => `<tr>
-        <td><a class="rowlink" href="/jobs/${esc(j.id)}">${esc(j.prompt.slice(0, 80))}${
-            j.prompt.length > 80 ? "…" : ""
-          }</a><div class="mono">${esc(j.id)}</div></td>
-        <td class="muted">${esc(j.tenantSlug)}</td>
-        <td class="muted">${esc(j.type)}</td>
-        <td>${chip(j.status)}${
-            j.error ? `<div class="mono" style="margin-top:5px">${esc(j.error.slice(0, 90))}</div>` : ""
-          }</td>
-        <td class="muted" style="white-space:nowrap">${fmtDate(j.createdAt)}</td>
-      </tr>`
-        )
+        .map((j) => {
+          const service = serviceFor(j.prompt, j.tenantSlug) ?? typeLabel(j.type);
+          return `<tr>
+        <td data-label="Title"><a class="rowlink" href="/jobs/${esc(j.id)}">${esc(
+            j.prompt.slice(0, 80)
+          )}${j.prompt.length > 80 ? "…" : ""}</a></td>
+        <td data-label="Service" class="muted">${esc(service)}</td>
+        <td data-label="Status">${jobChip(j.status, j.pubs)}</td>
+        <td data-label="When" class="muted nw">${timeTag(j.createdAt)}</td>
+      </tr>`;
+        })
         .join("")
     : "";
 
+  const head = `${jobs.length} job${jobs.length === 1 ? "" : "s"}${
+    filter === "all" ? "" : ` matching “${esc(filter.replace(/_/g, " "))}”`
+  } — every request the bot accepted. Needs you first, then failures, then the rest.`;
+
   return layout(
-    "Jobs",
-    `<h1>Jobs</h1>
-     <p class="sub">${jobs.length} job${jobs.length === 1 ? "" : "s"}${
-       filter === "all" ? "" : ` · filtered by ${esc(filter.replace(/_/g, " "))}`
-     } — one row per request the bot accepted: <span class="mono">/create</span>,
-     <span class="mono">/research</span>, a pasted brief, or the scheduled market digest.</p>
-     <div class="note"><strong>Lifecycle:</strong> queued → running → awaiting_approval →
-     approved → published. Research briefs skip approval and end at
-     <span class="mono">completed</span>. Failed jobs keep their error on the row —
-     open one to see what went wrong.</div>
+    "Work",
+    `${pageHead("Work", head)}
      <div class="filters">${filters}</div>
-     <p class="purpose">Newest first. Click any prompt for the full package: scores, captions,
-     designs, approvals and publication verdicts.</p>
      ${
        jobs.length
-         ? `<table><thead><tr><th>Prompt</th><th>Tenant</th><th>Type</th><th>Status</th><th>Created</th></tr></thead><tbody>${rows}</tbody></table>${legendBlock("Status key")}`
+         ? `<table><thead><tr><th>Title</th><th>Service</th><th>Status</th><th>When</th></tr></thead><tbody>${rows}</tbody></table>`
          : `<div class="empty">No jobs match this filter.</div>`
      }`,
-    "/jobs"
+    "/jobs",
+    false,
+    "detail"
   );
 }
 
@@ -646,8 +680,7 @@ export function jobPage(j: JobDetail): string {
 
   const channelBlocks = channels?.length
     ? `<h2>Channel captions</h2>
-       <p class="purpose">One caption per channel, already trimmed to that platform's character
-       limit — copy-paste ready, and what gets sent if you approve.</p>
+       <p class="purpose">Copy-paste ready — one caption per channel, trimmed to that platform's character limit.</p>
        <div class="caps">
        ${channels
         .map(
@@ -661,20 +694,15 @@ export function jobPage(j: JobDetail): string {
         .join("")}</div>`
     : "";
 
-  const body = j.brief?.topic
+  const researchLink = j.brief?.topic
     ? `<h2>Research</h2>
-       <p class="purpose">The brief this content was grounded in — auto-attached so claims
-       can be traced back to sources.</p>
-       <dl class="kv">
-         <dt>Topic</dt><dd>${esc(j.brief.topic)}</dd>
-         <dt>Brief</dt><dd><a href="/research/${esc(j.id)}">Open full brief →</a></dd>
-       </dl>`
+       <p class="purpose">Grounded in “${esc(j.brief.topic)}” —
+       <a href="/research/${esc(j.id)}">open the full brief →</a></p>`
     : "";
 
   const images = j.images.length
     ? `<h2>Rendered designs (${j.images.length})</h2>
-       <p class="purpose">Deterministic HTML/CSS → PNG renders (no image model) — the exact
-       creatives that publish when you approve. Click to open full size.</p>
+       <p class="purpose">The exact creatives that publish when you approve — click to open full size.</p>
        <div class="gallery">
         ${j.images
           .map(
@@ -689,130 +717,151 @@ export function jobPage(j: JobDetail): string {
       </div>`
     : "";
 
+  // Approvals apply only while a decision is pending or already recorded.
+  const approvalsApply = j.approvals.length > 0 || j.status === "awaiting_approval";
   const approvalRows = j.approvals.length
-    ? `<table><thead><tr><th>Decision</th><th>By chat</th><th>When</th></tr></thead><tbody>
+    ? `<h3>Approvals</h3><table><thead><tr><th>Decision</th><th>By chat</th><th>When</th></tr></thead><tbody>
         ${j.approvals
           .map(
             (a) =>
-              `<tr><td>${chip(a.decision)}</td><td class="mono">${esc(
+              `<tr><td data-label="Decision">${chip(
+                a.decision
+              )}</td><td data-label="By chat" class="mono">${esc(
                 a.decidedByChatId
-              )}</td><td class="muted">${fmtDate(a.decidedAt)}</td></tr>`
+              )}</td><td data-label="When" class="muted nw">${fmtDate(a.decidedAt)}</td></tr>`
           )
           .join("")}</tbody></table>`
-    : `<div class="empty">Awaiting a decision in Telegram.</div>`;
+    : j.status === "awaiting_approval"
+      ? `<h3>Approvals</h3><p class="purpose">Awaiting a decision in Telegram.</p>`
+      : "";
 
+  // Publications apply only when something was actually attempted.
   const pubRows = j.publications.length
-    ? `<table><thead><tr><th>Channel</th><th>Result</th><th>External ID</th><th>When</th></tr></thead><tbody>
+    ? `<h3>Publications</h3><table><thead><tr><th>Channel</th><th>Result</th><th>External ID</th><th>When</th></tr></thead><tbody>
         ${j.publications
           .map((p) => {
             const st = pubState(p.adapter, p.error);
+            const chans = p.channel
+              .split(",")
+              .map((c) => c.trim())
+              .filter(Boolean)
+              .map((c) => `<span class="chan">${esc(c)}</span>`)
+              .join("");
             return `<tr>
-              <td><span class="chan">${esc(p.channel)}</span></td>
-              <td><span class="state ${st.cls}">${esc(st.label)}</span>
+              <td data-label="Channel">${chans}</td>
+              <td data-label="Result"><span class="state ${st.cls}">${esc(st.label)}</span>
                 <span class="mono">via ${esc(p.adapter)}</span>${
                   p.error ? `<div class="mono">${esc(p.error)}</div>` : ""
                 }</td>
-              <td class="mono">${esc(p.externalId ?? "—")}</td>
-              <td class="muted" style="white-space:nowrap">${
+              <td data-label="External ID" class="mono">${esc(p.externalId ?? "—")}</td>
+              <td data-label="When" class="muted nw">${
                 p.publishedAt ? fmtDate(p.publishedAt) : "—"
               }</td>
             </tr>`;
           })
           .join("")}</tbody></table>`
-    : `<div class="empty">Not published.</div>`;
+    : "";
 
   const aeoBlock = aeo?.answerBlock
-    ? `<h2>AEO answer block</h2>
-        <p class="purpose">A direct question-and-answer pair written so ChatGPT, Perplexity and
-        Google's AI overview can quote it verbatim.</p>
-        <div class="card">
-        <p style="margin-top:0"><strong>${esc(aeo.answerBlock.question)}</strong></p>
-        <p class="muted" style="margin-bottom:0">${esc(aeo.answerBlock.answer)}</p></div>`
+    ? `<details><summary>AEO answer block</summary>
+        <p style="margin:0"><strong>${esc(aeo.answerBlock.question)}</strong></p>
+        <p class="muted" style="margin:8px 0 0">${esc(aeo.answerBlock.answer)}</p></details>`
     : "";
 
   const commBlock = communities?.length
-    ? `<h2>Target communities</h2>
-        <p class="purpose">Where this content should be seeded first — the places your buyers
-        already read. Chosen from the research brief, not guessed.</p>
-        <ul>${communities
+    ? `<details><summary>Target communities</summary><ul>${communities
         .map(
           (c) =>
-            `<li><strong>${esc(c.name)}</strong> <span class="muted">(${esc(c.platform)})</span>${
-              c.url ? ` — ${safeLink(c.url)}` : ""
-            }${c.why ? `<div class="muted" style="font-size:13px">${esc(c.why)}</div>` : ""}</li>`
+            `<li><strong>${esc(c.name)}</strong> <span class="muted">(${esc(
+              c.platform
+            )})</span>${c.url ? ` — ${safeLink(c.url)}` : ""}${
+              c.why ? `<div class="muted sm">${esc(c.why)}</div>` : ""
+            }</li>`
         )
-        .join("")}</ul>`
+        .join("")}</ul></details>`
     : "";
 
   const TYPE_PURPOSE: Record<string, string> = {
     research: "Live web search → a structured brief with sources, angles and keywords. No approval needed.",
     create:
-      "The writing pipeline: copy package, per-channel captions, deterministic scores and rendered designs — waiting for your approval before anything publishes.",
+      "The writing pipeline: copy package, per-channel captions, scores and rendered designs — waiting for your approval before anything publishes.",
   };
 
   const errBox = j.error
     ? `<div class="errbox"><strong>Failed:</strong> ${esc(j.error)}</div>`
     : "";
 
+  const shortTitle = j.prompt.length > 100 ? `${j.prompt.slice(0, 100)}…` : j.prompt;
+  const step = nextStep(j.status, j.publications);
+  const meta = `<p class="job-meta">${jobChip(j.status, j.publications)}${
+    step ? `<span>Next: ${esc(step)}</span>` : ""
+  }${timeTag(j.createdAt)}</p>`;
+
+  const request = `<h2>Original request</h2><p class="req">${esc(j.prompt)}</p>`;
+
+  const scoresBlock = scores
+    ? `<h2>Scores</h2>${scoreStrip}
+       <p class="purpose">0–100 checks — overall weights substance at 40%.</p>`
+    : "";
+
+  const qualityBlock =
+    quality || grounding
+      ? `<details><summary>Quality checks</summary>
+         <dl class="kv">${qualityRows}${
+           grounding
+             ? `<dt>Grounding</dt><dd>${esc(grounding.source)} · ${esc(grounding.topic)}</dd>`
+             : ""
+         }</dl></details>`
+      : "";
+
+  const webBlock = web
+    ? `<details><summary>Web snippet</summary>
+         <dl class="kv">
+           <dt>Title</dt><dd>${esc(web.title)}</dd>
+           <dt>Meta description</dt><dd>${esc(web.metaDescription)}</dd>
+           <dt>Headings</dt><dd>${web.headings.map(esc).join("<br>")}</dd>
+         </dl>
+         <div class="pre" style="margin-top:16px">${esc(web.body)}</div></details>`
+    : "";
+
+  const history =
+    approvalsApply || j.publications.length > 0
+      ? `<details><summary>History</summary>${approvalRows}${pubRows}</details>`
+      : "";
+
+  const identifiers = `<details><summary>Identifiers</summary>
+    <dl class="kv">
+      <dt>Job</dt><dd class="mono">${esc(j.id)}</dd>
+      <dt>Tenant</dt><dd class="mono">${esc(j.tenantSlug)}</dd>
+      <dt>Type</dt><dd>${esc(typeLabel(j.type))}</dd>
+      <dt>Created</dt><dd>${fmtDate(j.createdAt)}</dd>
+      <dt>Updated</dt><dd>${fmtDate(j.updatedAt)}</dd>
+    </dl></details>`;
+
+  const rawJson = `<details><summary>Raw output JSON</summary><div class="pre" style="margin-top:16px">${esc(
+    JSON.stringify(j.pkg ?? j.brief ?? {}, null, 2)
+  )}</div></details>`;
+
   return layout(
     "Job",
-    `<h1>${esc(j.prompt.slice(0, 160))}${j.prompt.length > 160 ? "…" : ""}</h1>
-     <p class="sub">${esc(TYPE_PURPOSE[j.type] ?? "Pipeline job run by the agent.")}</p>
-     <p class="job-meta">${chip(j.status)}<span>${esc(j.tenantSlug)}</span><span>${esc(
-       typeLabel(j.type)
-     )}</span>${timeTag(j.createdAt)}<span class="mono">${esc(j.id)}</span></p>
+    `${pageHead(
+      esc(shortTitle),
+      esc(TYPE_PURPOSE[j.type] ?? "Pipeline job run by the agent."),
+      meta
+    )}
      ${errBox}
-     ${scoreStrip}
-     ${
-       scores
-         ? `<div class="note"><strong>What the numbers mean:</strong> deterministic 0–100 checks —
-            <strong>substance</strong> (structure, facts, a real CTA), <strong>seo</strong> (on-page
-            elements), <strong>aeo</strong> (answer-engine readiness), <strong>geo</strong>
-            (generative-search citation readiness). <strong>overall</strong> weights substance at
-            40% — a copy that converts beats a copy that merely scores.</div>`
-         : ""
-     }
+     ${request}
      ${images}
      ${channelBlocks}
-     ${
-       quality || grounding
-         ? `<h2>Quality details</h2>
-            <p class="purpose">The raw checks behind the scores — word counts, spec compliance,
-            grounding and what the repair pass fixed.</p>
-            <dl class="kv">${qualityRows}${
-              grounding
-                ? `<dt>Grounding</dt><dd>${esc(grounding.source)} · ${esc(grounding.topic)}</dd>`
-                : ""
-            }</dl>`
-         : ""
-     }
-     ${
-       web
-         ? `<h2>Web snippet</h2>
-            <p class="purpose">Ready-to-paste page copy for the site: title, meta description,
-            headings and body — written to rank and to be quoted by answer engines.</p>
-            <dl class="kv">
-              <dt>Title</dt><dd>${esc(web.title)}</dd>
-              <dt>Meta description</dt><dd>${esc(web.metaDescription)}</dd>
-              <dt>Headings</dt><dd>${web.headings.map(esc).join("<br>")}</dd>
-            </dl>
-            <div class="pre" style="margin-top:12px">${esc(web.body)}</div>`
-         : ""
-     }
+     ${scoresBlock}
+     ${researchLink}
+     ${qualityBlock}
+     ${webBlock}
      ${aeoBlock}
      ${commBlock}
-     ${body}
-     <h2>Approvals</h2>
-     <p class="purpose">Your Telegram decisions on this job — ✅ approve &amp; publish, 🔄 regenerate
-     design, ✍️ regenerate copy, 💾 save draft. Decisions are recorded here with the chat they came from.</p>
-     ${approvalRows}
-     <h2>Publications</h2>
-     <p class="purpose">What happened when each channel was attempted: result, adapter and error
-     if any. A dry-run adapter never posts — the row says so, whatever the stored status is.</p>
-     ${pubRows}
-     <details><summary>Raw output JSON</summary><div class="pre" style="margin-top:12px">${esc(
-       JSON.stringify(j.pkg ?? j.brief ?? {}, null, 2)
-     )}</div></details>`,
+     ${history}
+     ${identifiers}
+     ${rawJson}`,
     "/jobs",
     false,
     "detail"
@@ -827,9 +876,8 @@ export function researchListPage(
     ? briefs
         .map(
           (b) => `<tr>
-        <td><a class="rowlink" href="/research/${esc(b.id)}">${esc(b.topic)}</a></td>
-        <td><a href="/jobs/${esc(b.jobId)}" class="mono">${esc(b.jobId)}</a></td>
-        <td class="muted" style="white-space:nowrap">${fmtDate(b.createdAt)}</td>
+        <td data-label="Topic"><a class="rowlink" href="/research/${esc(b.id)}">${esc(b.topic)}</a></td>
+        <td data-label="Date" class="muted nw">${timeTag(b.createdAt)}</td>
       </tr>`
         )
         .join("")
@@ -837,15 +885,13 @@ export function researchListPage(
 
   return layout(
     "Research",
-    `<h1>Research</h1>
-     <p class="sub">${briefs.length} brief${briefs.length === 1 ? "" : "s"} — each grounded in
-     <strong>live web search</strong>, every claim traceable to a listed source. These briefs are
-     the raw material the content engine writes from.</p>
-     <p class="purpose">Newest first — open one to see its sources, pain points, trending angles,
-     keyword clusters and the communities to post in.</p>
+    `${pageHead(
+      "Research",
+      `${briefs.length} brief${briefs.length === 1 ? "" : "s"} — newest first, every claim traceable to a listed source.`
+    )}
      ${
        briefs.length
-         ? `<table><thead><tr><th>Topic</th><th>Job</th><th>Created</th></tr></thead><tbody>${rows}</tbody></table>`
+         ? `<table><thead><tr><th>Topic</th><th>Date</th></tr></thead><tbody>${rows}</tbody></table>`
          : `<div class="empty">No briefs yet — run <span class="mono">/create …</span> in Telegram.</div>`
      }`,
     "/research",
@@ -881,37 +927,28 @@ export function researchDetailPage(
     : [];
 
   const ul = (items: string[]): string =>
-    items.length ? `<ul>${items.map((i) => `<li>${esc(i)}</li>`).join("")}</ul>` : `<p class="muted">None.</p>`;
+    items.length ? `<ul>${items.map((i) => `<li>${esc(i)}</li>`).join("")}</ul>` : "";
 
-  const sect = (title: string, purpose: string, content: string): string =>
-    `<h2>${esc(title)}</h2><p class="purpose">${esc(purpose)}</p>${content}`;
+  /** A section — shown only when it has content; headings carry themselves. */
+  const sect = (title: string, content: string): string =>
+    content ? `<h2>${esc(title)}</h2>${content}` : "";
 
   return layout(
     "Research brief",
-    `<h1>${esc(String(brief.topic ?? "Research brief"))}</h1>
-     <p class="sub"><span class="mono">${esc(id)}</span> · created ${fmtDate(createdAt)} ·
-       <a href="/jobs/${esc(jobId)}">open job →</a></p>
+    `${pageHead(
+      esc(String(brief.topic ?? "Research brief")),
+      `Created ${timeTag(createdAt)} · <a href="/jobs/${esc(jobId)}">open the job →</a>`
+    )}
 
      <div class="note"><strong>Objective.</strong> ${esc(String(brief.objective ?? ""))}</div>
 
-     ${
-       sources.length
-         ? sect(
-             `Sources (${sources.length})`,
-             "The live pages this brief was built from — open any of them to verify a claim.",
-             `<ul>${sources.map((s) => `<li>${safeLink(s.url, s.title)}</li>`).join("")}</ul>`
-           )
-         : ""
-     }
-
-     ${sect("Pain points", "What buyers complain about, in their own words — the raw material for copy that converts.", ul(pain))}
-     ${sect("Trending angles", "Topics gaining heat in this market right now, worth riding while they last.", ul(angles))}
-     ${sect("Outreach angles", "Openers that map onto the pain points above — for DMs and comment-section replies.", ul(outreach))}
-     ${sect("Content ideas", "Draft posts and articles sized to the keyword clusters below.", ul(ideas))}
+     ${sect("Pain points", ul(pain))}
+     ${sect("Content ideas", ul(ideas))}
+     ${sect("Trending angles", ul(angles))}
+     ${sect("Outreach angles", ul(outreach))}
 
      ${sect(
        "Communities",
-       "Where this topic is actually discussed — seed content here first instead of posting into the void.",
        communities.length
          ? `<ul>${communities
              .map(
@@ -919,32 +956,38 @@ export function researchDetailPage(
                  `<li><strong>${esc(c.name)}</strong> <span class="muted">(${esc(
                    c.platform
                  )})</span>${c.url ? ` — ${safeLink(c.url)}` : ""}${
-                   c.why ? `<div class="muted" style="font-size:13px">${esc(c.why)}</div>` : ""
+                   c.why ? `<div class="muted sm">${esc(c.why)}</div>` : ""
                  }</li>`
              )
              .join("")}</ul>`
-         : `<p class="muted">None.</p>`
+         : ""
+     )}
+
+     ${sect(
+       `Sources (${sources.length})`,
+       sources.length
+         ? `<ul>${sources.map((s) => `<li>${safeLink(s.url, s.title)}</li>`).join("")}</ul>`
+         : ""
      )}
 
      ${sect(
        "Keyword clusters",
-       "Grouped search terms — each cluster is one content target, not five separate posts.",
        clusters.length
          ? clusters
              .map(
-               (c) => `<div class="card" style="margin-bottom:11px">
+               (c) => `<div class="cluster">
                <strong>${esc(c.cluster)}</strong>
                <div class="pill-row">${(c.keywords ?? [])
                  .map((k) => `<span class="pill">${esc(k)}</span>`)
                  .join("")}</div></div>`
              )
              .join("")
-         : `<p class="muted">None.</p>`
+         : ""
      )}
 
-     <details><summary>Raw brief JSON</summary><div class="pre" style="margin-top:12px">${esc(
-       JSON.stringify(brief, null, 2)
-     )}</div></details>`,
+     <details><summary>Raw brief JSON</summary>
+       <p class="mono" style="margin:0 0 8px">Brief ${esc(id)}</p>
+       <div class="pre">${esc(JSON.stringify(brief, null, 2))}</div></details>`,
     "/research",
     false,
     "detail"
@@ -1000,17 +1043,26 @@ function rankCell(r: IntelRank): string {
       : r.delta > 0
         ? `<span class="state live">▲ ${r.delta}</span>`
         : `<span class="state warn">▼ ${Math.abs(r.delta)}</span>`;
-  return `<strong>#${r.position}</strong> <span class="muted" style="font-size:12px">was #${
+  return `<strong>#${r.position}</strong> <span class="muted sm">was #${
     r.previous ?? "—"
   }</span> ${move}`;
+}
+
+/** Tenant display name for headings — falls back to the slug if unknown. */
+function tenantName(slug: string): string {
+  try {
+    return loadTenant(slug).brand.name;
+  } catch {
+    return slug;
+  }
 }
 
 export function intelPage(views: IntelView[]): string {
   if (!views.length) {
     return layout(
       "Visibility",
-      `<h1>Visibility</h1>
-       <p class="sub">Competitor watch, rank tracking and the daily market digest.</p>
+      `<div class="pagehead"><h1>Visibility</h1>
+        <p class="sub">Competitor watch, rank tracking and the daily market digest.</p></div>
        <div class="empty">No tenant has an <span class="mono">intelligence.yaml</span> yet.<br>
        Add <span class="mono">tenants/&lt;slug&gt;/intelligence.yaml</span> to switch monitoring on.</div>`,
       "/intel",
@@ -1024,10 +1076,10 @@ export function intelPage(views: IntelView[]): string {
       ? v.ranks
           .map(
             (r) => `<tr>
-          <td>${esc(r.keyword)}</td>
-          <td>${rankCell(r)}</td>
-          <td class="muted" style="white-space:nowrap">${fmtDate(r.checkedAt)}</td>
-          <td>${
+          <td data-label="Keyword">${esc(r.keyword)}</td>
+          <td data-label="Position">${rankCell(r)}</td>
+          <td data-label="Checked" class="muted nw">${fmtDate(r.checkedAt)}</td>
+          <td data-label="Above us">${
             r.top.length
               ? `<details><summary class="muted">${r.top.length} ranked above</summary><ul>${r.top
                   .map((t) => `<li>${safeLink(t.url, t.title)}</li>`)
@@ -1037,20 +1089,22 @@ export function intelPage(views: IntelView[]): string {
         </tr>`
           )
           .join("")
-      : `<tr><td colspan="4" class="muted">No rank checks yet — first sweep runs a minute after boot.</td></tr>`;
+      : `<tr><td colspan="4" class="muted">No rank checks yet — first check runs a minute after boot.</td></tr>`;
 
     const compRows = v.competitors.length
       ? v.competitors
           .map(
             (c) => `<tr>
-          <td><strong>${esc(c.name)}</strong><div class="mono">${safeLink(c.url)}</div></td>
-          <td>${chip(c.status)}${
+          <td data-label="Site"><strong>${esc(c.name)}</strong><div class="mono">${safeLink(c.url)}</div></td>
+          <td data-label="Status">${chip(c.status)}${
             c.status === "error"
-              ? `<div class="mono" style="color:#F87171;margin-top:5px">${esc(c.error ?? "")}</div>`
-              : `<div class="muted" style="font-size:12px;margin-top:5px">${c.textLength.toLocaleString()} chars</div>`
+              ? `<div class="mono">${esc(c.error ?? "")}</div>`
+              : `<div class="mono">${c.textLength.toLocaleString()} chars</div>`
           }</td>
-          <td>${esc(c.summary ?? (c.status === "ok" ? "no change since last check" : ""))}</td>
-          <td class="muted" style="white-space:nowrap">${fmtDate(c.createdAt)}</td>
+          <td data-label="Last change">${esc(
+            c.summary ?? (c.status === "ok" ? "no change since last check" : "")
+          )}</td>
+          <td data-label="When" class="muted nw">${fmtDate(c.createdAt)}</td>
         </tr>`
           )
           .join("")
@@ -1060,7 +1114,7 @@ export function intelPage(views: IntelView[]): string {
       ? v.changes
           .map(
             (c) => `<li><strong>${esc(c.name)}</strong> — ${esc(c.summary ?? "content changed")}
-            <span class="muted" style="font-size:12px">· ${fmtDate(c.createdAt)}</span></li>`
+            <span class="muted sm">· ${fmtDate(c.createdAt)}</span></li>`
           )
           .join("")
       : `<li class="muted">No changes detected yet.</li>`;
@@ -1069,52 +1123,42 @@ export function intelPage(views: IntelView[]): string {
       ? v.runs
           .map(
             (r) => `<tr>
-          <td>${esc(r.kind)}</td>
-          <td>${chip(r.status)}</td>
-          <td>${esc(r.detail)}</td>
-          <td class="muted" style="white-space:nowrap">${fmtDate(r.startedAt)}</td>
+          <td data-label="Task">${esc(r.kind)}</td>
+          <td data-label="Status">${chip(r.status)}</td>
+          <td data-label="Detail">${esc(r.detail)}</td>
+          <td data-label="Started" class="muted nw">${fmtDate(r.startedAt)}</td>
         </tr>`
           )
           .join("")
       : `<tr><td colspan="4" class="muted">No runs recorded yet.</td></tr>`;
 
-    return `<h1 style="margin-top:8px">${esc(v.tenantSlug)} · Visibility</h1>
-      <p class="sub">${safeLink(v.site)} · ${esc(v.scheduleNote)}</p>
+    const head = `${esc(tenantName(v.tenantSlug))} · Visibility`;
+    const line = [v.site ? safeLink(v.site) : "", esc(v.scheduleNote)]
+      .filter(Boolean)
+      .join(" · ");
 
-      <div class="note"><strong>The early-warning system.</strong> Read-only and tuned to this
-      tenant: rival agencies are fetched and diffed daily, your own keywords are checked against
-      live search, and a market digest is queued as a normal research job. Telegram only pings you
-      when something actually moves — a real page change, a rank shift, or a task breaking (once,
-      then silence until it recovers).</div>
-
+    return `${pageHead(head, line)}
       <h2>Rank tracking</h2>
-      <p class="purpose">Where your domain sits in the top 10 for each primary keyword, checked
-      every 24 h against live search. "Above us" lists exactly who you have to beat.</p>
       <table><thead><tr><th>Keyword</th><th>Position</th><th>Checked</th><th>Above us</th></tr></thead>
       <tbody>${rankRows}</tbody></table>
 
-      <h2>Competitor watch</h2>
-      <p class="purpose">Each rival's homepage fetched on schedule, stripped to text and compared
-      byte-for-byte with the last stored copy — only real changes are kept and alerted, so the
-      log stays signal, not noise.</p>
-      <table><thead><tr><th>Site</th><th>Status</th><th>Last change</th><th>When</th></tr></thead>
-      <tbody>${compRows}</tbody></table>
+      <h2>Competitor changes</h2>
+      <ul class="changes">${changeRows}</ul>
 
-      <h2>Change log</h2>
-      <p class="purpose">What actually changed on a rival's site, summarised in one line —
-      the "why should I care" version for your morning scan.</p>
-      <div class="card"><ul style="margin:0">${changeRows}</ul></div>
+      <details><summary>Monitoring details</summary>
+        <h3>Site status</h3>
+        <table><thead><tr><th>Site</th><th>Status</th><th>Last change</th><th>When</th></tr></thead>
+        <tbody>${compRows}</tbody></table>
 
-      <h2>Scheduler runs</h2>
-      <p class="purpose">The 15-minute sweep's history: which task ran, whether it succeeded,
-      how many alerts it sent. This is also where a silently broken task shows up first.</p>
-      <table><thead><tr><th>Task</th><th>Status</th><th>Detail</th><th>Started</th></tr></thead>
-      <tbody>${runRows}</tbody></table>`;
+        <h3>Scheduler runs</h3>
+        <table><thead><tr><th>Task</th><th>Status</th><th>Detail</th><th>Started</th></tr></thead>
+        <tbody>${runRows}</tbody></table>
+      </details>`;
   });
 
   return layout(
     "Visibility",
-    blocks.join('<hr style="border:none;border-top:1px solid var(--line);margin:34px 0">'),
+    blocks.join('<hr class="tenant-sep">'),
     "/intel",
     false,
     "detail"
