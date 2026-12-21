@@ -214,7 +214,8 @@ export function layout(
   title: string,
   body: string,
   active = "",
-  band = false
+  band = false,
+  bodyClass = ""
 ): string {
   const s = shell();
   const nav = NAV.map(
@@ -226,7 +227,7 @@ export function layout(
 <head>
 ${head(title, s)}
 </head>
-<body${band ? ` class="today"` : ""}>
+<body${band ? ` class="today"` : bodyClass ? ` class="${esc(bodyClass)}"` : ""}>
 <header>
   <a class="brand" href="/">${brandTag(s)}</a>
   <nav>${nav}</nav>
@@ -619,12 +620,12 @@ export function jobPage(j: JobDetail): string {
     | { source: string; topic: string }
     | null;
 
-  const scoreCards = scores
-    ? `<div class="grid stats">
+  const scoreStrip = scores
+    ? `<div class="scores">
         ${Object.entries(scores)
           .map(
             ([k, v]) =>
-              `<div class="card stat"><div class="n">${esc(v)}</div><div class="l">${esc(k)}</div></div>`
+              `<div class="sc"><div class="n">${esc(v)}</div><div class="l">${esc(k)}</div></div>`
           )
           .join("")}
       </div>`
@@ -647,29 +648,27 @@ export function jobPage(j: JobDetail): string {
     ? `<h2>Channel captions</h2>
        <p class="purpose">One caption per channel, already trimmed to that platform's character
        limit — copy-paste ready, and what gets sent if you approve.</p>
+       <div class="caps">
        ${channels
         .map(
-          (c) => `<div class="card" style="margin-bottom:12px">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:9px">
-          <strong style="text-transform:uppercase;letter-spacing:.6px;font-size:13px">${esc(c.channel)}</strong>
-          <span class="muted" style="font-size:13px">${c.caption.length}${
-            c.charLimit ? ` / ${esc(c.charLimit)}` : ""
-          } chars</span>
-        </div>
-        <div class="pre" style="white-space:pre-wrap">${esc(c.caption)}</div>
+          (c) => `<div class="cap">
+        <div class="cap-head"><span class="cap-name">${esc(c.channel)}</span><span class="muted">${
+          c.caption.length
+        }${c.charLimit ? ` / ${esc(c.charLimit)}` : ""} chars</span></div>
+        <p class="cap-text">${esc(c.caption)}</p>
       </div>`
         )
-        .join("")}`
+        .join("")}</div>`
     : "";
 
   const body = j.brief?.topic
     ? `<h2>Research</h2>
        <p class="purpose">The brief this content was grounded in — auto-attached so claims
        can be traced back to sources.</p>
-       <div class="card"><div class="kv">
+       <dl class="kv">
          <dt>Topic</dt><dd>${esc(j.brief.topic)}</dd>
          <dt>Brief</dt><dd><a href="/research/${esc(j.id)}">Open full brief →</a></dd>
-       </div></div>`
+       </dl>`
     : "";
 
   const images = j.images.length
@@ -703,16 +702,24 @@ export function jobPage(j: JobDetail): string {
     : `<div class="empty">Awaiting a decision in Telegram.</div>`;
 
   const pubRows = j.publications.length
-    ? `<table><thead><tr><th>Channel</th><th>Adapter</th><th>Status</th><th>External ID</th><th>Published</th></tr></thead><tbody>
+    ? `<table><thead><tr><th>Channel</th><th>Result</th><th>External ID</th><th>When</th></tr></thead><tbody>
         ${j.publications
-          .map(
-            (p) =>
-              `<tr><td>${esc(p.channel)}</td><td class="muted">${esc(p.adapter)}</td>
-              <td>${chip(p.status)}</td><td class="mono">${esc(p.externalId ?? "—")}</td>
-              <td class="muted">${fmtDate(p.publishedAt)}${
-                p.error ? `<div class="mono" style="color:#F87171">${esc(p.error)}</div>` : ""
-              }</td></tr>`
-          )
+          .map((p) => {
+            const st = pubState(p.adapter, p.error);
+            return `<tr>
+              <td><span class="chan">${esc(p.channel)}</span></td>
+              <td><span class="state ${st.cls}">${esc(st.label)}</span>
+                <span class="mono">via ${esc(p.adapter)}</span>${
+                  p.error
+                    ? `<div class="mono" style="color:var(--red-ink)">${esc(p.error)}</div>`
+                    : ""
+                }</td>
+              <td class="mono">${esc(p.externalId ?? "—")}</td>
+              <td class="muted" style="white-space:nowrap">${
+                p.publishedAt ? fmtDate(p.publishedAt) : "—"
+              }</td>
+            </tr>`;
+          })
           .join("")}</tbody></table>`
     : `<div class="empty">Not published.</div>`;
 
@@ -741,26 +748,23 @@ export function jobPage(j: JobDetail): string {
 
   const TYPE_PURPOSE: Record<string, string> = {
     research: "Live web search → a structured brief with sources, angles and keywords. No approval needed.",
-    content:
+    create:
       "The writing pipeline: copy package, per-channel captions, deterministic scores and rendered designs — waiting for your approval before anything publishes.",
   };
 
+  const errBox = j.error
+    ? `<div class="errbox"><strong>Failed:</strong> ${esc(j.error)}</div>`
+    : "";
+
   return layout(
     "Job",
-    `<h1>${esc(j.prompt.slice(0, 110))}</h1>
-     <p class="sub"><span class="mono">${esc(j.id)}</span> — ${esc(
-       TYPE_PURPOSE[j.type] ?? "Pipeline job run by the agent."
-     )}</p>
-     <div class="kv" style="margin-bottom:22px">
-       <dt>Status</dt><dd>${chip(j.status)}</dd>
-       <dt>Tenant</dt><dd>${esc(j.tenantSlug)}</dd>
-       <dt>Type</dt><dd>${esc(j.type)}</dd>
-       <dt>Created</dt><dd>${fmtDate(j.createdAt)}</dd>
-       <dt>Updated</dt><dd>${fmtDate(j.updatedAt)}</dd>
-       ${grounding ? `<dt>Grounding</dt><dd>${esc(grounding.source)} · ${esc(grounding.topic)}</dd>` : ""}
-       ${j.error ? `<dt>Error</dt><dd style="color:#F87171">${esc(j.error)}</dd>` : ""}
-     </div>
-     ${scoreCards}
+    `<h1>${esc(j.prompt.slice(0, 160))}${j.prompt.length > 160 ? "…" : ""}</h1>
+     <p class="sub">${esc(TYPE_PURPOSE[j.type] ?? "Pipeline job run by the agent.")}</p>
+     <p class="job-meta">${chip(j.status)}<span>${esc(j.tenantSlug)}</span><span>${esc(
+       typeLabel(j.type)
+     )}</span>${timeTag(j.createdAt)}<span class="mono">${esc(j.id)}</span></p>
+     ${errBox}
+     ${scoreStrip}
      ${
        scores
          ? `<div class="note"><strong>What the numbers mean:</strong> deterministic 0–100 checks —
@@ -770,38 +774,50 @@ export function jobPage(j: JobDetail): string {
             40% — a copy that converts beats a copy that merely scores.</div>`
          : ""
      }
-     ${qualityRows ? `<h2>Quality details</h2><p class="purpose">The raw checks behind the scores — word counts, spec compliance, grounding and what the repair pass fixed.</p><div class="card"><dl class="kv">${qualityRows}</dl></div>` : ""}
+     ${images}
      ${channelBlocks}
+     ${
+       quality || grounding
+         ? `<h2>Quality details</h2>
+            <p class="purpose">The raw checks behind the scores — word counts, spec compliance,
+            grounding and what the repair pass fixed.</p>
+            <dl class="kv">${qualityRows}${
+              grounding
+                ? `<dt>Grounding</dt><dd>${esc(grounding.source)} · ${esc(grounding.topic)}</dd>`
+                : ""
+            }</dl>`
+         : ""
+     }
      ${
        web
          ? `<h2>Web snippet</h2>
             <p class="purpose">Ready-to-paste page copy for the site: title, meta description,
             headings and body — written to rank and to be quoted by answer engines.</p>
-            <div class="card">
-            <div class="kv">
+            <dl class="kv">
               <dt>Title</dt><dd>${esc(web.title)}</dd>
               <dt>Meta description</dt><dd>${esc(web.metaDescription)}</dd>
               <dt>Headings</dt><dd>${web.headings.map(esc).join("<br>")}</dd>
-            </div>
-            <div class="pre" style="margin-top:12px">${esc(web.body)}</div></div>`
+            </dl>
+            <div class="pre" style="margin-top:12px">${esc(web.body)}</div>`
          : ""
      }
      ${aeoBlock}
      ${commBlock}
      ${body}
-     ${images}
      <h2>Approvals</h2>
      <p class="purpose">Your Telegram decisions on this job — ✅ approve &amp; publish, 🔄 regenerate
      design, ✍️ regenerate copy, 💾 save draft. Decisions are recorded here with the chat they came from.</p>
      ${approvalRows}
      <h2>Publications</h2>
-     <p class="purpose">What happened when each channel was attempted: verdict, permalink and error
-     if any. Currently dry-run — recorded, not sent.</p>
+     <p class="purpose">What happened when each channel was attempted: result, adapter and error
+     if any. A dry-run adapter never posts — the row says so, whatever the stored status is.</p>
      ${pubRows}
      <details><summary>Raw output JSON</summary><div class="pre" style="margin-top:12px">${esc(
        JSON.stringify(j.pkg ?? j.brief ?? {}, null, 2)
      )}</div></details>`,
-    "/jobs"
+    "/jobs",
+    false,
+    "detail"
   );
 }
 
