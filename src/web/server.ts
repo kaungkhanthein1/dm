@@ -34,6 +34,7 @@ import {
   researchDetailPage,
   researchListPage,
   type IntelView,
+  type TodayItem,
 } from "./html.js";
 
 const MIME: Record<string, string> = {
@@ -159,64 +160,100 @@ function parseJson<T>(raw: string | null): T | null {
 }
 
 async function overview(system: Record<string, unknown>): Promise<string> {
-  const statusCounts = (await db
-    .select({ status: jobs.status, n: sql<number>`count(*)` })
-    .from(jobs)
-    .groupBy(jobs.status)
-    .orderBy(desc(sql`count(*)`))) as Array<{ status: string; n: number }>;
-
-  const totals = (await db
+  const counts = (await db
     .select({
-      jobs: sql<number>`count(*)`,
-      briefs: sql<number>`(select count(*) from research_briefs)`,
-      approvals: sql<number>`(select count(*) from approvals)`,
-      publications: sql<number>`(select count(*) from publications)`,
       awaiting: sql<number>`(select count(*) from jobs where status = 'awaiting_approval')`,
-      published: sql<number>`(select count(*) from jobs where status = 'published')`,
       failed: sql<number>`(select count(*) from jobs where status = 'failed')`,
+      briefs: sql<number>`(select count(*) from research_briefs)`,
+      approved: sql<number>`(select count(*) from jobs where status = 'approved')`,
+      // Truth rule: only non-dryrun, error-free attempts count as live.
+      dry: sql<number>`(select count(distinct job_id) from publications where adapter = 'dryrun')`,
+      live: sql<number>`(select count(distinct job_id) from publications where adapter <> 'dryrun' and error is null)`,
     })
     .from(jobs))[0]!;
 
-  const recent = await db.select().from(jobs).orderBy(desc(jobs.createdAt)).limit(12);
-  const recentApprovals = await db
+  const awaitingRows = await db
     .select()
-    .from(approvals)
-    .orderBy(desc(approvals.decidedAt))
-    .limit(10);
-  const pubs = await db
+    .from(jobs)
+    .where(eq(jobs.status, "awaiting_approval"))
+    .orderBy(desc(jobs.createdAt))
+    .limit(4);
+
+  const failedRows = await db
     .select()
+    .from(jobs)
+    .where(eq(jobs.status, "failed"))
+    .orderBy(desc(jobs.createdAt))
+    .limit(3);
+
+  type JobRow = (typeof awaitingRows)[number];
+  const toItem = (j: JobRow): TodayItem => ({
+    id: j.id,
+    tenantSlug: j.tenantSlug,
+    type: j.type,
+    prompt: j.prompt,
+    error: j.error,
+    createdAt: j.createdAt.getTime(),
+    thumb: jobImages(j.tenantSlug, j.id)[0] ?? null,
+  });
+
+  // Latest position per keyword across tenants — newest check wins.
+  const checks = await db
+    .select({
+      keyword: rankChecks.keyword,
+      position: rankChecks.position,
+      createdAt: rankChecks.createdAt,
+    })
+    .from(rankChecks)
+    .orderBy(desc(rankChecks.createdAt), sql`rowid DESC`)
+    .limit(300);
+  const latestByKeyword = new Map<string, { keyword: string; position: number | null }>();
+  for (const c of checks) {
+    if (!latestByKeyword.has(c.keyword)) {
+      latestByKeyword.set(c.keyword, { keyword: c.keyword, position: c.position });
+    }
+  }
+  const ranks = [...latestByKeyword.values()]
+    .sort((a, b) => {
+      if (a.position === null) return b.position === null ? 0 : 1;
+      if (b.position === null) return -1;
+      return a.position - b.position;
+    })
+    .slice(0, 5);
+
+  const sentRows = await db
+    .select({
+      jobId: publications.jobId,
+      channel: publications.channel,
+      adapter: publications.adapter,
+      error: publications.error,
+      publishedAt: publications.publishedAt,
+      prompt: jobs.prompt,
+    })
     .from(publications)
-    .orderBy(desc(publications.publishedAt))
-    .limit(10);
+    .leftJoin(jobs, eq(jobs.id, publications.jobId))
+    .orderBy(desc(publications.publishedAt), sql`publications.rowid DESC`)
+    .limit(5);
 
   return overviewPage({
-    stats: [
-      ["Jobs", totals.jobs],
-      ["Awaiting approval", totals.awaiting],
-      ["Research briefs", totals.briefs],
-      ["Approvals", totals.approvals],
-      ["Published", totals.published],
-      ["Failed", totals.failed],
-    ],
-    statusCounts: statusCounts.map((r) => [r.status, Number(r.n)] as [string, number]),
-    recentJobs: recent.map((j) => ({
-      id: j.id,
-      tenantSlug: j.tenantSlug,
-      type: j.type,
-      status: j.status,
-      prompt: j.prompt,
-      createdAt: j.createdAt.getTime(),
-    })),
-    recentApprovals: recentApprovals.map((a) => ({
-      jobId: a.jobId,
-      decision: a.decision,
-      decidedAt: a.decidedAt.getTime(),
-    })),
-    publications: pubs.map((p) => ({
+    awaiting: awaitingRows.map(toItem),
+    awaitingTotal: Number(counts.awaiting),
+    failed: failedRows.map(toItem),
+    failedTotal: Number(counts.failed),
+    briefs: Number(counts.briefs),
+    approved: Number(counts.approved),
+    live: Number(counts.live),
+    dry: Number(counts.dry),
+    ranks,
+    sent: sentRows.map((p) => ({
       jobId: p.jobId,
-      channel: p.channel,
+      prompt: p.prompt ?? "(job no longer in the database)",
+      channels: p.channel
+        .split(",")
+        .map((c) => c.trim())
+        .filter(Boolean),
       adapter: p.adapter,
-      status: p.status,
+      error: p.error,
       publishedAt: p.publishedAt?.getTime() ?? null,
     })),
     system,

@@ -221,7 +221,10 @@ async function run(): Promise<void> {
     // 5. Authenticated overview.
     const home = await get("/", cookie);
     const homeBody = await home.text();
-    check("authenticated / → overview with stats", home.status === 200 && homeBody.includes("Awaiting approval"));
+    check(
+      "authenticated / → today briefing with approval headline",
+      home.status === 200 && homeBody.includes("waiting for your approval")
+    );
     check("overview shows the seeded failed job", homeBody.includes("Failed job with"));
 
     // 6. Jobs list + filter.

@@ -95,16 +95,78 @@ function legendBlock(title: string): string {
     <span class="legend-title">${esc(title)}</span>${statusLegend()}</div>`;
 }
 
-/** Numbered pipeline steps — "how work moves through the agent". */
-function flow(steps: Array<[string, string]>): string {
-  return `<div class="flow">${steps
-    .map(
-      ([name, what], i) =>
-        `<div class="step"><b>${String(i + 1).padStart(2, "0")} · ${esc(
-          name
-        )}</b><span>${esc(what)}</span></div>`
-    )
-    .join("")}</div>`;
+/** Small numbers as words in the headline ("Two drafts…"), digits in the sub-line. */
+const NUM_WORD = ["No", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"];
+function word(n: number): string {
+  return n >= 0 && n < 10 ? NUM_WORD[n]! : String(n);
+}
+
+/** "5 days ago" — exact UTC rides along in the title attribute. */
+function ago(ms: number): string {
+  const s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (s < 60) return "just now";
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m} minute${m === 1 ? "" : "s"} ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h} hour${h === 1 ? "" : "s"} ago`;
+  const d = Math.floor(h / 24);
+  if (d < 30) return `${d} day${d === 1 ? "" : "s"} ago`;
+  const mo = Math.floor(d / 30);
+  return `${mo} month${mo === 1 ? "" : "s"} ago`;
+}
+
+function timeTag(ms: number): string {
+  return `<time datetime="${esc(new Date(ms).toISOString())}" title="${esc(
+    fmtDate(ms)
+  )}">${esc(ago(ms))}</time>`;
+}
+
+function humanUptime(sec: number): string {
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  if (d > 0) return `${d} d ${h} h`;
+  if (h > 0) return `${h} h ${m} m`;
+  return `${m} m`;
+}
+
+function typeLabel(type: string): string {
+  return type === "research" ? "Research brief" : "Content draft";
+}
+
+/**
+ * The service a prompt belongs to — matched against the tenant's own
+ * services.yaml (exact name first, then ≥2 distinctive shared words).
+ * Nothing matched means nothing shown: never guess a service.
+ */
+function serviceFor(prompt: string, tenantSlug: string): string | null {
+  try {
+    const tenant = loadTenant(tenantSlug);
+    const p = prompt.toLowerCase();
+    const norm = (s: string): string =>
+      s.toLowerCase().replace(/&/g, " ").replace(/[^a-z0-9]+/g, " ").trim();
+    for (const svc of tenant.services) {
+      const n = norm(svc.name);
+      if (n && p.includes(n)) return svc.name;
+    }
+    for (const svc of tenant.services) {
+      const tokens = norm(svc.name).split(" ").filter((t) => t.length >= 4);
+      if (tokens.length >= 2 && tokens.every((t) => p.includes(t))) return svc.name;
+    }
+  } catch {
+    /* unknown tenant — no service to name */
+  }
+  return null;
+}
+
+/**
+ * Truth rule: the dryrun adapter never posts anything, so it is a dry run
+ * no matter what the stored status says.
+ */
+function pubState(adapter: string, error: string | null): { label: string; cls: string } {
+  if (adapter === "dryrun") return { label: "Dry run, not posted", cls: "dry" };
+  if (error) return { label: "Failed", cls: "fail" };
+  return { label: "Live", cls: "live" };
 }
 
 /**
@@ -148,7 +210,12 @@ function brandTag(s: Shell): string {
   return `<span class="brand-dot"></span>${esc(s.label)}${kind}`;
 }
 
-export function layout(title: string, body: string, active = ""): string {
+export function layout(
+  title: string,
+  body: string,
+  active = "",
+  band = false
+): string {
   const s = shell();
   const nav = NAV.map(
     ([href, label]) =>
@@ -159,14 +226,14 @@ export function layout(title: string, body: string, active = ""): string {
 <head>
 ${head(title, s)}
 </head>
-<body>
+<body${band ? ` class="today"` : ""}>
 <header>
   <a class="brand" href="/">${brandTag(s)}</a>
   <nav>${nav}</nav>
   <div class="spacer"></div>
   <a class="signout" href="/logout">Sign out</a>
 </header>
-<main>${body}</main>
+<main${band ? ` class="flush"` : ""}>${body}</main>
 <footer><span>${esc(s.label)}${s.kind ? ` ${s.kind}` : ""} · read-only console</span><span>timestamps in UTC</span></footer>
 </body>
 </html>`;
@@ -221,132 +288,227 @@ ${head("Sign in", s)}
 </html>`;
 }
 
-// ── Overview ─────────────────────────────────────────────────────────────
+// ── Today: the morning briefing ─────────────────────────────────────────
+export interface TodayItem {
+  id: string;
+  tenantSlug: string;
+  type: string;
+  prompt: string;
+  error: string | null;
+  createdAt: number;
+  thumb: { url: string; name: string } | null;
+}
+
 export interface OverviewData {
-  stats: Array<[string, number | string]>;
-  statusCounts: Array<[string, number]>;
-  recentJobs: Array<{
-    id: string;
-    tenantSlug: string;
-    type: string;
-    status: string;
-    prompt: string;
-    createdAt: number;
-  }>;
-  recentApprovals: Array<{ jobId: string; decision: string; decidedAt: number }>;
-  publications: Array<{
+  awaiting: TodayItem[]; // up to 4, newest first
+  awaitingTotal: number;
+  failed: TodayItem[]; // up to 3
+  failedTotal: number;
+  briefs: number; // research briefs on file
+  approved: number; // jobs approved from Telegram
+  live: number; // jobs actually posted somewhere
+  dry: number; // jobs recorded as a dry run only
+  ranks: Array<{ keyword: string; position: number | null }>;
+  sent: Array<{
     jobId: string;
-    channel: string;
+    prompt: string;
+    channels: string[];
     adapter: string;
-    status: string;
+    error: string | null;
     publishedAt: number | null;
   }>;
   system: Record<string, unknown>;
 }
 
 export function overviewPage(d: OverviewData): string {
-  const max = Math.max(1, ...d.statusCounts.map(([, n]) => n));
-  const statusBars = d.statusCounts.length
-    ? d.statusCounts
-        .map(
-          ([s, n]) => `<div style="margin-bottom:11px">
-        <div style="display:flex;justify-content:space-between;font-size:13px">
-          <span>${chip(s)}</span><span class="muted">${n}</span></div>
-        <div class="bar"><i style="width:${Math.round((n / max) * 100)}%"></i></div>
-      </div>`
-        )
-        .join("")
-    : `<p class="muted">No jobs yet.</p>`;
+  // ── Headline: one plain sentence built from the real numbers ──
+  let headline: string;
+  if (d.awaitingTotal > 0) {
+    headline = `${word(d.awaitingTotal)} draft${
+      d.awaitingTotal === 1 ? " is" : "s are"
+    } waiting for your approval.`;
+  } else if (d.failedTotal > 0) {
+    headline = `${word(d.failedTotal)} job${d.failedTotal === 1 ? "" : "s"} failed.`;
+  } else {
+    headline = "Nothing needs you this morning.";
+  }
 
-  const stats = d.stats
+  const nothingYet =
+    d.awaitingTotal + d.failedTotal + d.briefs + d.approved + d.live + d.dry === 0;
+
+  const sub = nothingYet
+    ? "No jobs have run yet."
+    : [
+        ...(d.failedTotal > 0
+          ? [`<span class="bad">${d.failedTotal} job${d.failedTotal === 1 ? "" : "s"} failed</span>`]
+          : []),
+        [
+          d.dry > 0 ? `${d.dry} post${d.dry === 1 ? " was" : "s were"} a dry run` : "",
+          d.live > 0
+            ? `${d.live} post${d.live === 1 ? " is" : "s are"} live`
+            : "nothing is live yet",
+        ]
+          .filter(Boolean)
+          .join("; "),
+      ]
+        .filter(Boolean)
+        .join(". ") + ".";
+
+  // ── Pipeline: one hairline, four nodes ──
+  const pipe = (
+    [
+      ["Research", d.briefs],
+      ["Drafts", d.awaitingTotal],
+      ["Approved", d.approved],
+      ["Live", d.live],
+    ] as Array<[string, number]>
+  )
     .map(
-      ([label, n]) =>
-        `<div class="card stat"><div class="n">${esc(n)}</div><div class="l">${esc(label)}</div></div>`
+      ([label, n], i) =>
+        `${i > 0 ? `<span class="prule"></span>` : ""}<span class="pstep"><span class="plabel">${esc(
+          label
+        )}</span><span class="pnum">${n}</span></span>`
     )
     .join("");
 
-  const jobs = d.recentJobs.length
-    ? `<table><thead><tr><th>Prompt</th><th>Type</th><th>Status</th><th>Created</th></tr></thead><tbody>
-      ${d.recentJobs
-        .map(
-          (j) => `<tr>
-          <td><a class="rowlink" href="/jobs/${esc(j.id)}">${esc(j.prompt.slice(0, 72))}${
-            j.prompt.length > 72 ? "…" : ""
-          }</a><div class="mono">${esc(j.id)}</div></td>
-          <td class="muted">${esc(j.type)}</td>
-          <td>${chip(j.status)}</td>
-          <td class="muted" style="white-space:nowrap">${fmtDate(j.createdAt)}</td>
-        </tr>`
-        )
-        .join("")}
-      </tbody></table>`
-    : `<div class="empty">Nothing yet — send the bot <span class="mono">/create …</span> to run the first job.</div>`;
-
-  const approvals = d.recentApprovals.length
-    ? `<table><thead><tr><th>Job</th><th>Decision</th><th>When</th></tr></thead><tbody>
-      ${d.recentApprovals
-        .map(
-          (a) => `<tr><td><a href="/jobs/${esc(a.jobId)}" class="mono">${esc(a.jobId)}</a></td>
-          <td>${chip(a.decision)}</td><td class="muted">${fmtDate(a.decidedAt)}</td></tr>`
-        )
-        .join("")}</tbody></table>`
-    : `<div class="empty">No decisions recorded yet.</div>`;
-
-  const pubs = d.publications.length
-    ? `<table><thead><tr><th>Job</th><th>Channel</th><th>Adapter</th><th>Status</th><th>Published</th></tr></thead><tbody>
-      ${d.publications
-        .map(
-          (p) => `<tr><td><a href="/jobs/${esc(p.jobId)}" class="mono">${esc(p.jobId)}</a></td>
-          <td>${esc(p.channel)}</td><td class="muted">${esc(p.adapter)}</td>
-          <td>${chip(p.status)}</td><td class="muted">${fmtDate(p.publishedAt)}</td></tr>`
-        )
-        .join("")}</tbody></table>`
-    : `<div class="empty">Nothing published — the publisher is set to <span class="mono">dryrun</span>.</div>`;
-
-  const sys = Object.entries(d.system)
-    .map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(
-      typeof v === "object" ? JSON.stringify(v) : String(v)
-    )}</dd>`)
+  // ── Needs you ──
+  const awaitingItems = d.awaiting
+    .map((j) => {
+      const service = serviceFor(j.prompt, j.tenantSlug) ?? typeLabel(j.type);
+      const thumb = j.thumb
+        ? `<a class="thumb" href="/jobs/${esc(j.id)}"><img src="${esc(
+            j.thumb.url
+          )}" alt="" loading="lazy"></a>`
+        : `<span class="thumb empty">no render</span>`;
+      return `<li class="qitem">
+        ${thumb}
+        <div class="qbody">
+          <a class="qtitle" href="/jobs/${esc(j.id)}">${esc(j.prompt.slice(0, 120))}${
+            j.prompt.length > 120 ? "…" : ""
+          }</a>
+          <p class="qmeta">${esc(service)} · ${timeTag(j.createdAt)}</p>
+          <p class="qhint">Approve in Telegram</p>
+        </div>
+      </li>`;
+    })
     .join("");
 
+  const failedItems = d.failed
+    .map(
+      (j) => `<li class="qitem is-failed">
+        <div class="qbody">
+          <a class="qtitle" href="/jobs/${esc(j.id)}">${esc(j.prompt.slice(0, 120))}${
+            j.prompt.length > 120 ? "…" : ""
+          }</a>
+          <p class="qerr">${esc(j.error ?? "Unknown error")}</p>
+          <p class="qnext">Next: <a href="/jobs/${esc(j.id)}">open the job</a> for the full
+          error, then rerun the command in Telegram.</p>
+          <p class="qmeta">${timeTag(j.createdAt)}</p>
+        </div>
+      </li>`
+    )
+    .join("");
+
+  const needsYou =
+    awaitingItems || failedItems
+      ? `<ul class="queue">${awaitingItems}${failedItems}</ul>`
+      : `<p class="t-empty">Nothing needs you. Drafts appear here as soon as a job finishes.</p>`;
+
+  // ── Visibility ──
+  const rankRows = d.ranks.length
+    ? d.ranks
+        .map((r) => {
+          const pos =
+            r.position === null
+              ? `<span class="rk-pos none">not in top 10</span>`
+              : `<span class="rk-scale"><i style="left:${Math.min(
+                  95,
+                  Math.max(5, r.position * 10 - 5)
+                )}%"></i></span><span class="rk-pos">#${r.position}</span>`;
+          return `<li class="rk-row"><span class="rk-word">${esc(r.keyword)}</span>${pos}</li>`;
+        })
+        .join("")
+    : "";
+
+  const sentRows = d.sent
+    .map((p) => {
+      const st = pubState(p.adapter, p.error);
+      const chans = p.channels.map((c) => `<span class="chan">${esc(c)}</span>`).join("");
+      const title = esc(p.prompt.slice(0, 90)) + (p.prompt.length > 90 ? "…" : "");
+      return `<li>
+        ${
+          p.jobId
+            ? `<a class="sent-title" href="/jobs/${esc(p.jobId)}">${title}</a>`
+            : `<span class="sent-title">${title}</span>`
+        }
+        <p class="sent-meta">${chans}<span class="state ${st.cls}">${esc(st.label)}</span>${
+          p.publishedAt ? timeTag(p.publishedAt) : ""
+        }</p>
+      </li>`;
+    })
+    .join("");
+
+  // ── One footer line of system health ──
+  const sys = d.system;
+  const tenants = Array.isArray(sys.tenants) ? sys.tenants : [];
+  const bot = sys.bot === "online" ? "online" : String(sys.bot ?? "unknown");
+  const renderer =
+    sys.chromium === "present" ? "ready" : String(sys.chromium ?? "unknown");
+  const uptime = humanUptime(Number(sys.uptimeSec ?? 0));
+
+  const now = new Date();
+  const dateLine = `${now.toLocaleDateString("en-GB", {
+    weekday: "long",
+    timeZone: "UTC",
+  })}, ${now.toLocaleDateString("en-GB", {
+    day: "numeric",
+    month: "long",
+    timeZone: "UTC",
+  })}`;
+
   return layout(
-    "Overview",
-    `<h1>Overview</h1>
-     <p class="sub">Read-only console for the DM agent — every research run, content package,
-     approval and publication the Telegram bot has handled for Co-define, straight from its database.</p>
-     <div class="grid stats">${stats}</div>
-     ${flow([
-       ["Telegram", "you send /create, /research or paste a brief"],
-       ["Research", "live web search builds a sourced brief"],
-       ["Content", "copy is written, scored and repaired until it passes"],
-       ["Approval", "you approve, regenerate or save from inline buttons"],
-       ["Publish", "posted to the channel — only after your approval"],
-     ])}
-     <div class="note"><strong>Nothing leaves your accounts unattended.</strong> The agent drafts
-     and researches on its own; publishing always waits for your tap in Telegram.
-     Failures alert you once, then stay quiet until they recover.</div>
+    "Today",
+    `<div class="band">
+      <div class="band-inner">
+        <p class="band-date">${esc(dateLine)}</p>
+        <h1 class="headline">${esc(headline)}</h1>
+        <p class="band-sub">${sub}</p>
+        <div class="pipeline">${pipe}</div>
+      </div>
+    </div>
 
-     <h2>Pipeline by status</h2>
-     <p class="purpose">Where every job sits in the lifecycle right now.</p>
-     <div class="card">${statusBars}${legendBlock("Status key")}</div>
+    <div class="today-inner">
+      <div class="today-grid">
+        <section>
+          <h2>Needs you</h2>
+          <p class="sec-note">Approvals and fixes happen in Telegram — this page never acts on its own.</p>
+          ${needsYou}
+        </section>
 
-     <h2>Recent jobs</h2>
-     <p class="purpose">Newest first — open a row for its scores, copy, rendered designs and full history.</p>
-     ${jobs}
+        <aside class="vis">
+          <h2>Visibility</h2>
+          <p class="sec-note">Where clients can find you in search.</p>
+          ${
+            rankRows
+              ? `<ul class="ranks">${rankRows}</ul>`
+              : `<p class="t-empty">Not checked yet — the first sweep runs after boot.</p>`
+          }
 
-     <h2>Approval history</h2>
-     <p class="purpose">Every decision you made from Telegram's inline buttons — approve, regenerate copy or design, save draft, archive.</p>
-     ${approvals}
+          <h3>Recently sent</h3>
+          ${
+            sentRows
+              ? `<ul class="sent">${sentRows}</ul>`
+              : `<p class="t-empty">Nothing sent yet.</p>`
+          }
+        </aside>
+      </div>
 
-     <h2>Publications</h2>
-     <p class="purpose">Per-channel delivery results with permalinks. The publisher is currently set to
-     <span class="mono">dryrun</span>: attempts are recorded here, nothing is actually posted yet.</p>
-     ${pubs}
-
-     <h2>System</h2>
-     <p class="purpose">Live process health from <span class="mono">/health</span> — bot connection, renderer, tenant list, uptime.</p>
-     <div class="card"><dl class="kv">${sys}</dl></div>`,
-    "/"
+      <p class="sysline">Bot ${esc(bot)} · renderer ${esc(renderer)} · ${tenants.length} tenant${
+        tenants.length === 1 ? "" : "s"
+      } · up ${esc(uptime)}</p>
+    </div>`,
+    "/",
+    true
   );
 }
 
