@@ -409,7 +409,7 @@ main.flush { max-width: none; padding: 0; }
   max-width: 660px;
 }
 .band-sub { font-size: 15px; color: #A3B3AC; margin: 0 0 30px; max-width: 760px; }
-.band-sub .bad { color: var(--red-hi); }
+.band-sub .bad { color: #FFFFFF; }   /* failures stated in plain white, no red */
 
 .pipeline { display: flex; align-items: center; flex-wrap: wrap; }
 .pstep { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
@@ -483,14 +483,12 @@ body.today h3 {
 .qmeta { font-size: 13px; color: var(--muted); margin: 0; }
 .qhint { font-size: 13px; font-weight: 600; color: var(--ink); margin: 2px 0 0; }
 .qerr {
-  font-size: 14px;
-  line-height: 1.5;
-  color: var(--red-ink);
-  background: var(--red-bg);
-  border: 1px solid var(--red-line);
-  border-radius: 8px;
-  padding: 8px 12px;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--muted);
   margin: 0;
+  padding-left: 12px;
+  border-left: 2px solid var(--line);   /* quiet hairline, not a red warning box */
   /* the full error lives on the job page — keep the queue scannable */
   display: -webkit-box;
   -webkit-line-clamp: 3;
@@ -578,17 +576,17 @@ body.detail h2 {
 .job-meta .chip { font-size: 12.5px; }
 
 .errbox {
-  background: var(--red-bg);
-  border: 1px solid var(--red-line);
-  color: var(--red-ink);
-  border-radius: 8px;
-  padding: 12px 16px;
+  background: transparent;
+  border: none;
+  border-left: 2px solid var(--line);   /* quiet hairline, not a red warning box */
+  color: var(--muted);
+  padding: 2px 0 2px 14px;
   font-size: 14px;
   line-height: 1.6;
   margin: 0 0 24px;
   word-break: break-word;
 }
-.errbox strong { color: var(--red-ink); }
+.errbox strong { color: var(--ink); }
 
 .scores {
   display: flex;

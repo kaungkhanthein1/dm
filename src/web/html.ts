@@ -546,7 +546,7 @@ export function jobsPage(
         <td class="muted">${esc(j.tenantSlug)}</td>
         <td class="muted">${esc(j.type)}</td>
         <td>${chip(j.status)}${
-            j.error ? `<div class="mono" style="color:#F87171;margin-top:5px">${esc(j.error.slice(0, 90))}</div>` : ""
+            j.error ? `<div class="mono" style="margin-top:5px">${esc(j.error.slice(0, 90))}</div>` : ""
           }</td>
         <td class="muted" style="white-space:nowrap">${fmtDate(j.createdAt)}</td>
       </tr>`
@@ -710,9 +710,7 @@ export function jobPage(j: JobDetail): string {
               <td><span class="chan">${esc(p.channel)}</span></td>
               <td><span class="state ${st.cls}">${esc(st.label)}</span>
                 <span class="mono">via ${esc(p.adapter)}</span>${
-                  p.error
-                    ? `<div class="mono" style="color:var(--red-ink)">${esc(p.error)}</div>`
-                    : ""
+                  p.error ? `<div class="mono">${esc(p.error)}</div>` : ""
                 }</td>
               <td class="mono">${esc(p.externalId ?? "—")}</td>
               <td class="muted" style="white-space:nowrap">${
