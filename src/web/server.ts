@@ -25,6 +25,7 @@ import {
 } from "./auth.js";
 import {
   esc,
+  errorPage,
   intelPage,
   jobPage,
   jobsPage,
@@ -524,7 +525,11 @@ export function createHandler(getSystem: SystemInfo) {
         const page = await jobDetail(jobMatch[1]!);
         return page
           ? html(res, 200, page)
-          : html(res, 404, `<h1>Job not found</h1><p><a href="/jobs">← Back</a></p>`);
+          : html(
+              res,
+              404,
+              errorPage(404, "Job not found", "That job id isn't in the database.", "/jobs", "Back to Work")
+            );
       }
 
       if (path === "/research" && req.method === "GET") {
@@ -536,14 +541,22 @@ export function createHandler(getSystem: SystemInfo) {
         const page = await researchDetail(briefMatch[1]!);
         return page
           ? html(res, 200, page)
-          : html(res, 404, `<h1>Brief not found</h1><p><a href="/research">← Back</a></p>`);
+          : html(
+              res,
+              404,
+              errorPage(404, "Brief not found", "That brief id isn't in the database.", "/research", "Back to Research")
+            );
       }
 
       if (path === "/intel" && req.method === "GET") {
         return html(res, 200, await intelPageHtml());
       }
 
-      html(res, 404, `<h1>Not found</h1><p><a href="/">← Overview</a></p>`);
+      html(
+        res,
+        404,
+        errorPage(404, "Page not found", "There's nothing at this address.", "/", "Back to Today")
+      );
     } catch (err) {
       // A dashboard bug must never take down the health check the platform
       // uses to decide whether to restart the app.
@@ -552,9 +565,13 @@ export function createHandler(getSystem: SystemInfo) {
         html(
           res,
           500,
-          `<h1>Something went wrong</h1><p class="muted">${esc(
-            err instanceof Error ? err.message : String(err)
-          )}</p><p><a href="/">← Overview</a></p>`
+          errorPage(
+            500,
+            "Something went wrong",
+            err instanceof Error ? err.message : String(err),
+            "/",
+            "Back to Today"
+          )
         );
       } else {
         res.end();

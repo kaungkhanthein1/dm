@@ -14,6 +14,7 @@
     "test:web": "tsx scripts/web-test.ts",
     "test:intel": "tsx scripts/intel-test.ts",
     "intel:check": "tsx scripts/intel-live.ts",
+    "dashboard": "DASHBOARD_PASSWORD=${DASHBOARD_PASSWORD:-local-preview} tsx scripts/serve-dashboard.ts",
     "quality": "tsx scripts/quality-live.ts",
     "route": "tsx scripts/route-live.ts",
     "discover": "tsx scripts/competitor-discovery.ts",

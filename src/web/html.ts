@@ -5,7 +5,12 @@
  * requests at all — the box is the only dependency. Every value that came
  * from the database, the LLM or a URL passes through esc() first: research
  * briefs and captions are model output, so they are untrusted input.
+ *
+ * Styling lives in styles.css (loaded from disk, still zero network). Brand
+ * tokens come from the tenant YAML through the loader — never hardcoded.
  */
+import { readFileSync } from "node:fs";
+import { listTenants, loadTenant } from "../tenants/loader.js";
 
 export function esc(value: unknown): string {
   return String(value ?? "")
@@ -25,26 +30,25 @@ function safeLink(url: string, label?: string): string {
   )}</a>`;
 }
 
-const STATUS_COLOR: Record<string, string> = {
-  queued: "#A3B3AC",
-  running: "#4ADE80",
-  awaiting_approval: "#FBBF24",
-  approved: "#4ADE80",
-  published: "#4ADE80",
-  draft: "#A3B3AC",
-  regenerating: "#FBBF24",
-  completed: "#4ADE80",
-  archived: "#A3B3AC",
-  failed: "#F87171",
-  approve: "#4ADE80",
-  regenerate: "#FBBF24",
+/** Status → tone. Amber = needs you, red = failed, green = done, gray = idle. */
+const STATUS_TONE: Record<string, "ok" | "wait" | "fail" | "idle"> = {
+  queued: "idle",
+  running: "wait",
+  awaiting_approval: "wait",
+  approved: "ok",
+  published: "ok",
+  draft: "idle",
+  regenerating: "wait",
+  completed: "ok",
+  archived: "idle",
+  failed: "fail",
+  approve: "ok",
+  regenerate: "wait",
 };
 
 function chip(label: string): string {
-  const color = STATUS_COLOR[label] ?? "#A3B3AC";
-  return `<span class="chip" style="color:${color};border-color:${color}40;background:${color}14">${esc(
-    label.replace(/_/g, " ")
-  )}</span>`;
+  const tone = STATUS_TONE[label] ?? "idle";
+  return `<span class="chip chip-${tone}">${esc(label.replace(/_/g, " "))}</span>`;
 }
 
 function fmtDate(ms: number | null | undefined): string {
@@ -61,10 +65,10 @@ function fmtBytes(n: number): string {
 }
 
 const NAV = [
-  ["/", "Overview"],
-  ["/jobs", "Jobs"],
+  ["/", "Today"],
+  ["/jobs", "Work"],
   ["/research", "Research"],
-  ["/intel", "Intel"],
+  ["/intel", "Visibility"],
 ] as const;
 
 /** What every job status means — shown wherever statuses appear. */
@@ -103,7 +107,49 @@ function flow(steps: Array<[string, string]>): string {
     .join("")}</div>`;
 }
 
+/**
+ * Brand tokens, read from tenant YAML through the loader (AGENT.md rule 1).
+ * With exactly one tenant on disk the header carries its name and colors;
+ * with several (or none) the header stays neutral so no tenant gets billing.
+ */
+function shell(): { label: string; kind: string; ink: string; accent: string } {
+  try {
+    const slugs = listTenants();
+    if (slugs.length === 1) {
+      const brand = loadTenant(slugs[0]!).brand;
+      return {
+        label: brand.name,
+        kind: "growth desk",
+        ink: brand.visual.colors.bg,
+        accent: brand.visual.colors.primary,
+      };
+    }
+  } catch {
+    /* no tenant folder on disk — fall through to the neutral shell */
+  }
+  return { label: "Growth desk", kind: "", ink: "#14211C", accent: "#146C43" };
+}
+
+type Shell = ReturnType<typeof shell>;
+
+const STYLES = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+
+function head(title: string, s: Shell): string {
+  return `<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>${esc(title)} · DM Agent</title>
+<style>${STYLES}
+:root{--ink:${esc(s.ink)};--accent:${esc(s.accent)}}</style>`;
+}
+
+function brandTag(s: Shell): string {
+  const kind = s.kind ? ` <span class="brand-kind">${esc(s.kind)}</span>` : "";
+  return `<span class="brand-dot"></span>${esc(s.label)}${kind}`;
+}
+
 export function layout(title: string, body: string, active = ""): string {
+  const s = shell();
   const nav = NAV.map(
     ([href, label]) =>
       `<a href="${href}" class="${active === href ? "on" : ""}">${label}</a>`
@@ -111,151 +157,68 @@ export function layout(title: string, body: string, active = ""): string {
   return `<!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex,nofollow">
-<title>${esc(title)} · DM Agent</title>
-<style>
-/* Retro terminal console: phosphor green on deep CRT black, monospace for
-   every label and number, hard edges with a printed-offset shadow. Faint
-   scanlines over the whole page — 1.6% alpha, invisible behind text but
-   enough to give the glass its glow. No external fonts, no network. */
-:root{--bg:#0B100E;--panel:#121A15;--sunk:#0E1512;--line:#26362E;--acc:#4ADE80;--amber:#FBBF24;--red:#F87171;--txt:#E9F3EE;--mut:#94A79F;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}
-*{box-sizing:border-box}
-body{margin:0;color:var(--txt);background:var(--bg);
- background-image:repeating-linear-gradient(180deg,rgba(255,255,255,.016) 0 1px,transparent 1px 4px);
- font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
-a{color:var(--acc);text-decoration:none}
-a:hover{text-decoration:underline}
-header{display:flex;align-items:center;gap:24px;padding:0 26px;height:54px;border-bottom:1px solid var(--line);background:var(--sunk);position:sticky;top:0;z-index:5}
-.brand{font:700 15px var(--mono);letter-spacing:.4px;white-space:nowrap}
-.brand span{color:var(--acc)}
-.brand em{font-style:normal;color:var(--mut);font-weight:400;font-size:11.5px;letter-spacing:1.2px}
-nav{display:flex;gap:20px;margin-left:6px}
-nav a{font:500 12.5px var(--mono);text-transform:uppercase;letter-spacing:1.1px;color:var(--mut);padding:17px 1px;border-bottom:2px solid transparent}
-nav a.on{color:var(--acc);border-bottom-color:var(--acc)}
-nav a:hover{color:var(--txt);text-decoration:none}
-.spacer{flex:1}
-.logout{font:12.5px var(--mono);color:var(--mut);text-transform:uppercase;letter-spacing:1px}
-main{max-width:1180px;margin:0 auto;padding:30px 26px 10px}
-h1{font:700 23px/1.35 var(--mono);letter-spacing:-.3px;margin:0 0 6px}
-h1 .caret{color:var(--acc);animation:blink 1.15s steps(1) infinite}
-h2{font:600 12.5px/1.4 var(--mono);text-transform:uppercase;letter-spacing:1.6px;margin:36px 0 6px;display:flex;align-items:center;gap:10px;color:var(--txt)}
-h2::before{content:"";width:8px;height:8px;background:var(--acc);flex:none}
-h3{font:600 14px var(--mono);margin:18px 0 8px}
-.sub{color:var(--mut);font-size:14.5px;margin:0 0 20px;max-width:88ch}
-.purpose{color:var(--mut);font-size:13px;margin:-2px 0 12px;max-width:92ch}
-.purpose::before{content:"▸ ";color:var(--acc)}
-.grid{display:grid;gap:12px}
-.stats{grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:16px 18px;box-shadow:3px 3px 0 rgba(0,0,0,.28)}
-.stat .n{font:700 30px var(--mono);letter-spacing:-1px}
-.stat .l{font:11.5px var(--mono);text-transform:uppercase;letter-spacing:1px;color:var(--mut);margin-top:3px}
-table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--line);border-radius:8px;overflow:hidden;box-shadow:3px 3px 0 rgba(0,0,0,.28)}
-th{text-align:left;font:600 11px var(--mono);text-transform:uppercase;letter-spacing:1.2px;color:var(--mut);padding:11px 15px;border-bottom:1px solid var(--line);background:var(--sunk)}
-td{padding:11px 15px;border-bottom:1px solid var(--line);vertical-align:top;font-size:14px}
-tr:last-child td{border-bottom:none}
-tbody tr:nth-child(even){background:rgba(255,255,255,.014)}
-tbody tr:hover{background:#18241E}
-.chip{display:inline-block;padding:2px 8px;border:1px solid;border-radius:4px;font:600 10.5px/1.7 var(--mono);text-transform:uppercase;letter-spacing:.8px;white-space:nowrap}
-.mono{font-family:var(--mono);font-size:12.5px;color:var(--mut)}
-.muted{color:var(--mut)}
-.pre{background:#0A0F0D;border:1px solid var(--line);border-radius:6px;padding:14px;overflow:auto;font-family:var(--mono);font-size:12.5px;white-space:pre-wrap;word-break:break-word;color:#CFDDD6}
-.gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:14px}
-.gallery figure{margin:0;background:var(--panel);border:1px solid var(--line);border-radius:8px;overflow:hidden}
-.gallery img{width:100%;display:block;background:#0A0F0D}
-.gallery figcaption{padding:9px 12px;font:12px var(--mono);color:var(--mut);word-break:break-all}
-.kv{display:grid;grid-template-columns:170px 1fr;gap:8px 18px;font-size:14px}
-.kv dt{color:var(--mut);font-family:var(--mono);font-size:12px;text-transform:uppercase;letter-spacing:.6px;padding-top:2px}
-.kv dd{margin:0}
-ul{margin:8px 0;padding-left:20px}
-li{margin:5px 0}
-.pill-row{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
-.pill{background:#18241E;border:1px solid var(--line);border-radius:4px;padding:3px 10px;font:12.5px var(--mono);color:#CFE0D9}
-form.login{max-width:380px;margin:64px auto;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:30px;box-shadow:5px 5px 0 rgba(0,0,0,.35)}
-form.login .head{font:700 17px var(--mono);letter-spacing:.4px;margin:0 0 2px}
-form.login .head span{color:var(--acc)}
-form.login .tag{font:11px var(--mono);text-transform:uppercase;letter-spacing:1.6px;color:var(--mut);margin:0 0 22px}
-form.login label{display:block;font:11.5px var(--mono);text-transform:uppercase;letter-spacing:1px;color:var(--mut);margin-bottom:7px}
-form.login .foot{font-size:12.5px;color:var(--mut);margin:16px 0 0;border-top:1px dotted var(--line);padding-top:12px;line-height:1.6}
-input[type=password]{width:100%;padding:11px 13px;border-radius:4px;border:1px solid var(--line);background:#0A0F0D;color:var(--txt);font:15px var(--mono)}
-input[type=password]:focus{outline:none;border-color:var(--acc);box-shadow:0 0 0 3px #4ADE8022}
-button{background:var(--acc);color:#07110B;border:0;border-radius:4px;padding:11px 18px;font:700 14px var(--mono);text-transform:uppercase;letter-spacing:1.2px;cursor:pointer;margin-top:16px;width:100%}
-button:hover{filter:brightness(1.08)}
-.err{background:#F8717114;border:1px solid #F8717144;color:#FCA5A5;padding:10px 13px;border-radius:6px;font-size:14px;margin-bottom:14px}
-.empty{background:var(--panel);border:1px dashed var(--line);border-radius:8px;padding:30px;text-align:center;color:var(--mut);font-size:14.5px}
-.filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px}
-.filters a{font:12.5px var(--mono);text-transform:uppercase;letter-spacing:.8px;padding:5px 12px;border:1px solid var(--line);border-radius:4px;color:var(--mut);background:var(--panel)}
-.filters a.on{border-color:var(--acc);color:var(--acc);background:#4ADE8014}
-.bar{height:7px;border-radius:2px;background:#0A0F0D;overflow:hidden;margin-top:7px;border:1px solid var(--line)}
-.bar i{display:block;height:100%;background:var(--acc)}
-details{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px 18px;margin-top:14px}
-summary{cursor:pointer;font:600 13px var(--mono);text-transform:uppercase;letter-spacing:.8px}
-a.rowlink{color:inherit}
-a.rowlink:hover{color:var(--acc)}
-.note{background:var(--sunk);border:1px dashed var(--line);border-left:3px solid var(--acc);border-radius:6px;padding:12px 16px;font-size:13.5px;color:var(--mut);margin:14px 0;line-height:1.6}
-.note strong{color:var(--txt)}
-.note .mono{color:#B9CEC5}
-.flow{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:10px;margin:14px 0 4px}
-.flow .step{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:11px 13px;box-shadow:3px 3px 0 rgba(0,0,0,.28)}
-.flow .step b{display:block;font:600 11px var(--mono);text-transform:uppercase;letter-spacing:1px;color:var(--acc);margin-bottom:4px}
-.flow .step span{font-size:13px;color:var(--mut);line-height:1.5}
-.glossary{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:8px;margin-top:9px}
-.glossary div{display:flex;gap:9px;align-items:baseline;background:var(--sunk);border:1px solid var(--line);border-radius:6px;padding:8px 11px;font-size:13px;color:var(--mut);line-height:1.5}
-.glossary .chip{flex:none}
-.legend-title{font:600 11px var(--mono);text-transform:uppercase;letter-spacing:1.2px;color:var(--mut)}
-footer{max-width:1180px;margin:34px auto 0;padding:15px 26px 30px;border-top:1px dotted var(--line);display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font:12px var(--mono);color:var(--mut);letter-spacing:.4px}
-@keyframes blink{50%{opacity:0}}
-@media (prefers-reduced-motion:reduce){h1 .caret{animation:none}}
-@media (max-width:720px){header{gap:12px;padding:0 14px}nav{gap:12px}main{padding:22px 14px 8px}footer{padding:15px 14px 26px}.kv{grid-template-columns:1fr;gap:2px 0}.kv dd{margin-bottom:8px}}
-</style>
+${head(title, s)}
 </head>
 <body>
 <header>
-  <div class="brand">DM<span>_AGENT</span> <em>// CO-DEFINE</em></div>
+  <a class="brand" href="/">${brandTag(s)}</a>
   <nav>${nav}</nav>
   <div class="spacer"></div>
-  <a class="logout" href="/logout">Sign out</a>
+  <a class="signout" href="/logout">Sign out</a>
 </header>
 <main>${body}</main>
-<footer><span>// DM Agent — internal growth console for Co-define</span><span>read-only · timestamps UTC</span></footer>
+<footer><span>${esc(s.label)}${s.kind ? ` ${s.kind}` : ""} · read-only console</span><span>timestamps in UTC</span></footer>
+</body>
+</html>`;
+}
+
+/** 404 / 500 — same tokens, no nav (nothing to navigate yet). */
+export function errorPage(
+  code: number,
+  title: string,
+  message: string,
+  backHref = "/",
+  backLabel = "Back to Today"
+): string {
+  const s = shell();
+  return `<!doctype html>
+<html lang="en">
+<head>
+${head(title, s)}
+</head>
+<body>
+<header><a class="brand" href="/">${brandTag(s)}</a></header>
+<main class="error-page">
+  <p class="code">${code}</p>
+  <h1>${esc(title)}</h1>
+  <p>${esc(message)}</p>
+  <p><a href="${esc(backHref)}">${esc(backLabel)}</a></p>
+</main>
 </body>
 </html>`;
 }
 
 // ── Login ────────────────────────────────────────────────────────────────
 export function loginPage(error?: string): string {
+  const s = shell();
   return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex,nofollow">
-<title>Sign in · DM Agent</title>
-<style>
-body{margin:0;background:#0B100E;color:#E9F3EE;background-image:repeating-linear-gradient(180deg,rgba(255,255,255,.016) 0 1px,transparent 1px 4px);font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
-form{max-width:380px;margin:64px auto;background:#121A15;border:1px solid #26362E;border-radius:8px;padding:30px;box-shadow:5px 5px 0 rgba(0,0,0,.35);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-h1{font-size:17px;margin:0 0 2px;letter-spacing:.4px;font-weight:700}
-h1 span{color:#4ADE80}
-p.tag{color:#94A79F;font-size:11px;text-transform:uppercase;letter-spacing:1.6px;margin:0 0 22px}
-label{display:block;font-size:11.5px;text-transform:uppercase;letter-spacing:1px;color:#94A79F;margin-bottom:7px}
-input{width:100%;padding:11px 13px;border-radius:4px;border:1px solid #26362E;background:#0A0F0D;color:#E9F3EE;font-size:15px;font-family:inherit}
-input:focus{outline:none;border-color:#4ADE80;box-shadow:0 0 0 3px #4ADE8022}
-button{background:#4ADE80;color:#07110B;border:0;border-radius:4px;padding:11px 18px;font-size:14px;font-weight:700;text-transform:uppercase;letter-spacing:1.2px;cursor:pointer;margin-top:16px;width:100%;font-family:inherit}
-button:hover{filter:brightness(1.08)}
-.e{background:#F8717114;border:1px solid #F8717144;color:#FCA5A5;padding:10px 13px;border-radius:6px;font-size:14px;margin-bottom:14px}
-.foot{font-size:12.5px;color:#94A79F;margin:16px 0 0;border-top:1px dotted #26362E;padding-top:12px;line-height:1.6}
-</style></head><body>
-<form method="post" action="/login">
-  <h1>DM<span>_AGENT</span></h1>
-  <p class="tag">Co-define // growth console</p>
-  ${error ? `<div class="e">${esc(error)}</div>` : ""}
+<html lang="en">
+<head>
+${head("Sign in", s)}
+</head>
+<body>
+<form class="login" method="post" action="/login">
+  <p class="head">${esc(s.label)}</p>
+  <p class="tag">Read-only console — every action happens in Telegram.</p>
+  ${error ? `<div class="err">${esc(error)}</div>` : ""}
   <label for="pw">Password</label>
   <input id="pw" name="password" type="password" autocomplete="current-password" autofocus required>
   <button type="submit">Sign in</button>
-  <p class="foot">One internal console for the whole agent: research briefs, scored content,
-  your approval queue, published results and Tier A competitor intel. Read-only —
-  every action still happens in Telegram.</p>
+  <p class="foot">Research briefs, drafts, your approval queue, published results and
+  visibility tracking — one place to see what the agent has done for you.</p>
 </form>
-</body></html>`;
+</body>
+</html>`;
 }
 
 // ── Overview ─────────────────────────────────────────────────────────────
@@ -348,7 +311,7 @@ export function overviewPage(d: OverviewData): string {
 
   return layout(
     "Overview",
-    `<h1>Overview<span class="caret">_</span></h1>
+    `<h1>Overview</h1>
      <p class="sub">Read-only console for the DM agent — every research run, content package,
      approval and publication the Telegram bot has handled for Co-define, straight from its database.</p>
      <div class="grid stats">${stats}</div>
@@ -430,7 +393,7 @@ export function jobsPage(
 
   return layout(
     "Jobs",
-    `<h1>Jobs<span class="caret">_</span></h1>
+    `<h1>Jobs</h1>
      <p class="sub">${jobs.length} job${jobs.length === 1 ? "" : "s"}${
        filter === "all" ? "" : ` · filtered by ${esc(filter.replace(/_/g, " "))}`
      } — one row per request the bot accepted: <span class="mono">/create</span>,
@@ -698,7 +661,7 @@ export function researchListPage(
 
   return layout(
     "Research",
-    `<h1>Research<span class="caret">_</span></h1>
+    `<h1>Research</h1>
      <p class="sub">${briefs.length} brief${briefs.length === 1 ? "" : "s"} — each grounded in
      <strong>live web search</strong>, every claim traceable to a listed source. These briefs are
      the raw material the content engine writes from.</p>
@@ -866,7 +829,7 @@ export function intelPage(views: IntelView[]): string {
   if (!views.length) {
     return layout(
       "Intel",
-      `<h1>Tier A intelligence<span class="caret">_</span></h1>
+      `<h1>Tier A intelligence</h1>
        <p class="sub">Competitor watch, rank tracking and the daily market digest.</p>
        <div class="empty">No tenant has an <span class="mono">intelligence.yaml</span> yet.<br>
        Add <span class="mono">tenants/&lt;slug&gt;/intelligence.yaml</span> to switch monitoring on.</div>`,
@@ -933,7 +896,7 @@ export function intelPage(views: IntelView[]): string {
           .join("")
       : `<tr><td colspan="4" class="muted">No runs recorded yet.</td></tr>`;
 
-    return `<h1 style="margin-top:8px">${esc(v.tenantSlug)} · Tier A<span class="caret">_</span></h1>
+    return `<h1 style="margin-top:8px">${esc(v.tenantSlug)} · Tier A</h1>
       <p class="sub">${safeLink(v.site)} · ${esc(v.scheduleNote)}</p>
 
       <div class="note"><strong>The early-warning system.</strong> Tier A is internal and
