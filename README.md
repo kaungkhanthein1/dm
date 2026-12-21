@@ -233,6 +233,33 @@ Four platform behaviours worth knowing before changing anything:
   Remove either and the bot silently stops. `/health` reports `bot`,
   `probe` and `net` so this is visible without SSH.
 
+## Continuous deployment (GitHub Actions)
+
+`.github/workflows/deploy.yml` deploys on every push to `main`:
+
+1. `npm ci` + Chromium install
+2. `npm test` — the same full suite as a local deploy (typecheck, smoke,
+   pipeline, render, web, intel). **A red test stops the deploy.**
+3. `eb deploy dm-agent-env` with a unique version label per run
+4. Polls `/health` until the environment reports `ok:true`, fails otherwise
+
+Docs-only pushes (`*.md`) are ignored, and runs are serialized per
+environment — a deploy already in flight is never cancelled halfway.
+
+Required repository secrets (Settings → Secrets and variables → Actions):
+
+| Secret | Value |
+|---|---|
+| `AWS_ACCESS_KEY_ID` | access key of a **deploy-only** IAM user |
+| `AWS_SECRET_ACCESS_KEY` | its secret key |
+
+Use a dedicated IAM user, not a personal one — policy needs
+`elasticbeanstalk:*`, `s3:*` on `elasticbeanstalk-*` buckets,
+`iam:PassRole` on `aws-elasticbeanstalk-*` roles, plus `cloudformation:*`
+and read/write on `ec2`/`autoscaling`/`elasticloadbalancing`/`logs` for
+EB's environment updates. Never commit these keys; they live only in
+GitHub secrets.
+
 ## Content quality
 
 Deterministic scores can be fooled — copy with a hook, a CTA and a number

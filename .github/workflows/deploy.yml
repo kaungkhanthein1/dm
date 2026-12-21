@@ -1,0 +1,73 @@
+name: Deploy to Elastic Beanstalk
+
+# Push to main → verify → deploy. Nothing reaches the server unless the full
+# suite is green (same gate as a local deploy), and a deploy already in flight
+# is never cancelled — EB would be left mid-update on an old version label.
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "LICENSE"
+  workflow_dispatch: # manual re-deploy from the Actions tab
+
+concurrency:
+  group: dm-agent-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Chromium (render test needs it)
+        run: npx playwright install --with-deps chromium
+
+      - name: Verify — typecheck + smoke + pipeline + render + web + intel
+        run: npm test
+
+      - name: Install EB CLI
+        run: |
+          python3 -m pip install --user --upgrade awsebcli
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Deploy
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: ap-southeast-2
+        run: |
+          eb --version
+          # Unique label per deploy: re-running the same commit must not
+          # collide with an existing application version.
+          LABEL="$(date -u +%Y%m%d%H%M%S)-${GITHUB_SHA:0:7}"
+          eb deploy dm-agent-env --label "$LABEL" --timeout 20
+
+      - name: Wait for the environment to report healthy
+        run: |
+          URL="http://dm-agent-env.eba-7zjcm6xb.ap-southeast-2.elasticbeanstalk.com/health"
+          for i in $(seq 1 20); do
+            BODY=$(curl -fsS -m 10 "$URL" 2>/dev/null || true)
+            echo "attempt $i: ${BODY:-<no response>}"
+            if echo "$BODY" | grep -q '"ok":true'; then
+              echo "✅ environment healthy"
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "❌ environment never became healthy"
+          exit 1

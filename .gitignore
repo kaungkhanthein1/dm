@@ -14,3 +14,5 @@ output/
 .elasticbeanstalk/*
 !.elasticbeanstalk/*.cfg.yml
 !.elasticbeanstalk/*.global.yml
+# CI needs the app/region/platform mapping — it holds no secrets.
+!.elasticbeanstalk/config.yml
