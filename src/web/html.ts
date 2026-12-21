@@ -560,7 +560,7 @@ export function jobsPage(
      <p class="sub">${jobs.length} job${jobs.length === 1 ? "" : "s"}${
        filter === "all" ? "" : ` · filtered by ${esc(filter.replace(/_/g, " "))}`
      } — one row per request the bot accepted: <span class="mono">/create</span>,
-     <span class="mono">/research</span>, a pasted brief, or the scheduled Tier A digest.</p>
+     <span class="mono">/research</span>, a pasted brief, or the scheduled market digest.</p>
      <div class="note"><strong>Lifecycle:</strong> queued → running → awaiting_approval →
      approved → published. Research briefs skip approval and end at
      <span class="mono">completed</span>. Failed jobs keep their error on the row —
@@ -850,7 +850,9 @@ export function researchListPage(
          ? `<table><thead><tr><th>Topic</th><th>Job</th><th>Created</th></tr></thead><tbody>${rows}</tbody></table>`
          : `<div class="empty">No briefs yet — run <span class="mono">/create …</span> in Telegram.</div>`
      }`,
-    "/research"
+    "/research",
+    false,
+    "detail"
   );
 }
 
@@ -945,7 +947,9 @@ export function researchDetailPage(
      <details><summary>Raw brief JSON</summary><div class="pre" style="margin-top:12px">${esc(
        JSON.stringify(brief, null, 2)
      )}</div></details>`,
-    "/research"
+    "/research",
+    false,
+    "detail"
   );
 }
 
@@ -989,15 +993,15 @@ export interface IntelView {
 }
 
 function rankCell(r: IntelRank): string {
-  if (r.entered) return `<span class="chip" style="color:#4ADE80;border-color:#4ADE8040;background:#4ADE8014">#${r.position ?? "?"} new</span>`;
-  if (r.left) return `<span class="chip" style="color:#F87171;border-color:#F8717140;background:#F8717114">left top 10</span>`;
+  if (r.entered) return `<span class="chip chip-ok">#${r.position ?? "?"} new</span>`;
+  if (r.left) return `<span class="chip chip-fail">left top 10</span>`;
   if (r.position === null) return `<span class="muted">not in top 10</span>`;
   const move =
     r.delta === null
       ? `<span class="muted">—</span>`
       : r.delta > 0
-        ? `<span style="color:#4ADE80">▲ ${r.delta}</span>`
-        : `<span style="color:#FBBF24">▼ ${Math.abs(r.delta)}</span>`;
+        ? `<span class="state live">▲ ${r.delta}</span>`
+        : `<span class="state warn">▼ ${Math.abs(r.delta)}</span>`;
   return `<strong>#${r.position}</strong> <span class="muted" style="font-size:12px">was #${
     r.previous ?? "—"
   }</span> ${move}`;
@@ -1006,12 +1010,14 @@ function rankCell(r: IntelRank): string {
 export function intelPage(views: IntelView[]): string {
   if (!views.length) {
     return layout(
-      "Intel",
-      `<h1>Tier A intelligence</h1>
+      "Visibility",
+      `<h1>Visibility</h1>
        <p class="sub">Competitor watch, rank tracking and the daily market digest.</p>
        <div class="empty">No tenant has an <span class="mono">intelligence.yaml</span> yet.<br>
        Add <span class="mono">tenants/&lt;slug&gt;/intelligence.yaml</span> to switch monitoring on.</div>`,
-      "/intel"
+      "/intel",
+      false,
+      "detail"
     );
   }
 
@@ -1074,14 +1080,14 @@ export function intelPage(views: IntelView[]): string {
           .join("")
       : `<tr><td colspan="4" class="muted">No runs recorded yet.</td></tr>`;
 
-    return `<h1 style="margin-top:8px">${esc(v.tenantSlug)} · Tier A</h1>
+    return `<h1 style="margin-top:8px">${esc(v.tenantSlug)} · Visibility</h1>
       <p class="sub">${safeLink(v.site)} · ${esc(v.scheduleNote)}</p>
 
-      <div class="note"><strong>The early-warning system.</strong> Tier A is internal and
-      read-only, tuned to this tenant: rival agencies are fetched and diffed daily, your own
-      keywords are checked against live search, and a market digest is queued as a normal
-      research job. Telegram only pings you when something actually moves — a real page change,
-      a rank shift, or a task breaking (once, then silence until it recovers).</div>
+      <div class="note"><strong>The early-warning system.</strong> Read-only and tuned to this
+      tenant: rival agencies are fetched and diffed daily, your own keywords are checked against
+      live search, and a market digest is queued as a normal research job. Telegram only pings you
+      when something actually moves — a real page change, a rank shift, or a task breaking (once,
+      then silence until it recovers).</div>
 
       <h2>Rank tracking</h2>
       <p class="purpose">Where your domain sits in the top 10 for each primary keyword, checked
@@ -1108,5 +1114,11 @@ export function intelPage(views: IntelView[]): string {
       <tbody>${runRows}</tbody></table>`;
   });
 
-  return layout("Intel", blocks.join('<hr style="border:none;border-top:1px solid var(--line);margin:34px 0">'), "/intel");
+  return layout(
+    "Visibility",
+    blocks.join('<hr style="border:none;border-top:1px solid var(--line);margin:34px 0">'),
+    "/intel",
+    false,
+    "detail"
+  );
 }
