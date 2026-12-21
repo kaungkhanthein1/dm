@@ -259,6 +259,31 @@ async function main(): Promise<void> {
   const runs = await db.select().from(intelRuns).where(eq(intelRuns.tenantSlug, SLUG));
   check("runs are recorded for the dashboard", runs.length === 6 && runs.every((r) => r.status === "ok"), `got ${runs.length}`);
 
+  // ── overlap guard ──────────────────────────────────────────────────────
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const slow: SchedulerDeps = {
+    ...sweep,
+    intel: {
+      competitors: {
+        fetchPage: async () => {
+          await gate;
+          return [...page];
+        },
+      },
+      ranks: rankDeps,
+    },
+  };
+  const firstSweep = runDue(slow, base + 50 * 3_600_000);
+  await new Promise((r) => setTimeout(r, 20));
+  const overlapping = await runDue(slow, base + 50 * 3_600_000);
+  check("a sweep already running refuses a second one", overlapping === 0, `ran ${overlapping}`);
+  release();
+  const finished = await firstSweep;
+  check("the first sweep still completes", finished === 3, `ran ${finished}`);
+
   // ── alert formatting ───────────────────────────────────────────────────
   const compAlert = formatCompetitorAlert([
     { name: "Rival Co", url: "https://rival.test/", status: "ok", changed: true, firstSeen: false, summary: "new pricing page", textLength: 100 },

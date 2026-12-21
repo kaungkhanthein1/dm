@@ -206,8 +206,23 @@ export async function runTask(
   return outcome;
 }
 
-/** Run every task that is due, one at a time. Returns how many ran. */
+/**
+ * Run every task that is due, one at a time. Returns how many ran.
+ * Overlap is refused: a slow sweep must not run twice concurrently, or the
+ * second pass would see the first pass's fresh snapshots and alert again.
+ */
+let sweeping = false;
 export async function runDue(deps: SchedulerDeps, now = Date.now()): Promise<number> {
+  if (sweeping) return 0;
+  sweeping = true;
+  try {
+    return await runDueLocked(deps, now);
+  } finally {
+    sweeping = false;
+  }
+}
+
+async function runDueLocked(deps: SchedulerDeps, now: number): Promise<number> {
   let ran = 0;
   const loadConfig = deps.loadConfig ?? loadIntelligence;
   for (const slug of deps.tenants ?? listTenants()) {
