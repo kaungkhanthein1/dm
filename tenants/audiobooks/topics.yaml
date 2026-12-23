@@ -1,4 +1,4 @@
-# Standing topics — the scheduler refreshes these on cadence (Phase 3).
+# Standing topics — the standing-topic scheduler (src/jobs/scheduler.ts) refreshes these on cadence.
 # Kinds: research | dossier | scout. Cadence: daily | weekly | monthly.
 
 topics:

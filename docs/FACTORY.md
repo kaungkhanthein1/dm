@@ -5,7 +5,7 @@ Input: a topic or goal. Output: presentation-ready dossiers built only from
 the most reliable sources. Two workspaces: **company** (co-define) and
 **channel** (Burmese audiobook narration, Unicode-first).
 
-> **Status (Phases 1–5 implemented, full test suite green):** tenant kinds
+> **Status (Phases 1–6 implemented, full test suite green):** tenant kinds
 > + two workspaces, `sources.yaml`/`topics.yaml`/`channel.yaml`, research
 > with fetch→passages→verification gates→source registry, `dossier` job
 > type with PDF + Markdown export and `/dossier`, **channel pipeline**
@@ -15,7 +15,10 @@ the most reliable sources. Two workspaces: **company** (co-define) and
 > `/episode`, **presenter's studio** (Phase 5): `/library` + present view
 > with PDF download, session-scoped workspace switcher, Burmese + English
 > rank keyword sets (`rankKeywordsMy`) and `npm run burmese:queries`
-> provider-quality report. Remaining: Phase 6 (scheduler).
+> provider-quality report, **scheduler** (Phase 6): `src/jobs/scheduler.ts`
+> runs `topics.yaml` on cadence (daily/weekly/monthly) by queueing normal
+> jobs — never double-booking a topic already in flight. All six phases of
+> the plan are now implemented.
 
 ## 1. Gap audit (today → vision)
 
@@ -102,7 +105,7 @@ Phase 3 ships: a backup of `dm-agent.db` off the instance (e.g. nightly
   trusted/blocked domains, freshness rules.
 - `tenants/<slug>/topics.yaml` — standing topics: `topic`, `cadence`
   (`daily|weekly|monthly`), `kind` (`research|dossier|scout`). Schema + files
-  now; the scheduler refreshes dossiers on that cadence in **Phase 3**.
+  now; the scheduler refreshes these on cadence in **Phase 6**.
 - `src/research/pipeline.ts`, `src/intel/competitors.ts`: prompt wording from
   tenant YAML (description/kind), delete hardcoded agency strings.
 - `src/content/copywriter.ts`: offerings-optional path (readable failure if a

@@ -1,0 +1,193 @@
+/**
+ * Standing-topic scheduler test (Phase 6): the cadence maths is pure, the
+ * sweep only ever enqueues, and a topic already in flight is never
+ * double-booked. Isolated database, no LLM, no network, no timers.
+ *
+ * Usage: npm run test:scheduler
+ */
+import "./scheduler-env.js";
+import { eq } from "drizzle-orm";
+import { initDb, db } from "../src/db/client.js";
+import { jobs, tenants } from "../src/db/schema.js";
+import {
+  CADENCE_HOURS,
+  collectTopics,
+  dueTopics,
+  isDue,
+  runDueTopics,
+  topicIsActive,
+  type TopicEntry,
+} from "../src/jobs/scheduler.js";
+import type { JobType } from "../src/db/schema.js";
+
+initDb();
+
+// The test process sees the real tenants/ folder — audiobooks is the channel
+// workspace and its topics.yaml carries one weekly scout + one monthly research.
+const SLUG = "audiobooks";
+const WEEK = 7 * 24 * 3_600_000;
+const DAY = 24 * 3_600_000;
+
+let passed = 0;
+let failed = 0;
+function check(name: string, ok: boolean, detail = ""): void {
+  if (ok) {
+    passed += 1;
+    console.log(`✅ ${name}`);
+  } else {
+    failed += 1;
+    console.log(`❌ ${name}${detail ? ` — ${detail}` : ""}`);
+  }
+}
+
+async function reset(): Promise<void> {
+  await db.delete(jobs).where(eq(jobs.tenantSlug, SLUG));
+  await db
+    .insert(tenants)
+    .values({ slug: SLUG, name: "Audiobooks", configPath: "tenants/audiobooks", createdAt: new Date(0) })
+    .onConflictDoNothing();
+}
+
+function entry(over: Partial<TopicEntry> = {}): TopicEntry {
+  return {
+    tenantSlug: SLUG,
+    topic: "Public-domain books suitable for Burmese audiobook narration",
+    kind: "scout",
+    cadence: "weekly",
+    lastRunAt: null,
+    active: false,
+    ...over,
+  };
+}
+
+async function run(): Promise<void> {
+  const now = Date.parse("2026-06-15T00:00:00Z");
+
+  // ── pure cadence maths ────────────────────────────────────────────────
+  check("cadence hours are fixed", CADENCE_HOURS.daily === 24 && CADENCE_HOURS.weekly === 168 && CADENCE_HOURS.monthly === 720);
+  check("no previous run → due", isDue(null, "weekly", now));
+  check("mid-cadence → not due", !isDue(now - 6 * DAY, "weekly", now));
+  check("cadence elapsed → due", isDue(now - WEEK, "weekly", now));
+  check("just before the cadence → not due", !isDue(now - WEEK + 1000, "weekly", now));
+  check("monthly waits 30 days", !isDue(now - 29 * DAY, "monthly", now) && isDue(now - 30 * DAY, "monthly", now));
+
+  const entries = [
+    entry(),
+    entry({ cadence: "monthly", lastRunAt: now - 10 * DAY }),
+    entry({ lastRunAt: now - 2 * DAY }),
+    entry({ active: true, lastRunAt: null }),
+  ];
+  const due = dueTopics(entries, now);
+  check(
+    "dueTopics keeps only cadence-elapsed + idle topics",
+    due.length === 1 && due[0]!.cadence === "weekly" && due[0]!.lastRunAt === null,
+    JSON.stringify(due.map((d) => `${d.cadence}:${d.lastRunAt}`))
+  );
+  check(
+    "an in-flight topic is never due, however old its last run",
+    !dueTopics([entry({ active: true, lastRunAt: now - 40 * DAY })], now).length
+  );
+
+  // ── the sweep enqueues and never double-books ─────────────────────────
+  await reset();
+  const enqueued: Array<{ tenant: string; type: JobType; prompt: string; input?: Record<string, unknown> }> = [];
+  const deps = {
+    tenants: [SLUG],
+    now: () => now,
+    log: () => {},
+    enqueue: async (tenant: string, type: JobType, prompt: string, input?: Record<string, unknown>) => {
+      enqueued.push({ tenant, type, prompt, input });
+      // Mirror the real runner: create the job row so the next sweep sees it.
+      const id = `sched-${enqueued.length}`;
+      db.insert(jobs)
+        .values({
+          id,
+          tenantSlug: tenant,
+          type,
+          prompt,
+          status: "queued",
+          inputJson: input ? JSON.stringify(input) : null,
+          createdAt: new Date(now),
+          updatedAt: new Date(now),
+        })
+        .run();
+      return id;
+    },
+  };
+
+  const entriesNow = collectTopics([SLUG]);
+  check(
+    "collectTopics reads the workspace's topics.yaml",
+    entriesNow.length === 2,
+    JSON.stringify(entriesNow.map((e) => `${e.kind}:${e.cadence}`))
+  );
+  check("fresh workspace → both topics due", dueTopics(entriesNow, now).length === 2);
+
+  const first = await runDueTopics(deps);
+  check("first sweep queues both standing topics", first.length === 2 && enqueued.length === 2, JSON.stringify(first));
+  check(
+    "queued jobs carry the schedule marker",
+    enqueued.every((e) => e.input?.source === "schedule" && typeof e.input.cadence === "string")
+  );
+  check(
+    "queued job types match the YAML kinds",
+    enqueued.map((e) => e.type).sort().join(",") === "research,scout",
+    JSON.stringify(enqueued.map((e) => e.type))
+  );
+  check("a queued topic counts as active", topicIsActive(SLUG, "scout", entriesNow[0]!.topic));
+
+  const second = await runDueTopics(deps);
+  check("second sweep immediately after → nothing re-queued", second.length === 0 && enqueued.length === 2, JSON.stringify(second));
+
+  // ── completed jobs respect their cadence ──────────────────────────────
+  await reset();
+  const old = new Date(now - 40 * DAY);
+  const freshJob = new Date(now - 3 * DAY);
+  for (const [topic, type, createdAt] of [
+    ["Public-domain books suitable for Burmese audiobook narration", "scout", freshJob],
+    ["Existing Burmese audiobook editions and where listeners find them", "research", old],
+  ] as const) {
+    db.insert(jobs)
+      .values({
+        id: `hist-${type}`,
+        tenantSlug: SLUG,
+        type,
+        prompt: topic,
+        status: "completed",
+        createdAt,
+        updatedAt: createdAt,
+      })
+      .run();
+  }
+  const afterHistory = dueTopics(collectTopics([SLUG]), now);
+  check(
+    "recently-run topic waits, stale one refreshes",
+    afterHistory.length === 1 && afterHistory[0]!.kind === "research",
+    JSON.stringify(afterHistory.map((e) => `${e.kind}:${e.lastRunAt && now - e.lastRunAt}`))
+  );
+
+  // ── one broken topic never stops the sweep ────────────────────────────
+  await reset();
+  const logs: string[] = [];
+  const mixed = await runDueTopics({
+    ...deps,
+    log: (m) => logs.push(m),
+    enqueue: async (tenant, type, prompt, input) => {
+      if (type === "scout") throw new Error("quota exhausted");
+      return await deps.enqueue(tenant, type, prompt, input);
+    },
+  });
+  check("a failing topic is logged, the rest still run", mixed.length === 1 && logs.some((l) => l.includes("quota exhausted")), JSON.stringify(logs));
+
+  // ── unknown cadence/kind never reaches the scheduler ──────────────────
+  const warn = console.warn;
+  console.warn = () => {}; // the invalid workspace is the point of this check
+  const badWorkspace = collectTopics(["no-such-tenant"]);
+  console.warn = warn;
+  check("collectTopics skips a workspace whose YAML is invalid", badWorkspace.length === 0);
+
+  console.log(`\n${passed} passed, ${failed} failed`);
+  if (failed > 0) process.exit(1);
+}
+
+void run();

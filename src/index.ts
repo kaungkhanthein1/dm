@@ -26,6 +26,7 @@ import { enqueue, syncTenants } from "./jobs/runner.js";
 import { createBot } from "./telegram/bot.js";
 import { splitMessage } from "./telegram/format.js";
 import { startScheduler } from "./intel/scheduler.js";
+import { startTopicScheduler, stopTopicScheduler } from "./jobs/scheduler.js";
 import { listTenants, loadTenant, defaultTenantSlug } from "./tenants/loader.js";
 import { searchEnabled } from "./research/search.js";
 import { createHandler } from "./web/server.js";
@@ -369,8 +370,16 @@ async function main(): Promise<void> {
     log: (message) => console.log(message),
   });
 
+  // Standing topics: topics.yaml decides WHAT refreshes on cadence, this
+  // loop only queues it — as a normal job, delivered like any other.
+  startTopicScheduler({
+    enqueue: (tenantSlug, type, prompt, input) => enqueue(tenantSlug, type, prompt, input),
+    log: (message) => console.log(message),
+  });
+
   const shutdown = (): void => {
     console.log("\nShutting down…");
+    stopTopicScheduler();
     bot.stop();
     process.exit(0);
   };
