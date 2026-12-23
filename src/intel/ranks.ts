@@ -3,7 +3,7 @@ import { and, desc, eq, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { rankChecks } from "../db/schema.js";
 import { webSearch, type SearchHit } from "../research/search.js";
-import type { Intelligence } from "./config.js";
+import { trackedKeywords, type Intelligence } from "./config.js";
 
 /**
  * Rank tracking: for each money keyword, where does Co-define's own site
@@ -104,7 +104,7 @@ export async function trackRanks(
   const search = deps.search ?? webSearch;
   const outcomes: RankOutcome[] = [];
 
-  for (const keyword of cfg.rankKeywords) {
+  for (const keyword of trackedKeywords(cfg)) {
     const hits = await search(keyword, 10);
     const position = positionOf(hits, cfg.site);
     const prev = latestCheck(tenantSlug, keyword);

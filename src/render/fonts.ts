@@ -52,3 +52,20 @@ export function fontFaceCss(fontFamily = ""): string {
       src: url(data:font/woff2;base64,${cachedMyanmar}) format("woff2");
     }`;
 }
+
+/**
+ * Only the Myanmar face — for dashboard pages whose body contains Burmese
+ * (the dashboard's own UI fonts don't need Inter re-declared). Same zero
+ * network guarantee: the subset woff2 rides along as a data URI.
+ */
+export function myanmarFaceCss(): string {
+  cachedMyanmar ??= dataUri("notosans-myanmar.woff2");
+  return `
+    @font-face {
+      font-family: "Noto Sans Myanmar";
+      font-style: normal;
+      font-weight: 400 700;
+      font-display: block;
+      src: url(data:font/woff2;base64,${cachedMyanmar}) format("woff2");
+    }`;
+}

@@ -9,7 +9,7 @@
  */
 import { initDb, db } from "../src/db/client.js";
 import { tenants } from "../src/db/schema.js";
-import { loadIntelligence } from "../src/intel/config.js";
+import { loadIntelligence, trackedKeywords } from "../src/intel/config.js";
 import { watchCompetitors } from "../src/intel/competitors.js";
 import { trackRanks } from "../src/intel/ranks.js";
 import { searchEnabled } from "../src/research/search.js";
@@ -43,7 +43,9 @@ async function main(): Promise<void> {
     return;
   }
 
-  console.log(`\n📈 Rank tracking — ${cfg.rankKeywords.length} keyword(s) for ${cfg.site}\n`);
+  console.log(
+    `\n📈 Rank tracking — ${trackedKeywords(cfg).length} keyword(s) for ${cfg.site}\n`
+  );
   const ranks = await trackRanks(slug, cfg);
   for (const r of ranks) {
     const pos = r.position === null ? "not in top 10" : `#${r.position}`;

@@ -9,7 +9,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { AddressInfo } from "node:net";
 import { initDb, db } from "../src/db/client.js";
-import { approvals, jobs, publications, researchBriefs, tenants } from "../src/db/schema.js";
+import { approvals, dossiers, jobs, publications, researchBriefs, tenants } from "../src/db/schema.js";
 import { createHandler } from "../src/web/server.js";
 import { SESSION_COOKIE } from "../src/web/auth.js";
 import { env } from "../src/config.js";
@@ -22,7 +22,54 @@ const RESEARCH_JOB = "wt-research-01";
 const CREATE_JOB = "wt-create-01";
 const FAILED_JOB = "wt-fail-01";
 const BRIEF_ID = "brief-wt-01";
+const DOSSIER_ID = "dos-wt-01";
+const EPISODE_ID = "ep-wt-01";
 const NOW = Date.now() - 3_600_000;
+
+// A dossier payload with Burmese text and an XSS attempt in the model output.
+const dossierPayload = {
+  language: "my",
+  topic: "မြန်မာစာအုပ်",
+  summary: "ဇာတ်လမ်းအကြောင်းအကျဉ်း <script>alert('xss')</script>",
+  findings: [
+    {
+      claim: "စျေးကွက်တွင် ဝယ်လိုအားမြင့်မားသည်",
+      evidence: [{ url: "https://example.com/market", excerpt: "အချက်အလက်" }],
+      confidence: "high",
+      singleSource: false,
+    },
+  ],
+  references: [
+    {
+      rank: 1,
+      url: "https://example.com/market",
+      title: "Market note",
+      domain: "example.com",
+      tier: "tier-2",
+      authorityScore: 40,
+      why: "first-party data",
+    },
+  ],
+  talkingPoints: ["တစ်ချက်", "နှစ်ချက်"],
+  notes: "မပြောရန်",
+  samples: { kind: "channel", items: [{ title: "နမူနာ", body: "စာသား" }] },
+};
+
+const episodePayload = {
+  language: "my",
+  mode: "commentary-only",
+  book: { title: "မြစ်လှေသား", author: "က.မောင်" },
+  episodes: [
+    { n: 1, title: "စတင်မိတ်ဆက်ခြင်း", summary: "အကျဉ်းချုပ်", minutes: 10, verbatim: false },
+    { n: 2, title: "စာပိုဒ်ဖတ်ခြင်း", summary: "word for word", minutes: 15, verbatim: true },
+  ],
+  scriptOpening: "မင်္ဂလာပါခင်ဗျာ။",
+  needsNarratorReview: true,
+  titles: { my: "မြစ်လှေသား", en: "The River Boat" },
+  description: { my: "ဖော်ပြချက်", en: "A description" },
+  keywords: { my: ["မြန်မာစာအုပ်"], en: ["burmese audiobook"] },
+  notes: "draft",
+};
 
 const brief = {
   topic: "Co-define: product design sprint pricing",
@@ -113,6 +160,30 @@ const seed = async (): Promise<void> => {
       briefJson: JSON.stringify(brief),
       createdAt: new Date(NOW + 1000),
     })
+    .onConflictDoNothing();
+
+  await db
+    .insert(dossiers)
+    .values([
+      {
+        id: DOSSIER_ID,
+        jobId: RESEARCH_JOB,
+        kind: "dossier",
+        topic: "မြန်မာစာအုပ်",
+        language: "my",
+        payloadJson: JSON.stringify(dossierPayload),
+        createdAt: new Date(NOW + 6000),
+      },
+      {
+        id: EPISODE_ID,
+        jobId: CREATE_JOB,
+        kind: "episode",
+        topic: "မြစ်လှေသား",
+        language: "my",
+        payloadJson: JSON.stringify(episodePayload),
+        createdAt: new Date(NOW + 7000),
+      },
+    ])
     .onConflictDoNothing();
 
   await db
@@ -282,7 +353,72 @@ async function run(): Promise<void> {
       `status ${anonIntel.status}`
     );
 
-    // 9. Assets: served inside OUTPUT_ROOT, blocked outside it.
+    // 8b. Library (Phase 5): list, present view, escaping, PDF, switcher.
+    const library = await get("/library", cookie);
+    const libraryBody = await library.text();
+    check(
+      "/library lists dossiers and episode plans",
+      library.status === 200 &&
+        libraryBody.includes("/dossiers/") &&
+        libraryBody.includes("Dossier") &&
+        libraryBody.includes("Episode plan"),
+      `status ${library.status}`
+    );
+    check("library nav is in the header", libraryBody.includes('href="/library"'));
+
+    const present = await get(`/dossiers/${DOSSIER_ID}`, cookie);
+    const presentBody = await present.text();
+    check(
+      "present view shows Burmese content with the Myanmar face",
+      present.status === 200 &&
+        presentBody.includes("မြန်မာစာအုပ်") &&
+        presentBody.includes("Noto Sans Myanmar"),
+      `status ${present.status}`
+    );
+    check(
+      "present view escapes model output",
+      presentBody.includes("&lt;script&gt;") && !presentBody.includes("<script>alert('xss')</script>")
+    );
+    check("present view lists references", presentBody.includes("example.com") && presentBody.includes("tier-2"));
+    check("present view links the source job", presentBody.includes(`/jobs/${RESEARCH_JOB}`));
+
+    const epPresent = await get(`/dossiers/${EPISODE_ID}`, cookie);
+    const epBody = await epPresent.text();
+    check(
+      "episode present view shows the rights mode + script draft",
+      epBody.includes("Commentary only") && epBody.includes("မင်္ဂလာပါခင်ဗျာ။") && epBody.includes("verbatim")
+    );
+
+    const missingDossier = await get("/dossiers/nope", cookie);
+    check("unknown dossier → 404", missingDossier.status === 404, `status ${missingDossier.status}`);
+
+    // The PDF only exists after a real job ran; 404 is the honest answer.
+    const noPdf = await get(`/dossiers/${DOSSIER_ID}/pdf`, cookie);
+    check("dossier PDF without a file → 404", noPdf.status === 404, `status ${noPdf.status}`);
+
+    // Workspace switcher: valid slug sets the cookie, unknown slug 404s.
+    const switchOk = await get("/workspace/co-define", cookie);
+    const switchCookie = switchOk.headers.get("set-cookie") ?? "";
+    check(
+      "/workspace/:slug → 302 + workspace cookie",
+      switchOk.status === 302 && switchCookie.includes("dm_ws=co-define"),
+      `status ${switchOk.status} cookie=${switchCookie.slice(0, 40)}`
+    );
+    const switchBad = await get("/workspace/no-such-tenant", cookie);
+    check("unknown workspace → 404", switchBad.status === 404, `status ${switchBad.status}`);
+    const wsHome = await get("/", `${cookie}; ${switchCookie.split(";")[0]}`);
+    check(
+      "switched session shows the other workspace's brand",
+      (await wsHome.text()).includes("Co-define"),
+      "brand label"
+    );
+    const anonSwitch = await get("/workspace/co-define");
+    check(
+      "switcher needs a session",
+      anonSwitch.status === 302 && (anonSwitch.headers.get("location") ?? "") === "/"
+    );
+
+
     const png = await get(`/assets/${assetRel.split("\\").join("/")}`, cookie);
     check("asset inside OUTPUT_ROOT → 200 png", png.status === 200 && (png.headers.get("content-type") ?? "") === "image/png", `status ${png.status}`);
 

@@ -6,6 +6,7 @@ import { db } from "../db/client.js";
 import {
   approvals,
   competitorSnapshots,
+  dossiers,
   intelRuns,
   jobs,
   publications,
@@ -24,16 +25,21 @@ import {
   verifySession,
 } from "./auth.js";
 import {
+  dossierDetailPage,
   esc,
   errorPage,
   intelPage,
   jobPage,
   jobsPage,
+  libraryPage,
   loginPage,
   overviewPage,
   researchDetailPage,
   researchListPage,
+  setActiveTenant,
   type IntelView,
+  type LibraryItem,
+  type LibraryKind,
   type TodayItem,
 } from "./html.js";
 
@@ -404,8 +410,70 @@ async function researchDetail(id: string): Promise<string | null> {
   return researchDetailPage(row.id, row.jobId, row.createdAt.getTime(), brief);
 }
 
-export type SystemInfo = () => Record<string, unknown>;
+/** Library: every built artefact (dossier | scout | episode), newest first. */
+async function libraryList(): Promise<string> {
+  const rows = await db
+    .select()
+    .from(dossiers)
+    .orderBy(desc(dossiers.createdAt))
+    .limit(300);
+  const items: LibraryItem[] = rows.map((r) => ({
+    id: r.id,
+    jobId: r.jobId,
+    kind: r.kind as LibraryKind,
+    topic: r.topic,
+    language: r.language,
+    createdAt: r.createdAt.getTime(),
+  }));
+  return libraryPage(items);
+}
 
+/** One artefact's present view — payload straight from the dossiers row. */
+async function libraryDetail(id: string): Promise<string | null> {
+  const row = (
+    await db
+      .select({ d: dossiers, tenantSlug: jobs.tenantSlug })
+      .from(dossiers)
+      .innerJoin(jobs, eq(jobs.id, dossiers.jobId))
+      .where(eq(dossiers.id, id))
+      .limit(1)
+  )[0];
+  if (!row) return null;
+  let payload: Record<string, unknown> = {};
+  try {
+    payload = JSON.parse(row.d.payloadJson) as Record<string, unknown>;
+  } catch {
+    payload = {};
+  }
+  return dossierDetailPage(
+    {
+      id: row.d.id,
+      jobId: row.d.jobId,
+      kind: row.d.kind as LibraryKind,
+      topic: row.d.topic,
+      language: row.d.language,
+      createdAt: row.d.createdAt.getTime(),
+    },
+    payload
+  );
+}
+
+/** The PDF the factory wrote for a dossier job — path stays under OUTPUT_ROOT. */
+function dossierPdf(res: ServerResponse, row: { tenantSlug: string; jobId: string }): void {
+  const target = resolve(OUTPUT_ROOT, row.tenantSlug, row.jobId, "dossier.pdf");
+  const rel = relative(OUTPUT_ROOT, target);
+  if (rel.startsWith("..") || rel.startsWith(sep)) return json(res, 403, { error: "forbidden" });
+  if (!existsSync(target) || !statSync(target).isFile())
+    return json(res, 404, { error: "no PDF for this dossier" });
+  res.writeHead(200, {
+    "content-type": "application/pdf",
+    "content-disposition": `attachment; filename="${row.tenantSlug}-${row.jobId}.pdf"`,
+    "cache-control": "public, max-age=3600",
+  });
+  res.end(readFileSync(target));
+}
+
+export type SystemInfo = () => Record<string, unknown>;
 /** Latest visibility state per tenant — read-only over the intel tables. */
 async function intelPageHtml(): Promise<string> {
   const views: IntelView[] = [];
@@ -525,6 +593,16 @@ async function intelPageHtml(): Promise<string> {
   return intelPage(views);
 }
 
+/** The workspace this browser asked for (set by /workspace/:slug). */
+function readWorkspace(cookieHeader?: string): string {
+  const raw = readCookie(cookieHeader, "dm_ws");
+  try {
+    return raw ? decodeURIComponent(raw) : "";
+  } catch {
+    return "";
+  }
+}
+
 /**
  * One handler for the whole box: Elastic Beanstalk's health check, the
  * dashboard, and the rendered PNGs. `/health` keeps returning the JSON
@@ -584,8 +662,58 @@ export function createHandler(getSystem: SystemInfo) {
         return redirect(res, "/");
       }
 
+      // Every page renders against the workspace this session switched to.
+      setActiveTenant(readWorkspace(req.headers.cookie));
+
       if (path === "/" && req.method === "GET") {
+        setActiveTenant(readWorkspace(req.headers.cookie));
         return html(res, 200, await overview(getSystem()));
+      }
+
+      if (path === "/library" && req.method === "GET") {
+        setActiveTenant(readWorkspace(req.headers.cookie));
+        return html(res, 200, await libraryList());
+      }
+
+      // Session-scoped workspace switch: read-only, just re-scopes the views.
+      const wsMatch = path.match(/^\/workspace\/([A-Za-z0-9_-]+)$/);
+      if (wsMatch && req.method === "GET") {
+        const slug = wsMatch[1]!;
+        if (!listTenants().includes(slug)) {
+          return html(
+            res,
+            404,
+            errorPage(404, "Workspace not found", "No tenant by that name.", "/library", "Back to Library")
+          );
+        }
+        return redirect(res, "/", `dm_ws=${encodeURIComponent(slug)}; Path=/; HttpOnly; SameSite=Lax`);
+      }
+
+      const dossierMatch = path.match(/^\/dossiers\/([A-Za-z0-9_-]+)$/);
+      if (dossierMatch && req.method === "GET") {
+        setActiveTenant(readWorkspace(req.headers.cookie));
+        const page = await libraryDetail(dossierMatch[1]!);
+        return page
+          ? html(res, 200, page)
+          : html(
+              res,
+              404,
+              errorPage(404, "Not in the Library", "That id isn't in the database.", "/library", "Back to Library")
+            );
+      }
+
+      const pdfMatch = path.match(/^\/dossiers\/([A-Za-z0-9_-]+)\/pdf$/);
+      if (pdfMatch && req.method === "GET") {
+        const row = (
+          await db
+            .select({ tenantSlug: jobs.tenantSlug, jobId: dossiers.jobId })
+            .from(dossiers)
+            .innerJoin(jobs, eq(jobs.id, dossiers.jobId))
+            .where(eq(dossiers.id, pdfMatch[1]!))
+            .limit(1)
+        )[0];
+        if (!row) return json(res, 404, { error: "not found" });
+        return dossierPdf(res, row);
       }
 
       if (path === "/jobs" && req.method === "GET") {

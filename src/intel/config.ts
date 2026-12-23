@@ -21,6 +21,11 @@ export const intelligenceSchema = z.object({
   site: z.string().url(),
   competitors: z.array(competitorSchema).default([]),
   rankKeywords: z.array(z.string().min(1)).default([]),
+  /**
+   * Burmese keyword set (amendment: Burmese + English tracked separately so
+   * a mixed-language tenant keeps both histories). Same rules as above.
+   */
+  rankKeywordsMy: z.array(z.string().min(1)).default([]),
   digest: z
     .object({
       enabled: z.boolean().default(false),
@@ -62,6 +67,11 @@ export function loadIntelligence(slug: string): Intelligence | null {
     cfg.rankKeywords = [...loadTenant(slug).seoAeo.primaryKeywords];
   }
   return cfg;
+}
+
+/** Both tracked sets, English first — Burmese rows keep their own history. */
+export function trackedKeywords(cfg: Intelligence): string[] {
+  return [...cfg.rankKeywords, ...cfg.rankKeywordsMy];
 }
 
 export type IntelKind = "competitors" | "ranks" | "digest";

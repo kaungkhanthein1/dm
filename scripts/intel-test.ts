@@ -19,7 +19,7 @@ import {
   htmlToText,
   watchCompetitors,
 } from "../src/intel/competitors.js";
-import { intelligenceSchema, isDue, shouldNotifyFailure } from "../src/intel/config.js";
+import { intelligenceSchema, isDue, shouldNotifyFailure, trackedKeywords } from "../src/intel/config.js";
 import { positionOf, movement, trackRanks } from "../src/intel/ranks.js";
 import {
   formatCompetitorAlert,
@@ -39,6 +39,7 @@ const cfg = intelligenceSchema.parse({
   site: "https://co-define.example",
   competitors: [{ name: "Rival Co", url: "https://rival.test/" }],
   rankKeywords: ["alpha keyword", "beta keyword"],
+  rankKeywordsMy: ["မြန်မာစာအုပ်"],
   digest: {
     enabled: true,
     topic: "Weekly market digest for a software & product agency covering demand shifts.",
@@ -189,8 +190,20 @@ async function main(): Promise<void> {
   check("dropping out is flagged", r3.find((r) => r.keyword === "alpha keyword")?.left === true);
 
   const stored = await db.select().from(rankChecks).where(eq(rankChecks.tenantSlug, SLUG));
-  check("every check is kept for history", stored.length === 6);
+  check("every check is kept for history", stored.length === 9, `got ${stored.length}`);
   check("top results are stored", JSON.parse(stored[0]!.resultsJson ?? "[]").length === 10);
+
+  // Burmese keyword set: tracked alongside the English one, own row, own history.
+  const myRow = r3.find((r) => r.keyword === "မြန်မာစာအုပ်");
+  check("Burmese keyword row tracked", myRow !== undefined, JSON.stringify(r3.map((r) => r.keyword)));
+  check("Burmese keyword has no position in the fixture", myRow?.position === null);
+  const storedMy = stored.filter((r) => r.keyword === "မြန်မာစာအုပ်");
+  check("Burmese checks stored separately", storedMy.length === 3, `got ${storedMy.length}`);
+  const trackedAll = trackedKeywords(cfg);
+  check(
+    "both keyword sets tracked, English first",
+    trackedAll.length === 3 && trackedAll[0] === "alpha keyword" && trackedAll[2] === "မြန်မာစာအုပ်"
+  );
 
   // ── failure transition alerts ──────────────────────────────────────────
   await resetTenant();
