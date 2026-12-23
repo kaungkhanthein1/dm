@@ -1,0 +1,38 @@
+# Audiobooks — channel workspace (kind: channel).
+# Burmese audiobook narration: episode plans, scripts and covers produced
+# in-house from books whose rights are verified (see channel.yaml).
+
+slug: audiobooks
+name: Audiobooks
+kind: channel
+tagline: Burmese audiobook narration
+description: >
+  A Burmese-language audiobook channel. The workspace scouts books, plans
+  episodes, drafts scripts in Burmese and renders covers — everything from
+  verified sources, with rights checked before any text is narrated.
+
+voice:
+  tone:
+    - warm
+    - clear
+    - literary
+  do:
+    - write natural spoken Burmese, not translated written style
+    - keep sentences short enough to follow by ear
+    - cite the source for every claim about a book
+  dont:
+    - never fabricate plot details, quotes or reviews
+    - never narrate text whose rights are unverified
+    - never present a machine translation as final
+
+links: {}
+
+visual:
+  colors:
+    bg: "#1A1410"
+    surface: "#261D17"
+    primary: "#E9B44C"
+    text: "#F7F1E8"
+    muted: "#C4B5A4"
+  radius: "16px"
+  font: "Noto Sans Myanmar, Inter, sans-serif"

@@ -123,7 +123,7 @@ export async function summarizeChange(
         {
           role: "system",
           content:
-            "You summarise website changes for an agency owner. " +
+            "You summarise website changes for the person monitoring the site. " +
             "One sentence, under 200 characters, concrete about what changed. " +
             "No preamble, no markdown, no quotes.",
         },

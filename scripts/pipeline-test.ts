@@ -158,7 +158,147 @@ const EDITED_JSON = {
 
 let llmCalls = 0;
 const calls: string[] = [];
+
+// ── Mock web pages for the fetch stage (same server) ───────────────────
+// Two hostnames (127.0.0.1 + localhost) → two independent domains for
+// the corroboration rules, while both hit this one listener.
+const pageHtml = (which: string): string => {
+  const title =
+    which === "/page-a" ? "Custom POS cost for cafes" : "Cafe ordering systems compared";
+  return `<!doctype html><html><head><title>${title}</title>
+<style>.tracker{display:none}</style></head><body>
+<nav>Home Menu About Contact</nav>
+<p>A custom POS for a cafe usually starts with ordering and payments, the two parts that lose money first when they are slow.</p>
+<p>Cafe owners compare custom POS cost against off-the-shelf terminals before signing any yearly contract with a vendor.</p>
+<p>Ordering screens, kitchen tickets and reporting all sit inside the same custom POS system once the cafe outgrows tablets.</p>
+<p>Payment fees, hardware and installation shape the total cost of a custom POS for any cafe with more than one counter.</p>
+<p>Offline mode keeps the custom POS taking orders during a wifi drop, which matters in cafes with thick walls and old routers.</p>
+<script>window.tracker="should never appear in passages"</script>
+</body></html>`;
+};
+
+const makeResearchJson = (origin: string): Record<string, unknown> => ({
+  ...RESEARCH_JSON,
+  sources: [{ title: "Custom POS cost for cafes", url: `${origin}/page-a` }],
+  findings: [
+    {
+      claim: "Ordering and payments scope drives custom POS cost for cafes",
+      confidence: "high",
+      evidence: [
+        { url: `${origin}/page-a`, excerpt: "Payment fees, hardware and installation shape the total cost of a custom POS for any cafe with more than one counter." },
+        { url: `http://localhost:${(server.address() as AddressInfo).port}/page-b`, excerpt: "Cafe owners compare custom POS cost against off-the-shelf terminals before signing any yearly contract with a vendor." },
+      ],
+    },
+    {
+      claim: "Offline mode matters when cafe wifi drops",
+      confidence: "medium",
+      evidence: [
+        { url: `${origin}/page-a`, excerpt: "Offline mode keeps the custom POS taking orders during a wifi drop, which matters in cafes with thick walls and old routers." },
+      ],
+    },
+    {
+      claim: "Dropped: this claim carries no evidence at all",
+      confidence: "low",
+      evidence: [],
+    },
+  ],
+});
+
+// What an obedient-but-fabricating model returns: a URL nobody fetched.
+const INVENTED_JSON = {
+  ...RESEARCH_JSON,
+  sources: [{ title: "Totally real study", url: "https://invented.example.org/fake-study" }],
+  findings: [
+    {
+      claim: "Invented claim",
+      confidence: "high",
+      evidence: [{ url: "https://invented.example.org/fake-study", excerpt: "made up" }],
+    },
+  ],
+};
+
+// ── Dossier narratives (Phase 3) — no URLs: gates check that too ───────
+const DOSSIER_JSON_EN = {
+  summary:
+    "Cafe POS cost is driven by ordering and payments scope, not by the licence fee. Offline mode and phased delivery are the two angles that land with owners. One finding rests on a single source, so corroborate it before presenting.",
+  talkingPoints: [
+    "Lead with the offline-mode angle: wifi drops mid-rush and orders still land.",
+    "Phased builds beat big-bang POS replacements for multi-counter cafes.",
+    "Payment fees and hardware shape total cost more than the software licence.",
+    "Compare against off-the-shelf terminals before quoting a yearly contract.",
+    "Single-source claim flagged in notes — verify before the stage.",
+  ],
+  notes:
+    "The offline-mode claim comes from one domain only. Freshness window: pages read today.",
+  samples: {
+    items: [
+      {
+        title: "LinkedIn post",
+        body: "Paper menus lose orders every lunch rush. We ship phased POS builds — QR ordering first, dashboard second, inventory third.",
+      },
+      {
+        title: "Outreach opener",
+        body: "Noticed you run three counters — how much of your POS spend is fees versus hardware? Happy to share a phased breakdown.",
+      },
+    ],
+  },
+};
+
+const DOSSIER_JSON_MY = {
+  summary:
+    "မြန်မာနားဆင်သူများအတွက် စာအုပ်အသံဖြင့်ဖတ်ခြင်းသည် ဇာတ်လမ်းအားကောင်းခြင်းနှင့် မြန်မာစာနှင့်ကိုက်ညီခြင်းကို အဓိကထားသည်။ အခွင့်အရေးရှိသောစာအုပ်များကို အရင်းအမြစ်ဖြင့်စစ်ဆေးပြီးမှ ရွေးချယ်ရမည်။",
+  talkingPoints: [
+    "ပုံပြင်အားကောင်းပြီး နားထောင်ရလွယ်သောစာအုပ်များကို ဦးစားပေးရမည်။",
+    "ဘာသာပြန်ခြင်းအတွက် အခွင့်အရေးကို အမြဲစစ်ဆေးရမည်။",
+    "လက်ရှိမြန်မာထုတ်ဝေမှုရှိ/မရှိကို တိုင်းတာရမည်။",
+  ],
+  notes:
+    "စကားပြောစဉ်တွင် ဘာသာစကားပြောင်းလဲမှုကို ရှောင်ကြဉ်ပါ။ ဇာတ်လမ်းအကျဉ်းကို နားဆင်သူများအတွက်ရှင်းလင်းစွာဖော်ပြပါ။",
+  samples: {
+    items: [
+      {
+        title: "ဇာတ်လမ်းအကျဉ်း",
+        body: "ဒီစာအုပ်ဟာ မြို့ငယ်လေးတစ်ခုမှာနေထိုင်တဲ့လူငယ်တစ်ယောက်ရဲ့ခရီးစဉ်ကို အသံဖြင့်ဖတ်ပြပေးမယ့်အကြောင်းဖြစ်ပါတယ်။",
+      },
+    ],
+  },
+};
+
+// The model fabricates a link the brief never verified.
+const DOSSIER_INVENT_JSON = {
+  ...DOSSIER_JSON_EN,
+  summary: "Full details at https://evil.example.org/leak for anyone interested.",
+};
+
 const server = createServer((req, res) => {
+  const path = (req.url ?? "/").split("?")[0]!;
+  // Web endpoints for the research fetch stage.
+  if (path === "/robots.txt") {
+    res.setHeader("content-type", "text/plain");
+    res.end("User-agent: *\nDisallow: /private/\n");
+    return;
+  }
+  if (path === "/page-a" || path === "/page-b") {
+    res.setHeader("content-type", "text/html; charset=utf-8");
+    res.end(pageHtml(path));
+    return;
+  }
+  if (path === "/private/secret") {
+    res.setHeader("content-type", "text/html");
+    res.end("<html><body><p>robots said no</p></body></html>");
+    return;
+  }
+  if (path === "/dead") {
+    res.statusCode = 404;
+    res.end("not found");
+    return;
+  }
+  if (path === "/file.pdf") {
+    res.setHeader("content-type", "application/pdf");
+    res.end("%PDF-1.4 mock");
+    return;
+  }
+
   let body = "";
   req.on("data", (c) => (body += c));
   req.on("end", () => {
@@ -180,9 +320,20 @@ const server = createServer((req, res) => {
     } else if (system.includes("Classify the operator's message")) {
       calls.push("intent");
       reply(JSON.stringify({ intent: "chat", reply: "Short reply from the mock." }));
+    } else if (user.includes("Research topic: INVENT")) {
+      calls.push("research-invent");
+      reply(JSON.stringify(INVENTED_JSON));
     } else if (user.includes("Research topic")) {
       calls.push("research");
-      reply(JSON.stringify(RESEARCH_JSON));
+      reply(JSON.stringify(makeResearchJson(`http://127.0.0.1:${port}`)));
+    } else if (user.includes("DOSSIER REQUEST") && user.includes("Topic: INVENT")) {
+      calls.push("dossier-invent");
+      reply(JSON.stringify(DOSSIER_INVENT_JSON));
+    } else if (user.includes("DOSSIER REQUEST")) {
+      calls.push("dossier");
+      reply(
+        JSON.stringify(user.includes("Language: my") ? DOSSIER_JSON_MY : DOSSIER_JSON_EN)
+      );
     } else if (user.includes("REPAIR REQUEST")) {
       calls.push("repair");
       reply(JSON.stringify(REPAIRED_JSON));
@@ -205,6 +356,12 @@ process.env.LLM_BASE_URL = `http://127.0.0.1:${port}/v1`;
 process.env.LLM_API_KEY = "mock";
 process.env.SEARCH_PROVIDER = "";
 process.env.SEARCH_API_KEY = "";
+// Isolated page cache so fetch-stage tests never touch data/cache.
+import { mkdtempSync, rmSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+const pageCacheDir = mkdtempSync(join(tmpdir(), "dm-page-cache-"));
+process.env.PAGE_CACHE_DIR = pageCacheDir;
 
 const results: string[] = [];
 const ok = (s: string, d = "") => results.push(`✅ ${s}${d ? ` — ${d}` : ""}`);
@@ -222,7 +379,163 @@ try {
   assert.equal(brief.topic, "custom POS for cafes");
   assert.ok(brief.communities.length >= 3);
   assert.ok(brief.keywordClusters.length >= 1);
+  // Offline (no search/fetch): nothing was verified, so nothing may be cited.
+  assert.equal(brief.sources.length, 0, "offline run strips unverifiable sources");
+  assert.equal(brief.findings.length, 0, "offline run ships no findings");
+  assert.equal(brief.references.length, 0, "offline run ships no references");
   ok("research pipeline (mock LLM)", `${llmCalls} LLM call(s), ${brief.communities.length} communities`);
+
+  // ── Phase 2: fetch stage → passages → verification gates → registry ──
+  runner.syncTenants(); // initDb + tenant rows (source_registry FK)
+  const fetchMod = await import("../src/research/fetch.js");
+  const regMod = await import("../src/research/registry.js");
+  const evMod = await import("../src/research/evidence.js");
+
+  // Unit: robots parsing — our groups only (`*` / dm-agent).
+  assert.deepEqual(fetchMod.parseRobots("User-agent: *\nDisallow: /private/\n"), ["/private/"]);
+  assert.deepEqual(fetchMod.parseRobots("User-agent: otherbot\nDisallow: /\n"), []);
+  // Unit: HTML → text strips scripts and nav.
+  const extracted = fetchMod.htmlToText(pageHtml("/page-a"));
+  assert.ok(!extracted.text.includes("should never appear"), "script content stripped");
+  assert.ok(!extracted.text.includes("Home Menu About"), "nav content stripped");
+  assert.equal(extracted.title, "Custom POS cost for cafes");
+  // Unit: deterministic scoring (never LLM-assigned).
+  const policy = tenant.sources;
+  assert.equal(
+    regMod.scoreSource({ domain: "example.gov", tierIndex: 0, trusted: false, blocked: false, ageDays: 0, maxAgeDays: 730, timesUsed: 0 }),
+    70,
+    "primary tier + gov bonus"
+  );
+  assert.equal(
+    regMod.scoreSource({ domain: "spam.example", tierIndex: -1, trusted: false, blocked: true, ageDays: 0, maxAgeDays: 730, timesUsed: 0 }),
+    0,
+    "blocked domains score 0"
+  );
+  const fresh = regMod.scoreSource({ domain: "a.example", tierIndex: -1, trusted: false, blocked: false, ageDays: 1, maxAgeDays: 730, timesUsed: 0 });
+  const stale = regMod.scoreSource({ domain: "a.example", tierIndex: -1, trusted: false, blocked: false, ageDays: 900, maxAgeDays: 730, timesUsed: 0 });
+  assert.equal(stale, fresh - 15, "freshness penalty is a fixed −15");
+  assert.equal(
+    regMod.scoreSource({ domain: "a.example", tierIndex: -1, trusted: false, blocked: false, ageDays: null, maxAgeDays: 730, timesUsed: 99 }),
+    35,
+    "usage bonus caps at +10"
+  );
+  assert.equal(regMod.tierIndex("co-define.vercel.app", policy), 0, "first-party = primary");
+  assert.equal(regMod.tierIndex("nextjs.org", policy), 1, "policy secondary tier");
+  assert.equal(regMod.tierIndex("unknown.example", policy), -1, "unlisted stays -1");
+  assert.ok(evMod.clipExcerpt(Array.from({ length: 40 }, (_, i) => `w${i}`).join(" ")).split(/\s+/).length <= 25, "excerpt clipped to <25 words");
+
+  // Fetch stage: two verified pages, three honest skips, capped passages.
+  const origin = `http://127.0.0.1:${port}`;
+  const searchHits = [
+    { title: "Custom POS cost for cafes", url: `${origin}/page-a`, snippet: "custom POS cost" },
+    { title: "Cafe ordering systems compared", url: `http://localhost:${port}/page-b`, snippet: "ordering systems" },
+    { title: "Secret", url: `${origin}/private/secret`, snippet: "" },
+    { title: "Dead", url: `${origin}/dead`, snippet: "" },
+    { title: "PDF", url: `${origin}/file.pdf`, snippet: "" },
+  ];
+  const firstFetch = await fetchMod.fetchResearchPages(searchHits, "custom POS for cafes");
+  assert.equal(firstFetch.pages.length, 2, "only 2xx HTML pages count");
+  assert.equal(firstFetch.fetchedCount, 4, "dead + pdf fetched then rejected; robots page never fetched");
+  const reasons = firstFetch.skipped.map((s) => s.reason);
+  assert.ok(reasons.includes("robots-disallow"), `robots honored: ${reasons.join(",")}`);
+  assert.ok(reasons.includes("http-404"), "dead URL filtered");
+  assert.ok(reasons.includes("not-html"), "non-HTML filtered");
+  assert.ok(firstFetch.passages.length > 0 && firstFetch.passages.length <= 30, "job passage cap");
+  const perPage = firstFetch.passages.filter((p) => p.url.endsWith("/page-a")).length;
+  assert.ok(perPage > 0 && perPage <= 5, `per-page passage cap (got ${perPage})`);
+  assert.ok(firstFetch.passages.every((p) => !p.text.includes("should never appear")), "passages never contain script text");
+  assert.ok(firstFetch.verifiedUrls.includes(`${origin}/page-a`), "page-a verified");
+  assert.ok(firstFetch.verifiedUrls.includes(`http://localhost:${port}/page-b`), "page-b verified (second domain)");
+  const cachedFetch = await fetchMod.fetchResearchPages(searchHits, "custom POS for cafes");
+  assert.equal(cachedFetch.cacheHits, 2, "second run served verified pages from cache");
+  assert.equal(cachedFetch.fetchedCount, 2, "only the uncacheable failures (404, pdf) refetch");
+
+  // Full pipeline with the fetch stage wired in (offline deps).
+  const researchDeps = { search: async () => searchHits };
+  const brief2 = await runResearch("custom POS for cafes", tenant, researchDeps);
+  assert.equal(brief2.sources.length, 1, "only cited, verified sources survive");
+  assert.equal(brief2.findings.length, 2, "claim without evidence dropped");
+  const twoDomain = brief2.findings.find((f) => f.claim.startsWith("Ordering and payments"));
+  const oneDomain = brief2.findings.find((f) => f.claim.startsWith("Offline mode"));
+  assert.equal(twoDomain?.singleSource, false, "two domains → not single source");
+  assert.equal(oneDomain?.singleSource, true, "one domain → labelled single source");
+  assert.ok(
+    brief2.findings.every((f) => f.evidence.every((e) => e.excerpt.split(/\s+/).length <= 25)),
+    "every evidence excerpt is <25 words"
+  );
+  assert.equal(brief2.references.length, 2, "ranked references for every cited URL");
+  assert.deepEqual(brief2.references.map((r) => r.rank), [1, 2], "ranks are 1-based, ordered");
+  assert.ok(
+    brief2.references.every((r) => r.why.length > 10 && r.domain.length > 0),
+    "every reference carries a one-line why-trusted"
+  );
+  assert.ok((brief2.estimatedInputTokens ?? 0) > 500, "estimated tokens reported");
+
+  const { db: regDb } = await import("../src/db/client.js");
+  const { sourceRegistry } = await import("../src/db/schema.js");
+  const regRows = regDb.select().from(sourceRegistry).all().filter((r) => r.tenantSlug === "co-define");
+  const rowA = regRows.find((r) => r.domain === "127.0.0.1");
+  const rowB = regRows.find((r) => r.domain === "localhost");
+  assert.ok(rowA && rowB, "source registry rows created for cited domains");
+  assert.ok((rowA?.timesUsed ?? 0) >= 1 && (rowB?.timesUsed ?? 0) >= 1, "citations counted");
+  assert.equal(rowA?.tier, "unlisted", "domain outside policy tiers is unlisted");
+  assert.ok((rowA?.authorityScore ?? 0) > 0 && (rowA?.authorityScore ?? 0) <= 100, "score in 0..100");
+
+  // Invention gate: a URL that was never fetched fails the job.
+  await assert.rejects(
+    () => runResearch("INVENT sources for POS", tenant, researchDeps),
+    /invented a source/,
+    "LLM-cited unknown URL must fail, not render"
+  );
+  ok(
+    "fetch → passages → gates → registry",
+    `${firstFetch.pages.length} pages · ${firstFetch.passages.length} passages · ${brief2.findings.length} findings (1 single-source) · ${brief2.references.length} ranked refs · ~${brief2.estimatedInputTokens} tokens · invention gate holds`
+  );
+
+  // ── Phase 3: dossiers (narrative language + citation gates) ──────────
+  const { runDossier, assertNoInventedUrls, verifiedUrlsOf } = await import(
+    "../src/dossier/pipeline.js"
+  );
+
+  const dEn = await runDossier({ topic: brief2.topic, brief: brief2, tenant, language: "en" });
+  assert.equal(dEn.language, "en");
+  assert.equal(dEn.samples.kind, "company", "company workspace gets posts/outreach samples");
+  assert.equal(dEn.findings.length, brief2.findings.length, "findings carried from the gated brief");
+  assert.deepEqual(dEn.references.map((r) => r.rank), [1, 2], "ranked references carried over");
+  assert.ok(dEn.talkingPoints.length >= 3 && dEn.summary.length > 50, "narrative sections present");
+  assert.ok(dEn.samples.items.length >= 2, "ready-to-use samples present");
+
+  // Gate unit: any narrative URL outside the verified brief fails.
+  assert.throws(
+    () =>
+      assertNoInventedUrls(
+        { ...dEn, summary: "see https://evil.example.org/x" },
+        verifiedUrlsOf(brief2)
+      ),
+    /invented a source/,
+    "narrative invention rejected"
+  );
+  // And through the real LLM path: fabricated link → job fails, not renders.
+  await assert.rejects(
+    () => runDossier({ topic: "INVENT dossier", brief: brief2, tenant, language: "en" }),
+    /invented a source/,
+    "dossier with an unverified URL must fail"
+  );
+
+  // Channel workspace: Burmese narrative, channel samples.
+  const chTenant = loadTenant("audiobooks");
+  const dMy = await runDossier({ topic: brief2.topic, brief: brief2, tenant: chTenant, language: "my" });
+  assert.equal(dMy.language, "my");
+  assert.equal(dMy.samples.kind, "channel", "channel workspace gets episode/script samples");
+  assert.ok(/[\u1000-\u109F]/.test(dMy.summary), "Burmese narrative is written in Burmese");
+  assert.ok(
+    dMy.talkingPoints.every((t) => /[\u1000-\u109F]/.test(t)),
+    "talking points in Burmese too"
+  );
+  ok(
+    "dossier pipeline",
+    `en company + my channel · ${dEn.findings.length} findings carried · ${dEn.samples.items.length}/${dMy.samples.items.length} samples · invention gate holds`
+  );
 
   // ── Content pipeline: draft → repair → editor ────────────────────────
   calls.length = 0;
@@ -333,11 +646,24 @@ try {
     `queued→awaiting_approval · grounding ${out.grounding?.source} · substance ${out.scores?.substance}`
   );
 
+  // Dossier job: reuses the linked research brief, exports MD + PDF.
+  const dJob = runner.createJob("co-define", "dossier", "custom POS for cafes", {
+    researchJobId: rJob,
+  });
+  await runner.runJob(dJob);
+  assert.equal(runner.getJob(dJob)?.status, "completed", "dossier job completes");
+  const dOut = JSON.parse(runner.getJob(dJob)?.outputJson ?? "{}");
+  assert.ok(dOut.summary && dOut.samples, "dossier output persisted");
+  const mdPath = resolve("output", "co-define", dJob, "dossier.md");
+  const pdfPath = resolve("output", "co-define", dJob, "dossier.pdf");
+  assert.ok(existsSync(mdPath), "Markdown export written");
+  assert.ok(existsSync(pdfPath), "PDF export written");
+
   // Failure path: unknown tenant → failed status + handler notified
   const fJob = runner.createJob("co-define", "research", "x");
   // force failure: job points at a tenant registered in DB but with no folder
   const { db } = await import("../src/db/client.js");
-  const { jobs, tenants } = await import("../src/db/schema.js");
+  const { jobs, tenants, dossiers } = await import("../src/db/schema.js");
   const { eq } = await import("drizzle-orm");
   db.insert(tenants)
     .values({ slug: "ghost-tenant", name: "Ghost", configPath: "tenants/ghost-tenant", createdAt: new Date() })
@@ -348,14 +674,20 @@ try {
   assert.equal(runner.getJob(fJob)?.status, "failed");
   assert.ok(runner.getJob(fJob)?.error?.includes("Unknown tenant"));
 
-  assert.equal(events.length, 3);
+  const dRow = db.select().from(dossiers).all().find((r) => r.jobId === dJob);
+  assert.ok(dRow && dRow.language === "en", "dossier row persisted with language");
+  assert.equal(JSON.parse(dRow.payloadJson).topic, "custom POS for cafes");
+
+  assert.equal(events.length, 4);
   assert.ok(events[0]?.startsWith(`completed:research:${rJob}`), events[0]);
   assert.ok(events[1]?.startsWith(`completed:create:${cJob}`), events[1]);
-  assert.ok(events[2]?.startsWith(`failed:${fJob}`), events[2]);
-  ok("job state machine", `queued→completed / queued→awaiting_approval / failed, ${events.length} handler events`);
+  assert.ok(events[2]?.startsWith(`completed:dossier:${dJob}`), events[2]);
+  assert.ok(events[3]?.startsWith(`failed:${fJob}`), events[3]);
+  ok("job state machine", `queued→completed / awaiting_approval / dossier completed / failed, ${events.length} handler events`);
 
   console.log("\n" + results.join("\n"));
   console.log("\n🧪 PIPELINE TEST PASSED — LLM client, quality loop, scorers and job runner all wired.");
 } finally {
   server.close();
+  rmSync(pageCacheDir, { recursive: true, force: true });
 }

@@ -10,7 +10,7 @@
  * tokens come from the tenant YAML through the loader — never hardcoded.
  */
 import { readFileSync } from "node:fs";
-import { listTenants, loadTenant } from "../tenants/loader.js";
+import { defaultTenantSlug, listTenants, loadTenant } from "../tenants/loader.js";
 
 export function esc(value: unknown): string {
   return String(value ?? "")
@@ -107,7 +107,9 @@ function humanUptime(sec: number): string {
 }
 
 function typeLabel(type: string): string {
-  return type === "research" ? "Research brief" : "Content draft";
+  if (type === "research") return "Research brief";
+  if (type === "dossier") return "Dossier";
+  return "Content draft";
 }
 
 /**
@@ -193,14 +195,14 @@ function pubState(adapter: string, error: string | null): { label: string; cls: 
 
 /**
  * Brand tokens, read from tenant YAML through the loader (AGENT.md rule 1).
- * With exactly one tenant on disk the header carries its name and colors;
- * with several (or none) the header stays neutral so no tenant gets billing.
+ * With tenants on disk the header carries the default (company) workspace's
+ * name and colors; with none it stays neutral so no tenant gets billing.
  */
 function shell(): { label: string; kind: string; ink: string; accent: string } {
   try {
     const slugs = listTenants();
-    if (slugs.length === 1) {
-      const brand = loadTenant(slugs[0]!).brand;
+    if (slugs.length >= 1) {
+      const brand = loadTenant(defaultTenantSlug()).brand;
       return {
         label: brand.name,
         kind: "growth desk",

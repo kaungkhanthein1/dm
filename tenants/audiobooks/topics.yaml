@@ -1,0 +1,10 @@
+# Standing topics — the scheduler refreshes these on cadence (Phase 3).
+# Kinds: research | dossier | scout. Cadence: daily | weekly | monthly.
+
+topics:
+  - topic: Public-domain books suitable for Burmese audiobook narration
+    cadence: weekly
+    kind: scout
+  - topic: Existing Burmese audiobook editions and where listeners find them
+    cadence: monthly
+    kind: research

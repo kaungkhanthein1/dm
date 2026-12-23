@@ -1,0 +1,11 @@
+# Standing topics — the scheduler refreshes these on cadence (Phase 3).
+# Kinds: research | dossier | scout. Cadence: daily | weekly | monthly.
+# Grounded in services.yaml; edit freely, this file is tenant config.
+
+topics:
+  - topic: Custom POS system development for cafes
+    cadence: weekly
+    kind: dossier
+  - topic: Mobile & web development cost and timelines
+    cadence: monthly
+    kind: research

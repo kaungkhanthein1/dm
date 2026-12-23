@@ -1,0 +1,18 @@
+# Source policy for channel research (Phase 1, consumed in Phase 2).
+# Primary = the texts themselves; secondary = reference material for
+# context and rights checks. Blocked stays empty until something proves
+# untrustworthy — never pad it.
+
+tiers:
+  - name: primary
+    domains:
+      - gutenberg.org # public-domain texts + rights metadata
+      - archive.org # scanned editions, lending records
+  - name: secondary
+    domains:
+      - wikipedia.org
+trusted: []
+blocked: []
+
+freshness:
+  maxAgeDays: 730

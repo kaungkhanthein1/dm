@@ -2,7 +2,7 @@ import { Bot, GrammyError, HttpError, InputFile, InlineKeyboard } from "grammy";
 import { readdirSync, existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { env, ADMIN_CHAT_ID } from "../config.js";
-import { enqueue, getJob, recentJobs, runJob, setJobHandlers } from "../jobs/runner.js";
+import { enqueue, getJob, recentJobs, researchForJob, runJob, setJobHandlers } from "../jobs/runner.js";
 import { loadTenant, listTenants, defaultTenantSlug } from "../tenants/loader.js";
 import type { ContentPackage } from "../content/copywriter.js";
 import { renderDesign, type DesignBatch } from "../render/pipeline.js";
@@ -19,12 +19,14 @@ import {
 import {
   splitMessage,
   formatResearch,
+  formatDossier,
   formatContent,
   formatJsonLd,
   formatStatus,
   scoreLine,
   qualityLine,
 } from "./format.js";
+import type { Dossier } from "../dossier/pipeline.js";
 import { routeFreeText } from "./intent.js";
 
 /** jobId → chat that triggered it (results are delivered back there). */
@@ -35,6 +37,7 @@ const summaries = new Map<string, { chatId: number; messageId: number; text: str
 const HELP = `🤖 DM Agent — commands
 
 /research <topic>      Research pain points, angles, keywords & communities
+/dossier <topic|briefId>  Build a dossier: summary, findings, references, PDF + Markdown (add --my/--en)
 /create <brief>        Generate social copy + SEO/AEO/GEO package + design PNGs
 /create <brief> --research <jobId>   Reuse a research brief's context
 /status                Recent jobs and their states
@@ -183,6 +186,19 @@ export function createBot(): Bot {
       pendingChats.delete(jobId);
       if (type === "research") {
         await deliver(chatId, formatResearch(output as never, jobId));
+      } else if (type === "dossier") {
+        await deliver(chatId, formatDossier(output as Dossier, jobId));
+        const job = getJob(jobId);
+        const pdf = job
+          ? resolve(jobOutputDir(job.tenantSlug, jobId), "dossier.pdf")
+          : "";
+        if (pdf && existsSync(pdf)) {
+          await bot.api
+            .sendDocument(chatId, new InputFile(pdf), { caption: "dossier.pdf" })
+            .catch((err) =>
+              console.error(`[telegram] job ${jobId} pdf delivery failed:`, err)
+            );
+        }
       } else {
         await deliverContent(jobId, output as ContentPackage);
       }
@@ -260,6 +276,45 @@ export function createBot(): Bot {
       pendingChats.set(jobId, ctx.chat.id);
       await ctx.reply(
         `🔬 Research queued · job ${jobId}\nTenant: ${activeTenant}\nI'll post the brief here when it's done.`
+      );
+    } catch (err) {
+      await ctx.reply(`⚠️ ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
+  // ── /dossier (topic or existing research job id) ─────────────────────
+  bot.command("dossier", async (ctx) => {
+    let arg = (ctx.match ?? "").toString().trim();
+    if (!arg) {
+      return ctx.reply(
+        "Usage: /dossier <topic|researchJobId> [--my|--en]\ne.g. /dossier custom POS for cafes"
+      );
+    }
+    let language: "en" | "my" | undefined;
+    const langMatch = arg.match(/\s--(en|my)$/);
+    if (langMatch) {
+      language = langMatch[1] as "en" | "my";
+      arg = arg.replace(/\s--(en|my)$/, "").trim();
+    }
+    try {
+      const tenant = loadTenant(activeTenant);
+      const input: Record<string, unknown> = {};
+      let topic = arg;
+      if (/^[0-9a-f]{8}$/.test(arg)) {
+        const brief = researchForJob(arg);
+        if (!brief) {
+          return ctx.reply(
+            `No research brief found for job ${arg} — use a research job id or a free-text topic.`
+          );
+        }
+        input.researchJobId = arg;
+        topic = brief.topic;
+      }
+      input.language = language ?? tenant.channel?.language ?? "en";
+      const jobId = await enqueue(activeTenant, "dossier", topic, input);
+      pendingChats.set(jobId, ctx.chat.id);
+      await ctx.reply(
+        `📑 Dossier queued · job ${jobId}\nTenant: ${activeTenant}\nLanguage: ${input.language}\nPDF + Markdown will arrive here when it's done.`
       );
     } catch (err) {
       await ctx.reply(`⚠️ ${err instanceof Error ? err.message : String(err)}`);

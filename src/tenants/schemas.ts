@@ -4,6 +4,8 @@ import { z } from "zod";
 export const brandSchema = z.object({
   slug: z.string().min(1),
   name: z.string().min(1),
+  /** Workspace kind: a company brand or a content channel (default: company). */
+  kind: z.enum(["company", "channel"]).default("company"),
   tagline: z.string().min(1),
   description: z.string().min(1),
   voice: z.object({
@@ -37,11 +39,15 @@ export const serviceSchema = z.object({
   keywordClusters: z.array(z.string()).default([]),
 });
 export type Service = z.infer<typeof serviceSchema>;
+/**
+ * services.yaml — a company's offerings. Optional: a channel tenant has no
+ * offerings, and an absent file simply means `[]` (callers must handle it).
+ */
 export const servicesSchema = z.object({
-  services: z.array(serviceSchema).min(1),
+  services: z.array(serviceSchema).default([]),
 });
 
-/** case-studies.yaml — GEO verifiable proof. */
+/** case-studies.yaml — GEO verifiable proof. Optional (see services.yaml). */
 export const caseStudySchema = z.object({
   slug: z.string().min(1),
   client: z.string().min(1),
@@ -52,7 +58,7 @@ export const caseStudySchema = z.object({
 });
 export type CaseStudy = z.infer<typeof caseStudySchema>;
 export const caseStudiesSchema = z.object({
-  caseStudies: z.array(caseStudySchema).min(1),
+  caseStudies: z.array(caseStudySchema).default([]),
 });
 
 /** seo-aeo.yaml */
@@ -66,23 +72,91 @@ export const seoAeoSchema = z.object({
   primaryKeywords: z.array(z.string()).default([]),
   keywordClusters: z.record(z.array(z.string())).default({}),
   buyerQuestions: z.array(buyerQuestionSchema).default([]),
-  entities: z.object({
-    organizationType: z.string().default("Organization"),
-    location: z.string().default(""),
-    sameAs: z.array(z.string().url()).default([]),
-  }),
-  geo: z.object({
-    claimableFacts: z.array(z.string()).default([]),
-    proofSources: z.array(z.string()).default([]),
-  }),
+  entities: z
+    .object({
+      organizationType: z.string().default("Organization"),
+      location: z.string().default(""),
+      sameAs: z.array(z.string().url()).default([]),
+    })
+    .default({ organizationType: "Organization", location: "", sameAs: [] }),
+  geo: z
+    .object({
+      claimableFacts: z.array(z.string()).default([]),
+      proofSources: z.array(z.string()).default([]),
+    })
+    .default({ claimableFacts: [], proofSources: [] }),
 });
 export type SeoAeo = z.infer<typeof seoAeoSchema>;
+
+/** sources.yaml — where this tenant's research may draw from. */
+export const sourceTierSchema = z.object({
+  /** e.g. "primary" (first-party/official), "secondary" (reputable). */
+  name: z.string().min(1),
+  domains: z.array(z.string().min(1)).default([]),
+});
+export type SourceTier = z.infer<typeof sourceTierSchema>;
+
+export const sourcesSchema = z.object({
+  /** Ordered authority tiers; lower index = higher authority. */
+  tiers: z.array(sourceTierSchema).default([]),
+  /** Domains always allowed regardless of tier. */
+  trusted: z.array(z.string().min(1)).default([]),
+  /** Domains never used as evidence. */
+  blocked: z.array(z.string().min(1)).default([]),
+  freshness: z
+    .object({
+      /** Sources older than this are downranked/flagged. */
+      maxAgeDays: z.number().int().positive().default(730),
+    })
+    .default({ maxAgeDays: 730 }),
+});
+export type SourcePolicy = z.infer<typeof sourcesSchema>;
+
+/** topics.yaml — standing topics the scheduler refreshes (Phase 3). */
+export const standingTopicSchema = z.object({
+  topic: z.string().min(1),
+  cadence: z.enum(["daily", "weekly", "monthly"]),
+  /** Which job kind this topic produces. */
+  kind: z.enum(["research", "dossier", "scout"]),
+});
+export type StandingTopic = z.infer<typeof standingTopicSchema>;
+
+export const topicsSchema = z.object({
+  topics: z.array(standingTopicSchema).default([]),
+});
+
+/** channel.yaml — editorial config for a `kind: channel` workspace. */
+export const channelSchema = z.object({
+  /** Language the workspace produces in. */
+  language: z.enum(["my", "en"]).default("my"),
+  audience: z.string().min(1),
+  taste: z
+    .object({
+      want: z.array(z.string()).default([]),
+      avoid: z.array(z.string()).default([]),
+    })
+    .default({ want: [], avoid: [] }),
+  rights: z
+    .object({
+      /** verifiedAt older than this → status reverts to `unknown` (Phase 4). */
+      staleAfterDays: z.number().int().positive().default(365),
+      /** Conservative default for a book with no evidence yet. */
+      defaultStatus: z
+        .enum(["public_domain", "in_copyright", "unknown"])
+        .default("unknown"),
+    })
+    .default({ staleAfterDays: 365, defaultStatus: "unknown" }),
+});
+export type ChannelConfig = z.infer<typeof channelSchema>;
 
 /** Aggregate tenant bundle. */
 export const tenantSchema = z.object({
   brand: brandSchema,
-  services: servicesSchema,
-  caseStudies: caseStudiesSchema,
+  services: servicesSchema.optional(),
+  caseStudies: caseStudiesSchema.optional(),
   seoAeo: seoAeoSchema,
+  sources: sourcesSchema.optional(),
+  topics: topicsSchema.optional(),
+  channel: channelSchema.optional(),
 });
 export type TenantBundle = z.infer<typeof tenantSchema>;

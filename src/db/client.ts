@@ -17,7 +17,7 @@ export const db = drizzle(sqlite, { schema });
 const JOBS_DDL = `CREATE TABLE jobs (
       id             TEXT PRIMARY KEY,
       tenant_slug    TEXT NOT NULL REFERENCES tenants(slug),
-      type           TEXT NOT NULL CHECK (type IN ('research','create')),
+      type           TEXT NOT NULL CHECK (type IN ('research','create','dossier')),
       prompt         TEXT NOT NULL,
       status         TEXT NOT NULL CHECK (status IN
         ('queued','running','awaiting_approval','approved','published',
@@ -100,17 +100,42 @@ const OTHER_DDL = `
       created_at   INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_rank_checks_kw ON rank_checks(tenant_slug, keyword, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS dossiers (
+      id           TEXT PRIMARY KEY,
+      job_id       TEXT NOT NULL REFERENCES jobs(id),
+      topic        TEXT NOT NULL,
+      language     TEXT NOT NULL CHECK (language IN ('en','my')),
+      payload_json TEXT NOT NULL,
+      created_at   INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_dossiers_job ON dossiers(job_id);
+
+    CREATE TABLE IF NOT EXISTS source_registry (
+      tenant_slug     TEXT NOT NULL REFERENCES tenants(slug),
+      domain          TEXT NOT NULL,
+      tier            TEXT NOT NULL,
+      authority_score INTEGER NOT NULL,
+      first_seen      INTEGER NOT NULL,
+      last_seen       INTEGER NOT NULL,
+      times_used      INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (tenant_slug, domain)
+    );
 `;
 
-/** Rebuild `jobs` when its status CHECK predates a newer status value. */
-function migrateJobsStatusIfNeeded(): void {
+/**
+ * Rebuild `jobs` when its CHECK constraints predate a newer value
+ * (status `archived`, type `dossier`). SQLite can't ALTER a CHECK, so the
+ * table is rebuilt from JOBS_DDL — the established pattern in this file.
+ */
+function migrateJobsIfNeeded(): void {
   const row = sqlite
     .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'jobs'")
     .get() as { sql?: string } | undefined;
   if (!row?.sql) return; // not created yet — JOBS_DDL below creates it
-  if (row.sql.includes("'archived'")) return; // already current
+  if (row.sql.includes("'archived'") && row.sql.includes("'dossier'")) return; // current
 
-  console.log("[db] migrating jobs table: adding 'archived' status …");
+  console.log("[db] migrating jobs table (status/type CHECK) …");
   sqlite.pragma("foreign_keys = OFF");
   try {
     sqlite.transaction(() => {
@@ -143,7 +168,7 @@ export function initDb(): void {
     );
   `);
 
-  migrateJobsStatusIfNeeded();
+  migrateJobsIfNeeded();
 
   const exists = sqlite
     .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'jobs'")

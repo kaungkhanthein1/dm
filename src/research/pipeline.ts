@@ -1,7 +1,25 @@
 import { z } from "zod";
 import { chat, chatJson, type ChatMessage } from "../llm/client.js";
 import { webSearch, searchEnabled, type SearchHit } from "./search.js";
+import {
+  fetchResearchPages,
+  emptyFetchResult,
+  estimateTokens,
+  type FetchResult,
+} from "./fetch.js";
+import { gateFindings, gateSources, type RawFinding } from "./evidence.js";
+import { rankReferences, touchSource, domainOf, type Reference } from "./registry.js";
 import type { Tenant } from "../tenants/loader.js";
+
+const findingSchema = z.object({
+  claim: z.string(),
+  evidence: z
+    .array(z.object({ url: z.string(), excerpt: z.string() }))
+    .default([]),
+  confidence: z.enum(["high", "medium", "low"]).default("medium"),
+  /** Recomputed in code by gateFindings() — never trusted from the LLM. */
+  singleSource: z.boolean().default(false),
+});
 
 export const researchBriefSchema = z.object({
   topic: z.string(),
@@ -25,18 +43,43 @@ export const researchBriefSchema = z.object({
   outreachAngles: z.array(z.string()),
   contentIdeas: z.array(z.string()),
   sources: z.array(z.object({ title: z.string(), url: z.string() })).default([]),
+  /** Claim-level evidence — gated against verified fetches (Phase 2). */
+  findings: z.array(findingSchema).default([]),
+  /** Ranked references — computed in code from cited, verified URLs. */
+  references: z
+    .array(
+      z.object({
+        rank: z.number(),
+        url: z.string(),
+        title: z.string(),
+        domain: z.string(),
+        tier: z.string(),
+        authorityScore: z.number(),
+        why: z.string(),
+      })
+    )
+    .default([]),
+  /** Estimated input tokens for this research job (cost visibility). */
+  estimatedInputTokens: z.number().optional(),
 });
 
 export type ResearchBrief = z.infer<typeof researchBriefSchema>;
 
+/** Injection points for offline tests (defaults = real search + fetch). */
+export interface ResearchDeps {
+  search?: (topic: string, tenant: Tenant) => Promise<SearchHit[]>;
+  fetchPages?: (hits: SearchHit[], topic: string) => Promise<FetchResult>;
+}
+
 /** Which tenant service a topic most likely maps to (LLM decides). */
 async function pickService(topic: string, tenant: Tenant): Promise<string> {
+  if (tenant.services.length === 0) return ""; // no offerings — nothing to pick
   const names = tenant.services.map((s) => `${s.slug}: ${s.name}`).join("\n");
   const messages: ChatMessage[] = [
     {
       role: "system",
       content:
-        "You match a research topic to the closest service line of an agency. " +
+        `You match a research topic to the closest service line of "${tenant.brand.name}". ` +
         "Reply with ONLY the slug, no explanation.",
     },
     { role: "user", content: `Services:\n${names}\n\nTopic: ${topic}` },
@@ -78,37 +121,60 @@ async function gatherSearchResults(
 }
 
 /**
- * Research module: pain points, trending angles, keyword clusters, and
- * high-signal communities where target decision-makers gather.
+ * Research module: pain points, trending angles, keyword clusters,
+ * high-signal communities — now grounded in *read pages*:
+ *
+ *   search → fetch (capped/cached/robots) → top passages → LLM →
+ *   verification gates → registry + ranked references.
+ *
+ * The LLM may only cite URLs that were retrieved and verified; anything
+ * else fails the job (never pad, never invent — AGENT.md rule 2).
  */
 export async function runResearch(
   topic: string,
-  tenant: Tenant
+  tenant: Tenant,
+  deps: ResearchDeps = {}
 ): Promise<ResearchBrief> {
   const [serviceSlug, hits] = await Promise.all([
     pickService(topic, tenant),
-    gatherSearchResults(topic, tenant),
+    (deps.search ?? gatherSearchResults)(topic, tenant),
   ]);
   const service = tenant.services.find((s) => s.slug === serviceSlug);
 
-  const evidence = hits.length
-    ? `\n\nLive web search results (use these to ground communities, trends and angles — cite their URLs in "sources"):\n${hits
-        .map((h, i) => `${i + 1}. ${h.title} — ${h.url}\n   ${h.snippet.slice(0, 300)}`)
+  // ── Fetch stage (pre-LLM): read the pages, extract top passages ──────
+  const fetched: FetchResult = hits.length
+    ? await (deps.fetchPages ?? fetchResearchPages)(hits, topic)
+    : emptyFetchResult();
+  const verified = new Set(fetched.verifiedUrls);
+
+  // Every fetched page enters the source registry (seen, not yet cited).
+  for (const page of fetched.pages) {
+    const domain = domainOf(page.finalUrl) ?? domainOf(page.url);
+    if (domain) touchSource(tenant.slug, domain, { cited: false });
+  }
+
+  const blocked = tenant.sources.blocked.length
+    ? `\nBlocked domains (never cite): ${tenant.sources.blocked.join(", ")}`
+    : "";
+  const passageBlock = fetched.passages.length
+    ? `\n\nVerified page passages — the ONLY urls you may cite in "sources" and "findings" (cite the url the passage came from):\n${fetched.passages
+        .map((p, i) => `${i + 1}. [${p.url}] ${p.text}`)
         .join("\n")}`
-    : "\n\n(No live search configured — rely on your own knowledge and say so implicitly by not citing sources.)";
+    : "\n\n(No verified pages were read — return EMPTY \"sources\" and \"findings\" arrays. Never cite from memory.)";
 
   const messages: ChatMessage[] = [
     {
       role: "system",
-      content: `You are a senior growth researcher for "${tenant.brand.name}", a software & product agency.
-${tenant.brand.name}: ${tenant.brand.description}
+      content: `You are a senior growth researcher for "${tenant.brand.name}".
+Description: ${tenant.brand.description}
 Relevant service: ${service ? `${service.name} — ${service.description}` : "general"}
 Known pains for this service: ${service?.painPoints.join("; ") ?? "n/a"}
 Existing keyword clusters: ${service?.keywordClusters.join("; ") ?? "n/a"}
-${tenant.seoAeo.primaryKeywords.length ? `SEO keywords: ${tenant.seoAeo.primaryKeywords.join(", ")}` : ""}
+${tenant.seoAeo.primaryKeywords.length ? `SEO keywords: ${tenant.seoAeo.primaryKeywords.join(", ")}` : ""}${blocked}
 
 Produce a research brief a content creator can act on immediately.
-Be specific: real communities (Reddit, Facebook Groups, Slack/Discord, LinkedIn Groups, Indie Hackers, Hacker News, niche forums), real keyword phrases, no generic filler like "social media".${evidence}`,
+Be specific: real communities (Reddit, Facebook Groups, Slack/Discord, LinkedIn Groups, Indie Hackers, Hacker News, niche forums), real keyword phrases, no generic filler like "social media".
+Every claim in "findings" must quote an excerpt from the passages above; a claim you cannot back with a passage is not included.${passageBlock}`,
     },
     {
       role: "user",
@@ -124,7 +190,8 @@ Return a JSON object with EXACTLY this shape:
   "communities": [{ "name": string, "platform": string, "url"?: string, "why": string }],  // 8-12 high-signal venues
   "outreachAngles": string[],                   // 5-7 ways to open conversations there
   "contentIdeas": string[],                     // 5-7 post/article ideas mapped to the angles
-  "sources": [{ "title": string, "url": string }]
+  "sources": [{ "title": string, "url": string }],   // ONLY urls from the verified list above
+  "findings": [{ "claim": string, "confidence": "high"|"medium"|"low", "evidence": [{ "url": string, "excerpt": string }] }]  // 3-6 claims; evidence excerpts quoted from the passage at that url
 }`,
     },
   ];
@@ -138,5 +205,37 @@ Return a JSON object with EXACTLY this shape:
         .join("; ")}`
     );
   }
-  return parsed.data;
+  const brief = parsed.data;
+
+  // ── Verification gates: only retrieved URLs survive ──────────────────
+  gateSources(brief, verified);
+  brief.findings = gateFindings(brief.findings as RawFinding[], verified);
+
+  // ── Registry + ranked references (deterministic, code-computed) ──────
+  const cited: Array<{ url: string; title?: string }> = [
+    ...brief.sources.map((s) => ({ url: s.url, title: s.title })),
+    ...brief.findings.flatMap((f) => f.evidence.map((e) => ({ url: e.url }))),
+  ];
+  const citedDomains = new Set<string>();
+  for (const c of cited) {
+    const domain = domainOf(c.url);
+    if (domain && !citedDomains.has(domain)) {
+      citedDomains.add(domain);
+      touchSource(tenant.slug, domain, { cited: true });
+    }
+  }
+  brief.references = rankReferences(tenant.slug, cited);
+
+  // ── Cost visibility: report estimated tokens for this job ────────────
+  brief.estimatedInputTokens = estimateTokens(
+    messages.map((m) => m.content).join("\n")
+  );
+  console.log(
+    `[research] "${topic}": ${fetched.pages.length} pages read` +
+      ` (${fetched.cacheHits} cached, ${fetched.skipped.length} skipped),` +
+      ` ${fetched.passages.length} passages, ~${brief.estimatedInputTokens} input tokens,` +
+      ` ${brief.sources.length} sources + ${brief.findings.length} findings verified`
+  );
+
+  return brief;
 }

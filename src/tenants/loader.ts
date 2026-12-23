@@ -8,6 +8,9 @@ import {
   type Service,
   type CaseStudy,
   type SeoAeo,
+  type SourcePolicy,
+  type StandingTopic,
+  type ChannelConfig,
 } from "./schemas.js";
 
 const TENANTS_DIR = resolve("tenants");
@@ -16,9 +19,18 @@ export interface Tenant {
   slug: string;
   dir: string;
   brand: Brand;
+  /** `company` or `channel` — from brand.yaml (default: company). */
+  kind: "company" | "channel";
+  /** Offerings; empty when services.yaml is absent (channel tenants). */
   services: Service[];
   caseStudies: CaseStudy[];
   seoAeo: SeoAeo;
+  /** Source policy from sources.yaml; empty policy when absent. */
+  sources: SourcePolicy;
+  /** Standing topics from topics.yaml; empty when absent. */
+  topics: StandingTopic[];
+  /** channel.yaml for `kind: channel` tenants; null for companies. */
+  channel: ChannelConfig | null;
 }
 
 const cache = new Map<string, Tenant>();
@@ -27,6 +39,12 @@ function loadYaml<T>(path: string): unknown {
   if (!existsSync(path)) {
     throw new Error(`Missing tenant config file: ${path}`);
   }
+  return parse(readFileSync(path, "utf8"));
+}
+
+/** Optional file: absent → `undefined` (never throws). */
+function loadYamlOptional(path: string): unknown {
+  if (!existsSync(path)) return undefined;
   return parse(readFileSync(path, "utf8"));
 }
 
@@ -42,9 +60,12 @@ export function loadTenant(slug: string): Tenant {
 
   const raw = {
     brand: loadYaml(join(dir, "brand.yaml")),
-    services: loadYaml(join(dir, "services.yaml")),
-    caseStudies: loadYaml(join(dir, "case-studies.yaml")),
+    services: loadYamlOptional(join(dir, "services.yaml")),
+    caseStudies: loadYamlOptional(join(dir, "case-studies.yaml")),
     seoAeo: loadYaml(join(dir, "seo-aeo.yaml")),
+    sources: loadYamlOptional(join(dir, "sources.yaml")),
+    topics: loadYamlOptional(join(dir, "topics.yaml")),
+    channel: loadYamlOptional(join(dir, "channel.yaml")),
   };
 
   const result = tenantSchema.safeParse(raw);
@@ -61,14 +82,23 @@ export function loadTenant(slug: string): Tenant {
       `Tenant folder "${slug}" does not match brand.yaml slug "${parsed.brand.slug}"`
     );
   }
+  if (parsed.brand.kind === "channel" && !parsed.channel) {
+    throw new Error(
+      `Tenant "${slug}" is kind: channel but has no channel.yaml`
+    );
+  }
 
   const tenant: Tenant = {
     slug,
     dir,
     brand: parsed.brand,
-    services: parsed.services.services,
-    caseStudies: parsed.caseStudies.caseStudies,
+    kind: parsed.brand.kind,
+    services: parsed.services?.services ?? [],
+    caseStudies: parsed.caseStudies?.caseStudies ?? [],
     seoAeo: parsed.seoAeo,
+    sources: parsed.sources ?? { tiers: [], trusted: [], blocked: [], freshness: { maxAgeDays: 730 } },
+    topics: parsed.topics?.topics ?? [],
+    channel: parsed.brand.kind === "channel" ? parsed.channel ?? null : null,
   };
   cache.set(slug, tenant);
   return tenant;
@@ -83,10 +113,20 @@ export function listTenants(): string[] {
     .filter((name) => existsSync(join(TENANTS_DIR, name, "brand.yaml")));
 }
 
-/** Default tenant (first available) — used by free-text prompts. */
+/**
+ * Default tenant — used by free-text prompts. Prefers a `company` tenant so
+ * adding a channel workspace never changes which brand the bot answers as.
+ */
 export function defaultTenantSlug(): string {
   const all = listTenants();
   const first = all[0];
   if (!first) throw new Error("No tenants configured under tenants/");
-  return first;
+  const company = all.find((slug) => {
+    try {
+      return loadTenant(slug).kind === "company";
+    } catch {
+      return false;
+    }
+  });
+  return company ?? first;
 }

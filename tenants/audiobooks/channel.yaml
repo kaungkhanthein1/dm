@@ -1,0 +1,23 @@
+# Editorial config for the audiobook channel.
+
+language: my
+
+audience: >
+  Myanmar listeners who want full audiobooks in Burmese — commuters and
+  evening listeners following a story across many episodes.
+
+taste:
+  want:
+    - a strong story arc with memorable characters
+    - public-domain or clearly licensed texts
+    - natural spoken Burmese that sounds told, not read aloud
+  avoid:
+    - rights-unclear modern books
+    - dense passages that need heavy adaptation
+    - marketing hype in the narration itself
+
+rights:
+  # verifiedAt older than this → status reverts to unknown (Phase 4 gate).
+  staleAfterDays: 365
+  # No evidence yet → unknown → commentary only, no full-reading plan.
+  defaultStatus: unknown

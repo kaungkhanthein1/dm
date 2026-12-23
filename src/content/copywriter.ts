@@ -147,6 +147,9 @@ function scoreAll(data: RawContent, tenant: Tenant): Scored {
 }
 
 function serviceList(tenant: Tenant): string {
+  if (tenant.services.length === 0) {
+    return "(none configured — never invent offerings, clients or metrics)";
+  }
   return tenant.services
     .map(
       (s) =>
@@ -156,6 +159,9 @@ function serviceList(tenant: Tenant): string {
 }
 
 function proofList(tenant: Tenant): string {
+  if (tenant.caseStudies.length === 0) {
+    return "(none configured — never invent clients, metrics or testimonials)";
+  }
   return tenant.caseStudies
     .map((c) => `- ${c.client}: ${c.summary.trim()} (tech: ${c.tech.join(", ")})`)
     .join("\n");
@@ -603,7 +609,11 @@ ${jsonShape(tenant)}`,
   const service =
     tenant.services.find((s) => s.slug === data.serviceSlug) ??
     tenant.services[0];
-  if (!service) throw new Error("Tenant has no services configured");
+  if (!service) {
+    throw new Error(
+      `Tenant "${tenant.slug}" has no offerings (services.yaml missing or empty) — /create needs at least one`
+    );
+  }
 
   const targetCommunities = enforceCommunities(data, research);
   const substanceReport = scored.substanceReport;

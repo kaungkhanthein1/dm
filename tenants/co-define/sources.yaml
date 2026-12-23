@@ -1,0 +1,21 @@
+# Source policy for co-define research (Phase 1).
+# Consumed by the fetch/evidence stage in Phase 2: tiers rank authority,
+# blocked domains are never used as evidence, freshness flags old sources.
+
+tiers:
+  - name: primary
+    domains:
+      - co-define.vercel.app # first-party: own site, own claims
+  - name: secondary
+    domains:
+      - nextjs.org
+      - react.dev
+      - postgresql.org
+      - developer.mozilla.org
+      - github.com
+
+trusted: []
+blocked: []
+
+freshness:
+  maxAgeDays: 730

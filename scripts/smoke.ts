@@ -21,16 +21,30 @@ function ok(step: string, detail = ""): void {
 import { listTenants, loadTenant, defaultTenantSlug } from "../src/tenants/loader.js";
 
 const slugs = listTenants();
-assert.deepEqual(slugs, ["co-define"], "expected only co-define tenant");
+assert.deepEqual(slugs, ["audiobooks", "co-define"], "expected both workspaces on disk");
 const tenant = loadTenant("co-define");
 assert.equal(tenant.brand.slug, "co-define");
+assert.equal(tenant.kind, "company");
 assert.equal(tenant.brand.visual.colors.primary, "#4ADE80");
 assert.equal(tenant.brand.visual.colors.bg, "#0E1512");
 assert.equal(tenant.services.length, 4);
 assert.equal(tenant.caseStudies.length, 3);
 assert.ok(tenant.seoAeo.buyerQuestions.length >= 5);
-assert.equal(defaultTenantSlug(), "co-define");
+assert.ok(tenant.sources.tiers.length > 0, "co-define has a source policy");
+assert.ok(tenant.topics.length > 0, "co-define has standing topics");
+assert.equal(defaultTenantSlug(), "co-define", "default stays the company workspace");
 ok("tenant YAML", `4 services, ${tenant.caseStudies.length} case studies, ${tenant.seoAeo.buyerQuestions.length} Q&A`);
+
+// Channel workspace: loads with no offerings, Burmese config intact.
+const channel = loadTenant("audiobooks");
+assert.equal(channel.kind, "channel");
+assert.equal(channel.services.length, 0, "channel has no offerings");
+assert.equal(channel.caseStudies.length, 0, "channel has no case studies");
+assert.equal(channel.channel?.language, "my");
+assert.equal(channel.channel?.rights.defaultStatus, "unknown");
+assert.ok(channel.topics.length > 0, "channel has standing topics");
+assert.ok(channel.sources.tiers.length > 0, "channel has a source policy");
+ok("channel workspace", `kind=channel, language=my, ${channel.topics.length} standing topics`);
 
 // Invalid tenant must fail loudly
 import { tenantSchema } from "../src/tenants/schemas.js";
@@ -84,6 +98,8 @@ const fakeBrief: ResearchBrief = {
   outreachAngles: ["share a build breakdown"],
   contentIdeas: ["case study post"],
   sources: [{ title: "src", url: "https://co-define.vercel.app" }],
+  findings: [],
+  references: [],
 };
 
 // Form-perfect but says nothing: has hook, CTA, line breaks, a digit.

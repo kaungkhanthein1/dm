@@ -1,4 +1,4 @@
-import { sqliteTable, text, integer } from "drizzle-orm/sqlite-core";
+import { sqliteTable, text, integer, primaryKey } from "drizzle-orm/sqlite-core";
 
 export const jobStatus = [
   "queued",
@@ -14,7 +14,7 @@ export const jobStatus = [
 ] as const;
 export type JobStatus = (typeof jobStatus)[number];
 
-export const jobType = ["research", "create"] as const;
+export const jobType = ["research", "create", "dossier"] as const;
 export type JobType = (typeof jobType)[number];
 
 /** Tier A: scheduled intelligence runs (competitor watch, ranks, digest). */
@@ -83,8 +83,39 @@ export const publications = sqliteTable("publications", {
   publishedAt: integer("published_at", { mode: "timestamp_ms" }),
 });
 
-export type Tenant = typeof tenants.$inferSelect;
-export type Job = typeof jobs.$inferSelect;
+export const sourceRegistry = sqliteTable(
+  "source_registry",
+  {
+    tenantSlug: text("tenant_slug")
+      .notNull()
+      .references(() => tenants.slug),
+    domain: text("domain").notNull(),
+    /** Policy tier name at last sight ("unlisted" when not in any tier). */
+    tier: text("tier").notNull(),
+    /** Deterministic score 0–100 (pure function — never LLM-assigned). */
+    authorityScore: integer("authority_score").notNull(),
+    firstSeen: integer("first_seen", { mode: "timestamp_ms" }).notNull(),
+    lastSeen: integer("last_seen", { mode: "timestamp_ms" }).notNull(),
+    /** How many briefs cited this domain. */
+    timesUsed: integer("times_used").notNull().default(0),
+  },
+  (t) => ({ pk: primaryKey({ columns: [t.tenantSlug, t.domain] }) })
+);
+
+/** Phase 3: presentation-ready dossiers built from a gated research brief. */
+export const dossiers = sqliteTable("dossiers", {
+  id: text("id").primaryKey(),
+  jobId: text("job_id")
+    .notNull()
+    .references(() => jobs.id),
+  topic: text("topic").notNull(),
+  /** Narrative language (en | my); citations keep their original language. */
+  language: text("language", { enum: ["en", "my"] }).notNull(),
+  payloadJson: text("payload_json").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+export type Tenant = typeof tenants.$inferSelect;export type Job = typeof jobs.$inferSelect;
 export type Approval = typeof approvals.$inferSelect;
 export type ResearchBriefRow = typeof researchBriefs.$inferSelect;
 export type Publication = typeof publications.$inferSelect;
@@ -137,3 +168,4 @@ export const rankChecks = sqliteTable("rank_checks", {
 export type IntelRun = typeof intelRuns.$inferSelect;
 export type CompetitorSnapshot = typeof competitorSnapshots.$inferSelect;
 export type RankCheck = typeof rankChecks.$inferSelect;
+export type DossierRow = typeof dossiers.$inferSelect;

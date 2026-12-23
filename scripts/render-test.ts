@@ -225,6 +225,108 @@ try {
     `${batch.paths.length} files at ${sizes[0]!.width}×${sizes[0]!.height} & 1080×1350 in output/co-define/render-test/`
   );
 
+  // ── 2b. Channel tenant: Burmese font + text ──────────────────────────
+  const chTenant = loadTenant("audiobooks");
+  assert.equal(chTenant.kind, "channel", "audiobooks is a channel workspace");
+  assert.equal(chTenant.channel?.language, "my", "channel language is Burmese");
+  assert.equal(chTenant.services.length, 0, "channel tenant has no offerings");
+  assert.equal(chTenant.caseStudies.length, 0, "channel tenant has no case studies");
+  assert.ok(chTenant.topics.length > 0, "channel tenant has standing topics");
+
+  const burmese = "မြန်မာစာဖတ်သူတို့အတွက် အသံဖြင့်ဖတ်ပေးခြင်း";
+  const chPkg = {
+    ...pkg,
+    channels: pkg.channels.map((c) => ({ ...c, caption: burmese })),
+    webSnippet: {
+      ...webSnippet,
+      title: burmese,
+      metaDescription: burmese,
+      headings: [burmese],
+      body: burmese,
+    },
+    aeoReport: scoreAeo({ question: burmese, answer: burmese } as never, chTenant),
+    shortFormScript: burmese,
+  };
+  const chSet = buildSlides(chTenant, chPkg as never, 0);
+  const chHero = chSet.slides.find((s) => s.variant === "hero")!;
+  const faceCount = (h: string): number => (h.match(/@font-face/g) ?? []).length;
+  assert.equal(faceCount(hero.html), 1, "company slide embeds Inter only");
+  assert.equal(faceCount(chHero.html), 2, "channel slide embeds Inter + Noto Sans Myanmar");
+  assert.ok(chHero.html.includes(burmese), "Burmese text survives into the slide HTML");
+  assert.ok(!/https?:\/\/(fonts|cdn)/.test(chHero.html), "channel hero: no external font/CDN URLs");
+
+  const chBatch = await renderDesign(chTenant, "render-test", chPkg as never, 0);
+  assert.equal(chBatch.paths.length, 6, "channel set renders");
+  assert.deepEqual(pngSize(chBatch.paths[0]!), { width: 1080, height: 1080 }, "Burmese hero PNG is 1080×1080");
+  assert.ok(
+    jobOutputDir("audiobooks", "render-test").includes(resolve("output", "audiobooks", "render-test")),
+    "channel renders land in their own tenant dir"
+  );
+  ok(
+    "Burmese rendering",
+    `channel hero embeds 2 font faces, Burmese text intact, ${chBatch.paths.length} PNGs in output/audiobooks/render-test/`
+  );
+
+  // ── 2c. Dossier export: Markdown + PDF (Burmese, channel tenant) ─────
+  const { exportDossier, dossierToMarkdown } = await import("../src/dossier/export.js");
+  const { dossierSchema } = await import("../src/dossier/pipeline.js");
+  const fixtureDossier = dossierSchema.parse({
+    language: "my",
+    topic: "မြန်မာစာအုပ်များ အသံဖြင့်ဖတ်ခြင်း",
+    summary:
+      "စမ်းသပ်အကျဉ်းချုပ် — ဇာတ်လမ်းအားကောင်းပြီး မြန်မာစာနှင့်ကိုက်ညီသော စာအုပ်များကို အရင်းအမြစ်ဖြင့်စစ်ဆေးကာ ရွေးချယ်ရမည်။",
+    findings: [
+      {
+        claim: "တစ်ခုသောအချက်သည်အရင်းအမြစ်တစ်ခုတည်းဖြစ်သည်",
+        evidence: [
+          { url: "https://example.com/book", excerpt: "verified excerpt from the page" },
+        ],
+        confidence: "high",
+        singleSource: true,
+      },
+    ],
+    references: [
+      {
+        rank: 1,
+        url: "https://example.com/book",
+        title: "Book source",
+        domain: "example.com",
+        tier: "unlisted",
+        authorityScore: 25,
+        why: "not in the policy tiers — corroborate before citing",
+      },
+    ],
+    talkingPoints: ["ဇာတ်လမ်းအားကောင်းမှုကိုဦးစားပေးပါ။"],
+    notes: "မှတ်ချက် — တစ်ခုသောအရင်းအမြစ်ဖြစ်သည်။",
+    samples: {
+      kind: "channel",
+      items: [{ title: "ဇာတ်လမ်းအကျဉ်း", body: "မြန်မာစာဖြင့်ရေးသားထားသောနမူနာစာပိုဒ်။" }],
+    },
+  });
+  const dossierMd = dossierToMarkdown(fixtureDossier, chTenant);
+  assert.ok(dossierMd.includes("မြန်မာ"), "markdown keeps Burmese narrative");
+  assert.ok(dossierMd.includes("single source"), "single-source label surfaces in export");
+  const dossierExport = await exportDossier(fixtureDossier, chTenant, "render-test");
+  assert.ok(existsSync(dossierExport.mdPath), "dossier.md written");
+  assert.ok(statSync(dossierExport.mdPath).size > 500, "dossier.md non-trivial");
+  assert.ok(existsSync(dossierExport.pdfPath), "dossier.pdf written");
+  assert.ok(
+    statSync(dossierExport.pdfPath).size > 10_000,
+    `dossier.pdf non-empty (${statSync(dossierExport.pdfPath).size} bytes)`
+  );
+  assert.ok(
+    readFileSync(dossierExport.pdfPath, "utf8").startsWith("%PDF"),
+    "real PDF magic bytes"
+  );
+  assert.ok(
+    dossierExport.pdfPath.includes(resolve("output", "audiobooks", "render-test")),
+    "dossier export lands in its tenant dir"
+  );
+  ok(
+    "dossier export",
+    `md ${statSync(dossierExport.mdPath).size}B + pdf ${statSync(dossierExport.pdfPath).size}B in output/audiobooks/render-test/`
+  );
+
   // ── 3. Chromium cleanup (success + failure path) ─────────────────────
   await new Promise((r) => setTimeout(r, 300));
   const afterSuccess = chromiumProcs();

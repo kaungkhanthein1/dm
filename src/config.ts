@@ -17,6 +17,13 @@ const envSchema = z.object({
   SEARCH_API_KEY: z.string().default(""),
 
   DATABASE_PATH: z.string().default("./data/dm-agent.db"),
+  /** Page cache for the research fetch stage (default: `<db dir>/cache`). */
+  PAGE_CACHE_DIR: z.string().default(""),
+  /** Research fetch caps — hard limits so one job can never run up a bill. */
+  FETCH_PAGES: z.coerce.number().int().positive().default(12),
+  FETCH_MAX_BYTES: z.coerce.number().int().positive().default(300_000),
+  FETCH_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
+  PAGE_CACHE_TTL_HOURS: z.coerce.number().int().positive().default(24),
   PORT: z.coerce.number().int().default(3000),
   // Web dashboard password. Empty = dashboard disabled (routes 404, `/`
   // keeps serving the plain health string Elastic Beanstalk expects).

@@ -1,16 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { db, initDb } from "../db/client.js";
-import { jobs, researchBriefs, tenants, type JobStatus } from "../db/schema.js";
+import { jobs, researchBriefs, dossiers, tenants, type JobStatus, type JobType } from "../db/schema.js";
 import { eq, desc } from "drizzle-orm";
 import { loadTenant, listTenants, type Tenant } from "../tenants/loader.js";
 import { runResearch, type ResearchBrief } from "../research/pipeline.js";
 import { runCreate, type ContentPackage } from "../content/copywriter.js";
+import { runDossier, type Dossier } from "../dossier/pipeline.js";
+import { exportDossier } from "../dossier/export.js";
 
-export type JobOutput = ResearchBrief | ContentPackage;
+export type JobOutput = ResearchBrief | ContentPackage | Dossier;
 
 export interface JobHandlers {
   /** Called when a job finishes (status + output already persisted). */
-  onCompleted: (jobId: string, type: "research" | "create", output: JobOutput) => void | Promise<void>;
+  onCompleted: (jobId: string, type: JobType, output: JobOutput) => void | Promise<void>;
   onFailed: (jobId: string, error: string) => void | Promise<void>;
 }
 
@@ -35,7 +37,7 @@ export function syncTenants(): void {
 
 export function createJob(
   tenantSlug: string,
-  type: "research" | "create",
+  type: JobType,
   prompt: string,
   input?: Record<string, unknown>
 ): string {
@@ -90,6 +92,16 @@ export async function runJob(id: string): Promise<void> {
 
   try {
     const tenant: Tenant = loadTenant(job.tenantSlug);
+    const input = job.inputJson ? JSON.parse(job.inputJson) : {};
+    // Research brief linked to a job (explicit link, regenerate, dossier).
+    const findBrief = (jobId: string): ResearchBrief | undefined => {
+      const row = db
+        .select()
+        .from(researchBriefs)
+        .where(eq(researchBriefs.jobId, jobId))
+        .get();
+      return row ? (JSON.parse(row.briefJson) as ResearchBrief) : undefined;
+    };
 
     if (job.type === "research") {
       const brief = await runResearch(job.prompt, tenant);
@@ -107,17 +119,60 @@ export async function runJob(id: string): Promise<void> {
       return;
     }
 
+    // type === "dossier": reuse the linked brief, else research first,
+    // then build + export the presentation dossier (Phase 3).
+    if (job.type === "dossier") {
+      let brief = input.researchJobId
+        ? findBrief(input.researchJobId as string)
+        : undefined;
+      if (!brief) {
+        brief = await runResearch(job.prompt, tenant);
+        db.insert(researchBriefs)
+          .values({
+            id: randomUUID().slice(0, 8),
+            jobId: job.id,
+            topic: brief.topic,
+            briefJson: JSON.stringify(brief, null, 2),
+            createdAt: new Date(),
+          })
+          .run();
+      }
+      const language: "en" | "my" =
+        input.language === "my" || input.language === "en"
+          ? input.language
+          : (tenant.channel?.language ?? "en");
+      const dossier = await runDossier({
+        topic: job.prompt || brief.topic,
+        brief,
+        tenant,
+        language,
+      });
+      db.insert(dossiers)
+        .values({
+          id: randomUUID().slice(0, 8),
+          jobId: job.id,
+          topic: dossier.topic,
+          language: dossier.language,
+          payloadJson: JSON.stringify(dossier, null, 2),
+          createdAt: new Date(),
+        })
+        .run();
+      // Markdown + PDF next to the job's other outputs.
+      try {
+        await exportDossier(dossier, tenant, job.id);
+      } catch (err) {
+        console.warn(
+          `[jobs] ${id} dossier export failed:`,
+          err instanceof Error ? err.message : err
+        );
+      }
+      updateJob(id, { status: "completed", outputJson: JSON.stringify(dossier) });
+      await handlers?.onCompleted(id, "dossier", dossier);
+      return;
+    }
+
     // type === "create": resolve the research brief that grounds this copy.
     // Priority: explicit link → parent job's brief (regenerate) → auto-research.
-    const input = job.inputJson ? JSON.parse(job.inputJson) : {};
-    const findBrief = (jobId: string): ResearchBrief | undefined => {
-      const row = db
-        .select()
-        .from(researchBriefs)
-        .where(eq(researchBriefs.jobId, jobId))
-        .get();
-      return row ? (JSON.parse(row.briefJson) as ResearchBrief) : undefined;
-    };
 
     let research: ResearchBrief | undefined;
     let source: "linked" | "auto" | "none" = "none";
@@ -170,7 +225,7 @@ export async function runJob(id: string): Promise<void> {
 /** Queue and immediately run a job; returns the job id. */
 export async function enqueue(
   tenantSlug: string,
-  type: "research" | "create",
+  type: JobType,
   prompt: string,
   input?: Record<string, unknown>
 ): Promise<string> {

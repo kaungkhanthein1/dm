@@ -1,0 +1,165 @@
+import { z } from "zod";
+import { chatJson, type ChatMessage } from "../llm/client.js";
+import type { ResearchBrief } from "../research/pipeline.js";
+import type { Tenant } from "../tenants/loader.js";
+
+/**
+ * Dossier builder — turns a *gated* research brief into a presentation-ready
+ * dossier (Phase 3 of the factory vision).
+ *
+ * Split of trust:
+ *  - findings + references come from the brief (already verified against
+ *    fetched pages) and are copied in code — the LLM never re-creates them;
+ *  - the LLM writes the narrative (summary, talking points, notes, samples)
+ *    strictly in the requested language, and may not introduce any URL that
+ *    isn't in the brief's verified set.
+ */
+
+export const dossierSchema = z.object({
+  /** Narrative language (amendment 5): en | my. */
+  language: z.enum(["en", "my"]),
+  topic: z.string().min(1),
+  /** One-screen summary — the presenter's first read. */
+  summary: z.string().min(1),
+  /** Claim + evidence + confidence + single-source label (from the brief). */
+  findings: z.array(
+    z.object({
+      claim: z.string(),
+      evidence: z.array(z.object({ url: z.string(), excerpt: z.string() })),
+      confidence: z.enum(["high", "medium", "low"]),
+      singleSource: z.boolean(),
+    })
+  ),
+  /** Ranked references with one-line why-trusted (from the brief). */
+  references: z.array(
+    z.object({
+      rank: z.number(),
+      url: z.string(),
+      title: z.string(),
+      domain: z.string(),
+      tier: z.string(),
+      authorityScore: z.number(),
+      why: z.string(),
+    })
+  ),
+  talkingPoints: z.array(z.string()).min(1),
+  /** Caveats, open questions, what NOT to claim. */
+  notes: z.string(),
+  samples: z.object({
+    kind: z.enum(["company", "channel"]),
+    items: z.array(z.object({ title: z.string(), body: z.string() })),
+  }),
+});
+
+export type Dossier = z.infer<typeof dossierSchema>;
+
+export interface DossierInput {
+  topic: string;
+  brief: ResearchBrief;
+  tenant: Tenant;
+  language: "en" | "my";
+}
+
+const URL_RE = /https?:\/\/[^\s<>"')\]]+/g;
+
+/**
+ * Narrative fields may only link to URLs the brief already verified —
+ * same honesty gate as research (invention fails the job).
+ */
+export function assertNoInventedUrls(dossier: Dossier, allowed: Set<string>): void {
+  const narrative = [
+    dossier.summary,
+    dossier.notes,
+    ...dossier.talkingPoints,
+    ...dossier.samples.items.flatMap((s) => [s.title, s.body]),
+  ].join("\n");
+  for (const match of narrative.match(URL_RE) ?? []) {
+    const url = match.replace(/[.,;:!?]+$/, "");
+    if (!allowed.has(url)) {
+      throw new Error(
+        `Dossier invented a source: ${url} is not in the verified brief`
+      );
+    }
+  }
+}
+
+export function verifiedUrlsOf(brief: ResearchBrief): Set<string> {
+  return new Set([
+    ...brief.sources.map((s) => s.url),
+    ...brief.findings.flatMap((f) => f.evidence.map((e) => e.url)),
+    ...brief.references.map((r) => r.url),
+  ]);
+}
+
+const LANG_NAME = { en: "English", my: "Burmese (Myanmar)" } as const;
+
+export async function runDossier(input: DossierInput): Promise<Dossier> {
+  const { brief, tenant, language, topic } = input;
+  const kind = tenant.kind; // company → posts/outreach · channel → episode/script
+
+  const messages: ChatMessage[] = [
+    {
+      role: "system",
+      content: `You assemble a presentation dossier for "${tenant.brand.name}" from an already-verified research brief.
+Rules:
+- Write ALL narrative sections in ${LANG_NAME[language]}. Citations (urls, quoted excerpts) keep their original language.
+- Use ONLY the brief's findings and references below — never add a url, quote, number or claim that is not in the brief.
+- Samples are ${kind === "channel" ? "for an audiobook channel: an episode outline and a Burmese script opening" : "for a company: a social post and an outreach opener"}.
+- Notes = caveats and open questions a presenter must know (single-source claims, freshness gaps).
+
+Research brief:
+${JSON.stringify(
+        {
+          topic: brief.topic,
+          objective: brief.objective,
+          findings: brief.findings,
+          references: brief.references,
+          painPoints: brief.painPoints.slice(0, 6),
+          trendingAngles: brief.trendingAngles.slice(0, 5),
+        },
+        null,
+        2
+      )}`,
+    },
+    {
+      role: "user",
+      content: `DOSSIER REQUEST
+Language: ${language}
+Topic: ${topic}
+
+Return a JSON object with EXACTLY this shape:
+{
+  "summary": string,                            // one screen, 6-10 sentences, in ${LANG_NAME[language]}
+  "talkingPoints": string[],                    // 5-8 presentation-ready points
+  "notes": string,                              // caveats + open questions
+  "samples": { "items": [{ "title": string, "body": string }] }  // 2-3 ready-to-use samples for a ${kind} workspace
+}`,
+    },
+  ];
+
+  const raw = await chatJson(messages, { temperature: 0.5, maxTokens: 3072 });
+  const rawSamples = (raw as { samples?: unknown }).samples;
+  const items = Array.isArray(rawSamples)
+    ? rawSamples
+    : Array.isArray((rawSamples as { items?: unknown })?.items)
+      ? ((rawSamples as { items: unknown[] }).items as Array<{ title: string; body: string }>)
+      : [];
+  const parsed = dossierSchema.safeParse({
+    ...(raw as Record<string, unknown>),
+    language,
+    topic,
+    findings: brief.findings,
+    references: brief.references,
+    samples: { kind, items },
+  });
+  if (!parsed.success) {
+    throw new Error(
+      `Dossier output failed validation: ${parsed.error.issues
+        .map((i) => `${i.path.join(".")}: ${i.message}`)
+        .join("; ")}`
+    );
+  }
+
+  assertNoInventedUrls(parsed.data, verifiedUrlsOf(brief));
+  return parsed.data;
+}

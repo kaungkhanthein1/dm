@@ -1,5 +1,6 @@
 import type { ResearchBrief } from "../research/pipeline.js";
 import type { ContentPackage, ChannelVariant } from "../content/copywriter.js";
+import type { Dossier } from "../dossier/pipeline.js";
 import type { SeoCheck, SeoReport } from "../content/seo.js";
 import type { AeoReport } from "../content/aeo.js";
 import type { GeoReport } from "../content/geo.js";
@@ -31,8 +32,41 @@ function reportLine(name: string, r: { score: number; maxScore: number }): strin
   return `${name}: ${r.score}/${r.maxScore}`;
 }
 
-export function formatResearch(brief: ResearchBrief, jobId: string): string {
+export function formatDossier(d: Dossier, jobId: string): string {
   const lines: string[] = [];
+  lines.push(
+    `📑 DOSSIER  ·  job ${jobId}  ·  ${d.language === "my" ? "Burmese (my)" : "English (en)"}`
+  );
+  lines.push(`📌 ${d.topic}`);
+  lines.push("");
+  lines.push(d.summary);
+  lines.push("");
+  lines.push(`🔎 KEY FINDINGS (${d.findings.length})`);
+  if (!d.findings.length) lines.push("  (none verified — nothing to claim)");
+  d.findings.forEach((f, i) => {
+    const tag = f.confidence + (f.singleSource ? " · ⚠ single source" : "");
+    lines.push(`${i + 1}. ${f.claim}  _(${tag})_`);
+    for (const e of f.evidence) lines.push(`   “${e.excerpt.slice(0, 120)}” — ${e.url}`);
+  });
+  lines.push("");
+  lines.push(`📚 TOP REFERENCES (${d.references.length})`);
+  d.references.slice(0, 8).forEach((r) =>
+    lines.push(`${r.rank}. ${r.domain} · ${r.authorityScore}/100 · ${r.why}\n   ${r.url}`)
+  );
+  lines.push("");
+  lines.push(`🎤 TALKING POINTS`);
+  d.talkingPoints.forEach((t, i) => lines.push(`${i + 1}. ${t}`));
+  lines.push("");
+  lines.push(`✍️ SAMPLES (${d.samples.kind})`);
+  for (const s of d.samples.items) lines.push(`• ${s.title}`);
+  lines.push("");
+  lines.push(`⚠️ NOTES\n${d.notes || "—"}`);
+  lines.push("");
+  lines.push("PDF + Markdown saved with the job's outputs.");
+  return lines.join("\n");
+}
+
+export function formatResearch(brief: ResearchBrief, jobId: string): string {  const lines: string[] = [];
   lines.push(`🔬 RESEARCH BRIEF  ·  job ${jobId}`);
   lines.push(`📌 ${brief.topic}`);
   lines.push("");
