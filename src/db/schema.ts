@@ -14,7 +14,7 @@ export const jobStatus = [
 ] as const;
 export type JobStatus = (typeof jobStatus)[number];
 
-export const jobType = ["research", "create", "dossier"] as const;
+export const jobType = ["research", "create", "dossier", "scout", "episode"] as const;
 export type JobType = (typeof jobType)[number];
 
 /** Tier A: scheduled intelligence runs (competitor watch, ranks, digest). */
@@ -102,12 +102,16 @@ export const sourceRegistry = sqliteTable(
   (t) => ({ pk: primaryKey({ columns: [t.tenantSlug, t.domain] }) })
 );
 
-/** Phase 3: presentation-ready dossiers built from a gated research brief. */
+/** Phase 3/4: dossiers, book scouts and episode plans share one store. */
 export const dossiers = sqliteTable("dossiers", {
   id: text("id").primaryKey(),
   jobId: text("job_id")
     .notNull()
     .references(() => jobs.id),
+  /** What this row is: presentation dossier | book scout | episode plan. */
+  kind: text("kind", { enum: ["dossier", "scout", "episode"] })
+    .notNull()
+    .default("dossier"),
   topic: text("topic").notNull(),
   /** Narrative language (en | my); citations keep their original language. */
   language: text("language", { enum: ["en", "my"] }).notNull(),
@@ -115,7 +119,8 @@ export const dossiers = sqliteTable("dossiers", {
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
 });
 
-export type Tenant = typeof tenants.$inferSelect;export type Job = typeof jobs.$inferSelect;
+export type Tenant = typeof tenants.$inferSelect;
+export type Job = typeof jobs.$inferSelect;
 export type Approval = typeof approvals.$inferSelect;
 export type ResearchBriefRow = typeof researchBriefs.$inferSelect;
 export type Publication = typeof publications.$inferSelect;

@@ -270,6 +270,120 @@ const DOSSIER_INVENT_JSON = {
   summary: "Full details at https://evil.example.org/leak for anyone interested.",
 };
 
+// ── Phase 4: book scout fixtures (three rights cases) ─────────────────
+const TODAY = new Date().toISOString().slice(0, 10);
+
+const makeScoutJson = (origin: string): Record<string, unknown> => {
+  const otherHost = origin.replace("127.0.0.1", "localhost"); // second domain
+  return {
+    books: [
+      {
+        // Score 8.2 → rank 1, but IN COPYRIGHT → commentary only.
+        title: "Modern Shadows",
+        author: "A. Tan",
+        summary: "Contemporary novel from 2011.",
+        whyFit: "Great story, but modern rights are unclear.",
+        scores: { storyStrength: 10, burmeseFit: 5, existingBurmeseEdition: 9 },
+        rights: {
+          status: "in_copyright",
+          jurisdiction: "US",
+          authorDeathYear: null,
+          textProvenance: { kind: "original", detail: "" },
+          translationStatus: "unknown",
+          sourceUrl: `${otherHost}/page-b`,
+          verifiedAt: TODAY,
+        },
+        source: {
+          title: "Cafe ordering systems compared",
+          url: `${otherHost}/page-b`,
+        },
+      },
+      {
+        // Score 7.8 → rank 2, PD ORIGINAL → full reading allowed.
+        title: "The River Boat",
+        author: "K. Maung",
+        summary: "A boatman's journey down the Irrawaddy, first printed 1952.",
+        whyFit: "Strong arc, natural spoken Burmese, public-domain original.",
+        scores: { storyStrength: 9, burmeseFit: 8, existingBurmeseEdition: 6 },
+        rights: {
+          status: "public_domain",
+          jurisdiction: "MM",
+          authorDeathYear: 1968,
+          textProvenance: { kind: "original", detail: "first printing 1952" },
+          translationStatus: "unknown",
+          sourceUrl: `${origin}/page-a`,
+          verifiedAt: TODAY,
+        },
+        source: { title: "Custom POS cost for cafes", url: `${origin}/page-a` },
+      },
+      {
+        // Score 6.3 → rank 3, verification from 2019 → aged to unknown.
+        title: "Old Tales",
+        author: "U. Ba",
+        summary: "Folk tales collection with a 1960s Burmese translation.",
+        whyFit: "Fits the taste, but the rights verification is years old.",
+        scores: { storyStrength: 6, burmeseFit: 9, existingBurmeseEdition: 4 },
+        rights: {
+          status: "public_domain",
+          jurisdiction: "MM",
+          authorDeathYear: 1973,
+          textProvenance: { kind: "translation", detail: "1960s Burmese translation" },
+          translationStatus: "unknown",
+          sourceUrl: `${origin}/page-a`,
+          verifiedAt: "2019-01-01",
+        },
+        source: { title: "Custom POS cost for cafes", url: `${origin}/page-a` },
+      },
+    ],
+  };
+};
+
+// A scout that cites a page nobody fetched — must fail, not render.
+const makeScoutInventJson = (origin: string): Record<string, unknown> => ({
+  books: [
+    {
+      title: "Totally Real Book",
+      author: "N. Body",
+      summary: "Exists, honestly.",
+      whyFit: "n/a",
+      scores: { storyStrength: 8, burmeseFit: 8, existingBurmeseEdition: 8 },
+      rights: {
+        status: "public_domain",
+        jurisdiction: "MM",
+        authorDeathYear: 1950,
+        textProvenance: { kind: "original", detail: "" },
+        translationStatus: "unknown",
+        sourceUrl: "https://invented.example.org/never-fetched",
+        verifiedAt: TODAY,
+      },
+      source: { title: "Fake", url: "https://invented.example.org/never-fetched" },
+    },
+  ],
+});
+
+// ── Phase 4: episode plan (model overclaims twice) ────────────────────
+const EPISODE_JSON = {
+  mode: "full-reading", // the model claims full reading — code must force the rights mode
+  episodes: [
+    { n: 1, title: "စတင်မိတ်ဆက်ခြင်း", summary: "ဇာတ်လမ်းအကြောင်းအကျဉ်းချုပ်", minutes: 10, verbatim: false },
+    { n: 2, title: "စာပိုဒ်ဖတ်ခြင်း", summary: "reads the book word for word", minutes: 15, verbatim: true },
+    { n: 3, title: "နောက်ဆုံးဆွေးနွေးခြင်း", summary: "အဆုံးသတ်ချိန်", minutes: 8, verbatim: false },
+  ],
+  scriptOpening:
+    "မင်္ဂလာပါခင်ဗျာ၊ ဒီအသံဖြင့်ဖတ်ခြင်းအစီအစဉ်ကို ကြိုဆိုပါတယ်။ ဒီဇာတ်လမ်းကို သင့်အား အသံဖြင့် တစ်ပိုဒ်ချင်း ဖတ်ပြပါမယ်။",
+  needsNarratorReview: false, // the model claims it's final — code must force true
+  titles: { my: "မြစ်လှေသား", en: "The River Boat" },
+  description: {
+    my: "မြန်မာနားဆင်သူများအတွက် အသံဖြင့်ဖတ်ခြင်းအစီအစဉ်။",
+    en: "Audiobook series for Burmese listeners.",
+  },
+  keywords: {
+    my: ["မြန်မာစာအုပ်", "အသံဖြင့်ဖတ်ခြင်း", "ပုံပြင်"],
+    en: ["burmese audiobook", "public domain", "story"],
+  },
+  notes: "draft for the narrator",
+};
+
 const server = createServer((req, res) => {
   const path = (req.url ?? "/").split("?")[0]!;
   // Web endpoints for the research fetch stage.
@@ -334,6 +448,15 @@ const server = createServer((req, res) => {
       reply(
         JSON.stringify(user.includes("Language: my") ? DOSSIER_JSON_MY : DOSSIER_JSON_EN)
       );
+    } else if (user.includes("BOOK SCOUT REQUEST") && user.includes("SCOUT INVENT")) {
+      calls.push("scout-invent");
+      reply(JSON.stringify(makeScoutInventJson(`http://127.0.0.1:${port}`)));
+    } else if (user.includes("BOOK SCOUT REQUEST")) {
+      calls.push("scout");
+      reply(JSON.stringify(makeScoutJson(`http://127.0.0.1:${port}`)));
+    } else if (user.includes("EPISODE REQUEST")) {
+      calls.push("episode");
+      reply(JSON.stringify(EPISODE_JSON));
     } else if (user.includes("REPAIR REQUEST")) {
       calls.push("repair");
       reply(JSON.stringify(REPAIRED_JSON));
@@ -537,6 +660,202 @@ try {
     `en company + my channel · ${dEn.findings.length} findings carried · ${dEn.samples.items.length}/${dMy.samples.items.length} samples · invention gate holds`
   );
 
+  // ── Phase 4: rights gate → book scout → episode plan ────────────────
+  const rights = await import("../src/channel/rights.js");
+  const scout = await import("../src/channel/scout.js");
+  const episodeMod = await import("../src/channel/episode.js");
+  const ch = chTenant.channel!;
+  const today = new Date().toISOString().slice(0, 10);
+  const mkRights = (over: Record<string, unknown>) => rights.bookRightsSchema.parse(over);
+
+  // Rights gate units (amendment 2 — all decided in code).
+  const pdOriginal = rights.readingDecision(
+    mkRights({
+      status: "public_domain",
+      jurisdiction: "MM",
+      authorDeathYear: 1968,
+      textProvenance: { kind: "original", detail: "" },
+      sourceUrl: "https://x.example/a",
+      verifiedAt: today,
+    }),
+    ch
+  );
+  assert.equal(pdOriginal.allowed, true, "PD original → full reading");
+  assert.equal(pdOriginal.mode, "full-reading");
+
+  const pdUnknownTranslation = rights.readingDecision(
+    mkRights({
+      status: "public_domain",
+      jurisdiction: "MM",
+      authorDeathYear: 1968,
+      textProvenance: { kind: "translation", detail: "1960s translation" },
+      translationStatus: "unknown",
+      sourceUrl: "https://x.example/a",
+      verifiedAt: today,
+    }),
+    ch
+  );
+  assert.equal(
+    pdUnknownTranslation.allowed,
+    false,
+    "PD original + unknown translation → NO full-reading plan"
+  );
+  assert.ok(
+    pdUnknownTranslation.reason.includes("translation"),
+    pdUnknownTranslation.reason
+  );
+
+  const pdKnownTranslation = rights.readingDecision(
+    mkRights({
+      status: "public_domain",
+      jurisdiction: "MM",
+      authorDeathYear: 1968,
+      textProvenance: { kind: "translation", detail: "PD translation" },
+      translationStatus: "public_domain",
+      sourceUrl: "https://x.example/a",
+      verifiedAt: today,
+    }),
+    ch
+  );
+  assert.equal(pdKnownTranslation.allowed, true, "PD work + PD translation → full reading");
+
+  const staleRights = rights.readingDecision(
+    mkRights({
+      status: "public_domain",
+      jurisdiction: "MM",
+      authorDeathYear: 1973,
+      textProvenance: { kind: "original", detail: "" },
+      sourceUrl: "https://x.example/a",
+      verifiedAt: "2019-01-01",
+    }),
+    ch
+  );
+  assert.equal(staleRights.status, "unknown", "verification ages back to unknown");
+  assert.equal(staleRights.allowed, false, "stale → commentary only");
+
+  const noDate = rights.readingDecision(
+    mkRights({ status: "public_domain", textProvenance: { kind: "original", detail: "" } }),
+    ch
+  );
+  assert.equal(noDate.status, "unknown", "no verifiedAt → unknown (conservative)");
+
+  const requiredFields = [
+    "status",
+    "jurisdiction",
+    "authorDeathYear",
+    "textProvenance",
+    "sourceUrl",
+    "verifiedAt",
+  ];
+  for (const f of requiredFields) {
+    assert.ok(f in mkRights({}), `rights.${f} is always present after parse`);
+  }
+  ok(
+    "rights gate",
+    `PD original ✓ · PD+unknown translation ✗ · stale → unknown · ${requiredFields.length} required fields`
+  );
+
+  // Scout: offline ships nothing; online ranks by code-computed score.
+  const offlineScout = await scout.runScout("public-domain books", chTenant);
+  assert.equal(offlineScout.books.length, 0, "offline scout ships zero books");
+
+  const report = await scout.runScout(
+    "public-domain books for Burmese narration",
+    chTenant,
+    researchDeps
+  );
+  assert.equal(report.books.length, 3, "three fixture books ranked");
+  assert.deepEqual(
+    report.books.map((b) => b.rank),
+    [1, 2, 3],
+    "ranks are 1-based and ordered"
+  );
+  assert.equal(report.language, "my", "channel scout reports its language");
+  assert.equal(report.books[0]!.title, "Modern Shadows", "rank 1 = highest composite");
+  assert.equal(report.books[0]!.compositeScore, 8.2, "composite computed in code");
+  assert.equal(report.books[1]!.compositeScore, 7.8);
+  assert.equal(report.books[2]!.compositeScore, 6.3);
+  assert.equal(report.books[1]!.reading.mode, "full-reading", "PD original eligible");
+  assert.equal(
+    report.books[0]!.reading.mode,
+    "commentary-only",
+    "in-copyright book gated despite top score"
+  );
+  assert.equal(report.books[2]!.reading.status, "unknown", "stale verification aged");
+  assert.equal(report.books[2]!.reading.mode, "commentary-only");
+  assert.equal(
+    scout.compositeScore({ storyStrength: 10, burmeseFit: 10, existingBurmeseEdition: 10 }),
+    10,
+    "weights sum to 1"
+  );
+  assert.equal(
+    scout.SCOUT_WEIGHTS.storyStrength +
+      scout.SCOUT_WEIGHTS.burmeseFit +
+      scout.SCOUT_WEIGHTS.existingBurmeseEdition,
+    1,
+    "fixed weights sum to 1 — the composite is a pure function of the scores"
+  );
+
+  await assert.rejects(
+    () => scout.runScout("SCOUT INVENT books", chTenant, researchDeps),
+    /invented a source/,
+    "a scout source outside the verified set must fail the job"
+  );
+  ok(
+    "book scout",
+    `${report.books.length} books · ranks ${report.books.map((b) => b.compositeScore).join("/")} · 1 full-reading eligible · invention gate holds`
+  );
+
+  // Episode: rights mode forced over the model's claims.
+  const inCopyrightBook = report.books.find((b) => b.title === "Modern Shadows")!;
+  const pdBook = report.books.find((b) => b.title === "The River Boat")!;
+  const staleBook = report.books.find((b) => b.title === "Old Tales")!;
+
+  const planC = await episodeMod.runEpisode({ book: inCopyrightBook, tenant: chTenant });
+  assert.equal(planC.mode, "commentary-only", "code forces the rights mode");
+  assert.equal(planC.episodes.length, 2, "verbatim episode stripped without rights");
+  assert.ok(
+    planC.episodes.every((e) => !e.verbatim),
+    "no verbatim episode survives the gate"
+  );
+  assert.equal(
+    planC.needsNarratorReview,
+    true,
+    "model said false — code forces 'needs the narrator's review'"
+  );
+  assert.ok(
+    planC.notes.includes("in copyright"),
+    `rights reason surfaces in notes: ${planC.notes}`
+  );
+  assert.ok(/[\u1000-\u109F]/.test(planC.scriptOpening), "script opening is Burmese");
+  assert.ok(
+    planC.titles.my && planC.titles.en && planC.keywords.my.length > 0 && planC.keywords.en.length > 0,
+    "bilingual titles + keywords"
+  );
+
+  const planPd = await episodeMod.runEpisode({ book: pdBook, tenant: chTenant });
+  assert.equal(planPd.mode, "full-reading", "verified PD original may be read in full");
+  assert.equal(planPd.episodes.length, 3, "full-reading keeps all episodes");
+  assert.equal(planPd.episodes.filter((e) => e.verbatim).length, 1);
+
+  const planStale = await episodeMod.runEpisode({ book: staleBook, tenant: chTenant });
+  assert.equal(planStale.mode, "commentary-only", "stale rights → commentary only");
+
+  // Narrative URL gate: anything but the book's own verified source fails.
+  assert.throws(
+    () =>
+      episodeMod.assertNoInventedUrls(
+        { ...planPd, notes: "see https://evil.example.org/x" },
+        new Set([pdBook.source.url])
+      ),
+    /invented a source/,
+    "episode narrative invention rejected"
+  );
+  ok(
+    "episode plan",
+    `in-copyright: ${planC.episodes.length} eps (verbatim stripped) · PD: full-reading ${planPd.episodes.length} eps · stale: ${planStale.mode} · narrator review forced`
+  );
+
   // ── Content pipeline: draft → repair → editor ────────────────────────
   calls.length = 0;
   const pkg = await runCreate("LinkedIn post about POS for cafes", tenant, brief);
@@ -659,6 +978,62 @@ try {
   assert.ok(existsSync(mdPath), "Markdown export written");
   assert.ok(existsSync(pdfPath), "PDF export written");
 
+  // Scout job (channel workspace): offline → honest empty report.
+  const sJob = runner.createJob(
+    "audiobooks",
+    "scout",
+    "public-domain books for Burmese narration"
+  );
+  await runner.runJob(sJob);
+  assert.equal(runner.getJob(sJob)?.status, "completed", "scout job completes");
+  const sOut = JSON.parse(runner.getJob(sJob)?.outputJson ?? "{}");
+  assert.equal(sOut.books.length, 0, "offline scout ships no books (never invent)");
+
+  // Episode job with a directly-passed book (Library/dashboard entry point).
+  const fixtureBook = {
+    rank: 1,
+    title: "The River Boat",
+    author: "K. Maung",
+    summary: "A boatman's journey down the Irrawaddy.",
+    whyFit: "Strong arc, PD original.",
+    scores: { storyStrength: 9, burmeseFit: 8, existingBurmeseEdition: 6 },
+    compositeScore: 7.8,
+    rights: {
+      status: "public_domain",
+      jurisdiction: "MM",
+      authorDeathYear: 1968,
+      textProvenance: { kind: "original", detail: "first printing 1952" },
+      translationStatus: "unknown",
+      sourceUrl: "https://example.com/river",
+      verifiedAt: new Date().toISOString().slice(0, 10),
+    },
+    reading: {
+      mode: "full-reading",
+      allowed: true,
+      reason: "public-domain original text (verified)",
+      status: "public_domain",
+      jurisdiction: "MM",
+      authorDeathYear: 1968,
+    },
+    source: { title: "Fixture source", url: "https://example.com/river" },
+  };
+  const eJob = runner.createJob("audiobooks", "episode", "episode plan", {
+    book: fixtureBook,
+  });
+  await runner.runJob(eJob);
+  assert.equal(runner.getJob(eJob)?.status, "completed", "episode job completes");
+  const eOut = JSON.parse(runner.getJob(eJob)?.outputJson ?? "{}");
+  assert.equal(eOut.mode, "full-reading", "episode plan persisted");
+  assert.equal(eOut.needsNarratorReview, true);
+  assert.ok(
+    existsSync(resolve("output", "audiobooks", eJob, "cover.png")),
+    "cover.png rendered"
+  );
+  assert.ok(
+    existsSync(resolve("output", "audiobooks", eJob, "thumb.png")),
+    "thumb.png rendered"
+  );
+
   // Failure path: unknown tenant → failed status + handler notified
   const fJob = runner.createJob("co-define", "research", "x");
   // force failure: job points at a tenant registered in DB but with no folder
@@ -676,14 +1051,25 @@ try {
 
   const dRow = db.select().from(dossiers).all().find((r) => r.jobId === dJob);
   assert.ok(dRow && dRow.language === "en", "dossier row persisted with language");
+  assert.equal(dRow.kind, "dossier", "dossier row keeps kind=dossier");
   assert.equal(JSON.parse(dRow.payloadJson).topic, "custom POS for cafes");
 
-  assert.equal(events.length, 4);
+  const sRow = db.select().from(dossiers).all().find((r) => r.jobId === sJob);
+  assert.ok(sRow && sRow.kind === "scout" && sRow.language === "my", "scout row kind/language");
+  const eRow = db.select().from(dossiers).all().find((r) => r.jobId === eJob);
+  assert.ok(eRow && eRow.kind === "episode", "episode row kind");
+
+  assert.equal(events.length, 6);
   assert.ok(events[0]?.startsWith(`completed:research:${rJob}`), events[0]);
   assert.ok(events[1]?.startsWith(`completed:create:${cJob}`), events[1]);
   assert.ok(events[2]?.startsWith(`completed:dossier:${dJob}`), events[2]);
-  assert.ok(events[3]?.startsWith(`failed:${fJob}`), events[3]);
-  ok("job state machine", `queued→completed / awaiting_approval / dossier completed / failed, ${events.length} handler events`);
+  assert.ok(events[3]?.startsWith(`completed:scout:${sJob}`), events[3]);
+  assert.ok(events[4]?.startsWith(`completed:episode:${eJob}`), events[4]);
+  assert.ok(events[5]?.startsWith(`failed:${fJob}`), events[5]);
+  ok(
+    "job state machine",
+    `research/create/dossier/scout/episode completed + failed, ${events.length} handler events`
+  );
 
   console.log("\n" + results.join("\n"));
   console.log("\n🧪 PIPELINE TEST PASSED — LLM client, quality loop, scorers and job runner all wired.");

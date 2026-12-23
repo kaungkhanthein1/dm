@@ -1,6 +1,8 @@
 import type { ResearchBrief } from "../research/pipeline.js";
 import type { ContentPackage, ChannelVariant } from "../content/copywriter.js";
 import type { Dossier } from "../dossier/pipeline.js";
+import type { ScoutReport } from "../channel/scout.js";
+import type { EpisodePlan } from "../channel/episode.js";
 import type { SeoCheck, SeoReport } from "../content/seo.js";
 import type { AeoReport } from "../content/aeo.js";
 import type { GeoReport } from "../content/geo.js";
@@ -30,6 +32,65 @@ function failedChecks(checks: SeoCheck[]): string {
 
 function reportLine(name: string, r: { score: number; maxScore: number }): string {
   return `${name}: ${r.score}/${r.maxScore}`;
+}
+
+export function formatScout(report: ScoutReport, jobId: string): string {
+  const lines: string[] = [];
+  lines.push(
+    `🔍 BOOK SCOUT  ·  job ${jobId}  ·  ${report.language === "my" ? "Burmese (my)" : "English (en)"}`
+  );
+  lines.push(`📌 ${report.topic}`);
+  lines.push("");
+  if (!report.books.length) {
+    lines.push(
+      "No verified sources were read, so no books are shipped — never pad, never invent."
+    );
+    return lines.join("\n");
+  }
+  for (const b of report.books) {
+    const rights = `${b.rights.status} · ${b.rights.jurisdiction} · ${b.rights.textProvenance.kind}`;
+    lines.push(
+      `${b.rank}. ${b.title} — ${b.author}  _(${b.compositeScore}/10)_`
+    );
+    lines.push(`   story ${b.scores.storyStrength} · fit ${b.scores.burmeseFit} · edition ${b.scores.existingBurmeseEdition}`);
+    lines.push(
+      `   📜 ${rights} → ${b.reading.mode === "full-reading" ? "✅ full reading" : "⚠️ commentary only"}`
+    );
+    lines.push(`   ${b.reading.reason}`);
+    lines.push(`   🔗 ${b.source.url}`);
+    lines.push("");
+  }
+  return lines.join("\n").trimEnd();
+}
+
+export function formatEpisode(plan: EpisodePlan, jobId: string): string {
+  const lines: string[] = [];
+  lines.push(
+    `🎧 EPISODE PLAN  ·  job ${jobId}  ·  ${plan.language === "my" ? "Burmese (my)" : "English (en)"}`
+  );
+  lines.push(`📌 ${plan.book.title} — ${plan.book.author}`);
+  lines.push(
+    `Mode: ${plan.mode === "full-reading" ? "✅ full reading" : "⚠️ commentary only"}`
+  );
+  lines.push("");
+  lines.push(`📺 EPISODES (${plan.episodes.length})`);
+  for (const e of plan.episodes) {
+    lines.push(
+      `${e.n}. ${e.title} (${e.minutes} min)${e.verbatim ? " · verbatim" : ""} — ${e.summary}`
+    );
+  }
+  lines.push("");
+  lines.push("🗣 SCRIPT OPENING (draft — needs the narrator's review)");
+  lines.push(plan.scriptOpening || "—");
+  lines.push("");
+  lines.push(`标题 my: ${plan.titles.my}`);
+  lines.push(`Title en: ${plan.titles.en}`);
+  lines.push(`_keywords: ${plan.keywords.my.join(", ")} / ${plan.keywords.en.join(", ")}`);
+  lines.push("");
+  lines.push(`📝 NOTES\n${plan.notes || "—"}`);
+  lines.push("");
+  lines.push("Cover + thumbnail saved with the job's outputs.");
+  return lines.join("\n");
 }
 
 export function formatDossier(d: Dossier, jobId: string): string {

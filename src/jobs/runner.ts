@@ -7,8 +7,11 @@ import { runResearch, type ResearchBrief } from "../research/pipeline.js";
 import { runCreate, type ContentPackage } from "../content/copywriter.js";
 import { runDossier, type Dossier } from "../dossier/pipeline.js";
 import { exportDossier } from "../dossier/export.js";
+import { runScout, type ScoutReport, type ScoutBook } from "../channel/scout.js";
+import { runEpisode, type EpisodePlan } from "../channel/episode.js";
+import { renderCover } from "../channel/cover.js";
 
-export type JobOutput = ResearchBrief | ContentPackage | Dossier;
+export type JobOutput = ResearchBrief | ContentPackage | Dossier | ScoutReport | EpisodePlan;
 
 export interface JobHandlers {
   /** Called when a job finishes (status + output already persisted). */
@@ -151,6 +154,7 @@ export async function runJob(id: string): Promise<void> {
         .values({
           id: randomUUID().slice(0, 8),
           jobId: job.id,
+          kind: "dossier",
           topic: dossier.topic,
           language: dossier.language,
           payloadJson: JSON.stringify(dossier, null, 2),
@@ -168,6 +172,88 @@ export async function runJob(id: string): Promise<void> {
       }
       updateJob(id, { status: "completed", outputJson: JSON.stringify(dossier) });
       await handlers?.onCompleted(id, "dossier", dossier);
+      return;
+    }
+
+    // type === "scout": rank candidate books with the rights gate applied.
+    if (job.type === "scout") {
+      const report = await runScout(job.prompt, tenant);
+      db.insert(dossiers)
+        .values({
+          id: randomUUID().slice(0, 8),
+          jobId: job.id,
+          kind: "scout",
+          topic: report.topic,
+          language: report.language,
+          payloadJson: JSON.stringify(report, null, 2),
+          createdAt: new Date(),
+        })
+        .run();
+      updateJob(id, { status: "completed", outputJson: JSON.stringify(report) });
+      await handlers?.onCompleted(id, "scout", report);
+      return;
+    }
+
+    // type === "episode": plan episodes for a scouted book (or a book
+    // passed directly), gate on rights, render cover + thumbnail.
+    if (job.type === "episode") {
+      let book: ScoutBook | undefined;
+      if (input.scoutJobId) {
+        const row = db
+          .select()
+          .from(dossiers)
+          .where(eq(dossiers.jobId, String(input.scoutJobId)))
+          .get();
+        if (row?.kind !== "scout") {
+          throw new Error(
+            `No scout report for job ${input.scoutJobId} — run /scout first`
+          );
+        }
+        const report = JSON.parse(row.payloadJson) as ScoutReport;
+        const rank =
+          typeof input.rank === "number" && Number.isInteger(input.rank)
+            ? input.rank
+            : 1;
+        book = report.books.find((b) => b.rank === rank) ?? report.books[0];
+        if (!book) throw new Error("Scout report has no books to plan from");
+      } else if (input.book && typeof input.book === "object") {
+        // Direct book (Library / dashboard entry point) — same shape the
+        // scout produces, so the rights gate reads it identically.
+        book = input.book as ScoutBook;
+        if (!book.title || !book.author || !book.rights || !book.source) {
+          throw new Error("Direct episode input needs title, author, rights and source");
+        }
+      } else {
+        throw new Error("Episode needs a scout job id or a book (/episode <scoutJobId> [#n])");
+      }
+
+      const language: "en" | "my" =
+        input.language === "my" || input.language === "en"
+          ? input.language
+          : undefined;
+      const plan = await runEpisode({ book, tenant, language });
+      db.insert(dossiers)
+        .values({
+          id: randomUUID().slice(0, 8),
+          jobId: job.id,
+          kind: "episode",
+          topic: plan.book.title,
+          language: plan.language,
+          payloadJson: JSON.stringify(plan, null, 2),
+          createdAt: new Date(),
+        })
+        .run();
+      // Cover + thumbnail through the existing render pipeline.
+      try {
+        await renderCover(tenant, job.id, plan);
+      } catch (err) {
+        console.warn(
+          `[jobs] ${id} cover render failed:`,
+          err instanceof Error ? err.message : err
+        );
+      }
+      updateJob(id, { status: "completed", outputJson: JSON.stringify(plan) });
+      await handlers?.onCompleted(id, "episode", plan);
       return;
     }
 

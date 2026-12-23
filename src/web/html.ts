@@ -109,6 +109,8 @@ function humanUptime(sec: number): string {
 function typeLabel(type: string): string {
   if (type === "research") return "Research brief";
   if (type === "dossier") return "Dossier";
+  if (type === "scout") return "Book scout";
+  if (type === "episode") return "Episode plan";
   return "Content draft";
 }
 

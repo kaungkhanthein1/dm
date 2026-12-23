@@ -20,6 +20,8 @@ import {
   splitMessage,
   formatResearch,
   formatDossier,
+  formatScout,
+  formatEpisode,
   formatContent,
   formatJsonLd,
   formatStatus,
@@ -27,6 +29,8 @@ import {
   qualityLine,
 } from "./format.js";
 import type { Dossier } from "../dossier/pipeline.js";
+import type { ScoutReport } from "../channel/scout.js";
+import type { EpisodePlan } from "../channel/episode.js";
 import { routeFreeText } from "./intent.js";
 
 /** jobId → chat that triggered it (results are delivered back there). */
@@ -38,6 +42,8 @@ const HELP = `🤖 DM Agent — commands
 
 /research <topic>      Research pain points, angles, keywords & communities
 /dossier <topic|briefId>  Build a dossier: summary, findings, references, PDF + Markdown (add --my/--en)
+/scout <topic>       Rank candidate books for a channel workspace (rights-gated)
+/episode <scoutJobId> [#n]  Episode plan + Burmese script draft + cover PNG
 /create <brief>        Generate social copy + SEO/AEO/GEO package + design PNGs
 /create <brief> --research <jobId>   Reuse a research brief's context
 /status                Recent jobs and their states
@@ -199,6 +205,21 @@ export function createBot(): Bot {
               console.error(`[telegram] job ${jobId} pdf delivery failed:`, err)
             );
         }
+      } else if (type === "scout") {
+        await deliver(chatId, formatScout(output as ScoutReport, jobId));
+      } else if (type === "episode") {
+        await deliver(chatId, formatEpisode(output as EpisodePlan, jobId));
+        const job = getJob(jobId);
+        const cover = job
+          ? resolve(jobOutputDir(job.tenantSlug, jobId), "cover.png")
+          : "";
+        if (cover && existsSync(cover)) {
+          await bot.api
+            .sendPhoto(chatId, new InputFile(cover), { caption: "cover.png" })
+            .catch((err) =>
+              console.error(`[telegram] job ${jobId} cover delivery failed:`, err)
+            );
+        }
       } else {
         await deliverContent(jobId, output as ContentPackage);
       }
@@ -315,6 +336,59 @@ export function createBot(): Bot {
       pendingChats.set(jobId, ctx.chat.id);
       await ctx.reply(
         `📑 Dossier queued · job ${jobId}\nTenant: ${activeTenant}\nLanguage: ${input.language}\nPDF + Markdown will arrive here when it's done.`
+      );
+    } catch (err) {
+      await ctx.reply(`⚠️ ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
+  // ── /scout: rank candidate books (channel workspace) ────────────────
+  bot.command("scout", async (ctx) => {
+    const arg = (ctx.match ?? "").toString().trim();
+    if (!arg) {
+      return ctx.reply(
+        "Usage: /scout <topic>\ne.g. /scout public-domain books suitable for Burmese narration"
+      );
+    }
+    try {
+      const jobId = await enqueue(activeTenant, "scout", arg);
+      pendingChats.set(jobId, ctx.chat.id);
+      await ctx.reply(
+        `🔍 Book scout queued · job ${jobId}\nTenant: ${activeTenant}\nRanked books + rights arrive here.`
+      );
+    } catch (err) {
+      await ctx.reply(`⚠️ ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
+  // ── /episode: plan episodes for a scouted book ──────────────────────
+  bot.command("episode", async (ctx) => {
+    let arg = (ctx.match ?? "").toString().trim();
+    if (!arg) {
+      return ctx.reply(
+        "Usage: /episode <scoutJobId> [#n] [--my|--en]\ne.g. /episode a1b2c3d4 #2"
+      );
+    }
+    let language: "en" | "my" | undefined;
+    const langMatch = arg.match(/\s--(en|my)$/);
+    if (langMatch) {
+      language = langMatch[1] as "en" | "my";
+      arg = arg.replace(/\s--(en|my)$/, "").trim();
+    }
+    const m = arg.match(/^([0-9a-f]{8})(?:\s+#(\d+))?$/);
+    if (!m) {
+      return ctx.reply(
+        "Expected a scout job id: /episode <scoutJobId> [#n] — run /scout first."
+      );
+    }
+    try {
+      const input: Record<string, unknown> = { scoutJobId: m[1] };
+      if (m[2]) input.rank = Number(m[2]);
+      if (language) input.language = language;
+      const jobId = await enqueue(activeTenant, "episode", "episode plan", input);
+      pendingChats.set(jobId, ctx.chat.id);
+      await ctx.reply(
+        `🎧 Episode plan queued · job ${jobId}\nScout job: ${m[1]}${m[2] ? ` · book #${m[2]}` : " · top-ranked book"}\nPlan + cover arrive here.`
       );
     } catch (err) {
       await ctx.reply(`⚠️ ${err instanceof Error ? err.message : String(err)}`);

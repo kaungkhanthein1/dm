@@ -5,12 +5,15 @@ Input: a topic or goal. Output: presentation-ready dossiers built only from
 the most reliable sources. Two workspaces: **company** (co-define) and
 **channel** (Burmese audiobook narration, Unicode-first).
 
-> **Status (Phases 1–3 implemented, full test suite green):** tenant kinds
+> **Status (Phases 1–4 implemented, full test suite green):** tenant kinds
 > + two workspaces, `sources.yaml`/`topics.yaml`/`channel.yaml`, research
 > with fetch→passages→verification gates→source registry, `dossier` job
-> type with PDF + Markdown export and `/dossier`. Remaining: Phase 4
-> (channel pipeline: scout → episode plan → Burmese script), Phase 5
-> (dashboard dossier view), Phase 6 (scheduler).
+> type with PDF + Markdown export and `/dossier`, **channel pipeline**
+> (Phase 4): `rights.ts` hard gate (amendment 2), `scout.ts` book ranking
+> with code-computed composite score, `episode.ts` Burmese script + forced
+> rights mode, covers/thumbnails via the render pipeline, `/scout` +
+> `/episode`. Remaining: Phase 5 (dashboard Library + present view),
+> Phase 6 (scheduler).
 
 ## 1. Gap audit (today → vision)
 

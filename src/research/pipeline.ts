@@ -90,7 +90,8 @@ async function pickService(topic: string, tenant: Tenant): Promise<string> {
     : (tenant.services[0]?.slug ?? "");
 }
 
-async function gatherSearchResults(
+/** Search for a topic: capped queries, deduped hits (shared with scout). */
+export async function gatherSearchResults(
   topic: string,
   tenant: Tenant
 ): Promise<SearchHit[]> {

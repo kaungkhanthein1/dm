@@ -47,7 +47,7 @@ export function distinctDomains(urls: string[]): string[] {
   return [...set];
 }
 
-function assertKnown(url: string, verified: Set<string>): void {
+export function assertKnown(url: string, verified: Set<string>): void {
   if (!verified.has(url)) {
     throw new Error(
       `Research invented a source: ${url} was never retrieved — cite only verified passages`

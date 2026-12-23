@@ -327,6 +327,39 @@ try {
     `md ${statSync(dossierExport.mdPath).size}B + pdf ${statSync(dossierExport.pdfPath).size}B in output/audiobooks/render-test/`
   );
 
+  // ── 2d. Channel cover + thumbnail (Burmese episode plan) ─────────────
+  const { renderCover } = await import("../src/channel/cover.js");
+  const { episodePlanSchema } = await import("../src/channel/episode.js");
+  const fixturePlan = episodePlanSchema.parse({
+    language: "my",
+    mode: "full-reading",
+    book: { title: "မြစ်လှေသား", author: "က.မောင်" },
+    episodes: [
+      { n: 1, title: "စတင်မိတ်ဆက်ခြင်း", summary: "အကျဉ်းချုပ်", minutes: 10, verbatim: false },
+      { n: 2, title: "စာပိုဒ်ဖတ်ခြင်း", summary: "word for word", minutes: 15, verbatim: true },
+    ],
+    scriptOpening: "မင်္ဂလာပါခင်ဗျာ။",
+    needsNarratorReview: true,
+    titles: { my: "မြစ်လှေသား", en: "The River Boat" },
+    description: { my: "ဖော်ပြချက်", en: "A description" },
+    keywords: { my: ["မြန်မာစာအုပ်"], en: ["burmese audiobook"] },
+    notes: "",
+  });
+  const coverPaths = await renderCover(chTenant, "render-test", fixturePlan);
+  assert.equal(coverPaths.length, 2, "cover + thumbnail rendered");
+  const coverPath = coverPaths.find((p) => p.endsWith("cover.png"))!;
+  const thumbPath = coverPaths.find((p) => p.endsWith("thumb.png"))!;
+  assert.deepEqual(pngSize(coverPath), { width: 1000, height: 1500 }, "cover is 1000×1500");
+  assert.deepEqual(pngSize(thumbPath), { width: 1080, height: 1080 }, "thumb is 1080×1080");
+  assert.ok(
+    statSync(coverPath).size > 10_000 && statSync(thumbPath).size > 10_000,
+    `covers non-empty (${statSync(coverPath).size}B / ${statSync(thumbPath).size}B)`
+  );
+  ok(
+    "channel cover",
+    "cover.png 1000×1500 + thumb.png 1080×1080 in output/audiobooks/render-test/ (zero network assets)"
+  );
+
   // ── 3. Chromium cleanup (success + failure path) ─────────────────────
   await new Promise((r) => setTimeout(r, 300));
   const afterSuccess = chromiumProcs();

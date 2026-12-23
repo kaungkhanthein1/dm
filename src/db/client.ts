@@ -17,7 +17,7 @@ export const db = drizzle(sqlite, { schema });
 const JOBS_DDL = `CREATE TABLE jobs (
       id             TEXT PRIMARY KEY,
       tenant_slug    TEXT NOT NULL REFERENCES tenants(slug),
-      type           TEXT NOT NULL CHECK (type IN ('research','create','dossier')),
+      type           TEXT NOT NULL CHECK (type IN ('research','create','dossier','scout','episode')),
       prompt         TEXT NOT NULL,
       status         TEXT NOT NULL CHECK (status IN
         ('queued','running','awaiting_approval','approved','published',
@@ -28,6 +28,16 @@ const JOBS_DDL = `CREATE TABLE jobs (
       error          TEXT,
       created_at     INTEGER NOT NULL,
       updated_at     INTEGER NOT NULL
+    )`;
+
+const DOSSIERS_DDL = `CREATE TABLE dossiers (
+      id           TEXT PRIMARY KEY,
+      job_id       TEXT NOT NULL REFERENCES jobs(id),
+      kind         TEXT NOT NULL DEFAULT 'dossier' CHECK (kind IN ('dossier','scout','episode')),
+      topic        TEXT NOT NULL,
+      language     TEXT NOT NULL CHECK (language IN ('en','my')),
+      payload_json TEXT NOT NULL,
+      created_at   INTEGER NOT NULL
     )`;
 
 const OTHER_DDL = `
@@ -101,14 +111,6 @@ const OTHER_DDL = `
     );
     CREATE INDEX IF NOT EXISTS idx_rank_checks_kw ON rank_checks(tenant_slug, keyword, created_at DESC);
 
-    CREATE TABLE IF NOT EXISTS dossiers (
-      id           TEXT PRIMARY KEY,
-      job_id       TEXT NOT NULL REFERENCES jobs(id),
-      topic        TEXT NOT NULL,
-      language     TEXT NOT NULL CHECK (language IN ('en','my')),
-      payload_json TEXT NOT NULL,
-      created_at   INTEGER NOT NULL
-    );
     CREATE INDEX IF NOT EXISTS idx_dossiers_job ON dossiers(job_id);
 
     CREATE TABLE IF NOT EXISTS source_registry (
@@ -125,15 +127,23 @@ const OTHER_DDL = `
 
 /**
  * Rebuild `jobs` when its CHECK constraints predate a newer value
- * (status `archived`, type `dossier`). SQLite can't ALTER a CHECK, so the
- * table is rebuilt from JOBS_DDL — the established pattern in this file.
+ * (status `archived`, type `dossier`/`scout`/`episode`). SQLite can't ALTER
+ * a CHECK, so the table is rebuilt from JOBS_DDL — the established pattern
+ * in this file.
  */
 function migrateJobsIfNeeded(): void {
   const row = sqlite
     .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'jobs'")
     .get() as { sql?: string } | undefined;
   if (!row?.sql) return; // not created yet — JOBS_DDL below creates it
-  if (row.sql.includes("'archived'") && row.sql.includes("'dossier'")) return; // current
+  if (
+    row.sql.includes("'archived'") &&
+    row.sql.includes("'dossier'") &&
+    row.sql.includes("'scout'") &&
+    row.sql.includes("'episode'")
+  ) {
+    return; // current
+  }
 
   console.log("[db] migrating jobs table (status/type CHECK) …");
   sqlite.pragma("foreign_keys = OFF");
@@ -148,6 +158,35 @@ function migrateJobsIfNeeded(): void {
       );
       sqlite.exec("DROP TABLE jobs");
       sqlite.exec("ALTER TABLE jobs_migrated RENAME TO jobs");
+    })();
+  } finally {
+    sqlite.pragma("foreign_keys = ON");
+  }
+}
+
+/**
+ * Rebuild `dossiers` when its schema predates the Phase 4 `kind` column
+ * (dossier | scout | episode). Same rebuild pattern as `jobs`.
+ */
+function migrateDossiersIfNeeded(): void {
+  const row = sqlite
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'dossiers'")
+    .get() as { sql?: string } | undefined;
+  if (!row?.sql) return; // not created yet — DOSSIERS_DDL creates it below
+  if (row.sql.includes("'scout'")) return; // current
+
+  console.log("[db] migrating dossiers table (adding kind) …");
+  sqlite.pragma("foreign_keys = OFF");
+  try {
+    sqlite.transaction(() => {
+      sqlite.exec(`CREATE TABLE dossiers_migrated (${DOSSIERS_DDL.replace(/^CREATE TABLE dossiers \(/, "")}`);
+      sqlite.exec(
+        `INSERT INTO dossiers_migrated (id, job_id, kind, topic, language, payload_json, created_at)
+         SELECT id, job_id, 'dossier', topic, language, payload_json, created_at FROM dossiers`
+      );
+      sqlite.exec("DROP TABLE dossiers");
+      sqlite.exec("ALTER TABLE dossiers_migrated RENAME TO dossiers");
+      sqlite.exec("CREATE INDEX IF NOT EXISTS idx_dossiers_job ON dossiers(job_id)");
     })();
   } finally {
     sqlite.pragma("foreign_keys = ON");
@@ -177,5 +216,7 @@ export function initDb(): void {
     sqlite.exec(`CREATE TABLE IF NOT EXISTS ${JOBS_DDL.slice("CREATE TABLE ".length)}`);
   }
 
+  sqlite.exec(`CREATE TABLE IF NOT EXISTS ${DOSSIERS_DDL.slice("CREATE TABLE ".length)}`);
   sqlite.exec(OTHER_DDL);
+  migrateDossiersIfNeeded();
 }
