@@ -90,25 +90,35 @@ async function pickService(topic: string, tenant: Tenant): Promise<string> {
     : (tenant.services[0]?.slug ?? "");
 }
 
+/**
+ * Query plan for a topic (pure, Phase B): the English topic variants the
+ * factory has always issued, plus up to 3 operator-supplied Burmese-script
+ * queries from `channel.yaml` — without them a `my` workspace searched only
+ * in English and got 0/36 Myanmar-script hits back.
+ */
+export function searchQueries(topic: string, tenant: Tenant): string[] {
+  const service = tenant.services.find((s) =>
+    topic.toLowerCase().includes(s.name.toLowerCase().split(" ")[0] ?? "")
+  );
+  const base = [
+    topic,
+    `${topic} pain points challenges`,
+    `${topic} community forum group discussion`,
+    service ? `${service.name} trends ${new Date().getFullYear()}` : "",
+  ].filter(Boolean);
+  const extra = (tenant.channel?.searchQueries ?? []).slice(0, 3);
+  return [...new Set([...base, ...extra])];
+}
+
 /** Search for a topic: capped queries, deduped hits (shared with scout). */
 export async function gatherSearchResults(
   topic: string,
   tenant: Tenant
 ): Promise<SearchHit[]> {
   if (!searchEnabled()) return [];
-  const service = tenant.services.find((s) =>
-    topic.toLowerCase().includes(s.name.toLowerCase().split(" ")[0] ?? "")
-  );
-  const queries = [
-    topic,
-    `${topic} pain points challenges`,
-    `${topic} community forum group discussion`,
-    service ? `${service.name} trends ${new Date().getFullYear()}` : "",
-  ].filter(Boolean);
+  const queries = searchQueries(topic, tenant);
 
-  const results = await Promise.all(
-    [...new Set(queries)].map((q) => webSearch(q, 6))
-  );
+  const results = await Promise.all(queries.map((q) => webSearch(q, 6)));
   // De-dupe by URL, keep order of relevance.
   const seen = new Set<string>();
   const flat: SearchHit[] = [];

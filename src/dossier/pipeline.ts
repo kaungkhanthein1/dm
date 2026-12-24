@@ -103,7 +103,12 @@ export async function runDossier(input: DossierInput): Promise<Dossier> {
       role: "system",
       content: `You assemble a presentation dossier for "${tenant.brand.name}" from an already-verified research brief.
 Rules:
-- Write ALL narrative sections in ${LANG_NAME[language]}. Citations (urls, quoted excerpts) keep their original language.
+- Write ALL narrative sections in ${LANG_NAME[language]}. Citations (urls, quoted excerpts) keep their original language.${
+        language === "my"
+          ? `
+- MACHINE CHECK (Burmese): in EVERY narrative field (summary, talkingPoints, notes, samples) at least 50% of the letters must be Myanmar-script characters — English-heavy fields are rejected by code and the job is retried once. Write pure Burmese; keep only real names, brand names and urls in Latin script.`
+          : ""
+      }
 - Use ONLY the brief's findings and references below — never add a url, quote, number or claim that is not in the brief.
 - Samples are ${kind === "channel" ? "for an audiobook channel: an episode outline and a Burmese script opening" : "for a company: a social post and an outreach opener"}.
 - Notes = caveats and open questions a presenter must know (single-source claims, freshness gaps).
@@ -149,9 +154,11 @@ Return a JSON object with EXACTLY this shape:
     ]),
   ];
 
-  // Two attempts max: on a language violation the retry repeats the request
-  // with the exact failing fields spelled out, then the job fails readably.
+  // Two attempts max: on a language violation OR an invented url the retry
+  // repeats the request with the exact problem spelled out, then the job
+  // fails readably. The gates stay final — a retry never loosens them.
   let languageFailure: LanguageError | undefined;
+  let urlFailure: string | undefined;
   for (let attempt = 1; attempt <= 2; attempt++) {
     if (languageFailure) {
       messages[1]!.content = `${messages[1]!.content}
@@ -159,6 +166,13 @@ Return a JSON object with EXACTLY this shape:
 LANGUAGE RETRY — your previous answer failed the Burmese-language guard:
 ${languageFailure.message}
 Rewrite EVERY narrative field above in Burmese (Myanmar script). Keep urls and quoted excerpts unchanged.`;
+    }
+    if (urlFailure) {
+      messages[1]!.content = `${messages[1]!.content}
+
+SOURCE RETRY — your previous answer cited a url that is NOT in the verified brief:
+${urlFailure}
+Delete it. Cite only urls that appear in the Research brief above (this exact failure was seen live in Phase B).`;
     }
 
     const raw = await chatJson(messages, { temperature: 0.5, maxTokens: 3072 });
@@ -194,9 +208,19 @@ Rewrite EVERY narrative field above in Burmese (Myanmar script). Keep urls and q
       throw err;
     }
 
-    assertNoInventedUrls(parsed.data, verifiedUrlsOf(brief));
+    try {
+      assertNoInventedUrls(parsed.data, verifiedUrlsOf(brief));
+    } catch (err) {
+      // Phase B: a live run died on one hallucinated invite link. One
+      // corrective retry, then the gate fails the job as before.
+      if (attempt === 1) {
+        urlFailure = err instanceof Error ? err.message : String(err);
+        continue;
+      }
+      throw err;
+    }
     return parsed.data;
   }
   /* istanbul ignore next — the loop always returns or throws. */
-  throw languageFailure ?? new Error("Dossier build failed");
+  throw languageFailure ?? new Error(urlFailure ?? "Dossier build failed");
 }

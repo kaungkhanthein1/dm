@@ -2,6 +2,13 @@
 
 language: my
 
+# Operator-supplied Burmese-script search queries (Phase B): topic text is
+# English, so the factory appends these to reach sources in its own language.
+searchQueries:
+  - မြန်မာအသံဖြင့် နားဆင်နိုင်သော စာအုပ်များ
+  - အခမဲ့ဖတ်နိုင်သော မြန်မာဝတ္ထုများ
+  - မြန်မာစာအုပ်များ အသံဖြင့်ဖတ်ခြင်း
+
 audience: >
   Myanmar listeners who want full audiobooks in Burmese — commuters and
   evening listeners following a story across many episodes.

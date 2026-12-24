@@ -53,12 +53,15 @@ export async function chat(
   // window still lost a run. Retry six times over ~45 s before failing the
   // job — content generation is asynchronous, so waiting beats a red job.
   let res: Response | null = null;
-  for (let attempt = 0; ; attempt++) {
+  for (let attempt = 1; ; attempt++) {
     res = await doFetch(body);
     const transient = res.status === 429 || res.status === 503;
-    if (!transient || attempt >= 5) break;
+    if (!transient || attempt > 5) break;
     await res.text().catch(() => "");
-    await new Promise((r) => setTimeout(r, Math.min(1500 * 2 ** attempt, 20_000)));
+    const delay = Math.min(1500 * 2 ** (attempt - 1), 20_000);
+    // Phase B: retries used to be invisible — every extra call costs money.
+    console.warn(`[llm] ${env.LLM_MODEL} ${res.status} — retry ${attempt}/5 in ${delay} ms`);
+    await new Promise((r) => setTimeout(r, delay));
   }
 
   // Some OpenAI-compatible backends reject response_format — retry once
@@ -66,6 +69,7 @@ export async function chat(
   if (res.status === 400 && opts.json) {
     const detail = await res.text().catch(() => "");
     if (/response_format|structured|json/i.test(detail)) {
+      console.warn(`[llm] ${env.LLM_MODEL} rejected response_format — retrying without it`);
       delete body.response_format;
       res = await doFetch(body);
     }
@@ -81,9 +85,17 @@ export async function chat(
 
   const data = (await res.json()) as {
     choices?: Array<{ message?: { content?: string } }>;
+    usage?: { prompt_tokens?: number; completion_tokens?: number };
   };
   const content = data.choices?.[0]?.message?.content;
   if (!content) throw new Error("LLM returned an empty response");
+  // Phase B: one usage line per call — cost visibility for EVERY job type,
+  // not just research (which already reports estimatedInputTokens).
+  console.log(
+    `[llm] ${env.LLM_MODEL} · ok · prompt=${data.usage?.prompt_tokens ?? "?"} completion=${
+      data.usage?.completion_tokens ?? "?"
+    }`
+  );
   return content;
 }
 
@@ -112,6 +124,13 @@ export async function chatJson<T = unknown>(
       return parseJson<T>(raw);
     } catch (err) {
       lastError = err;
+      // Phase B: chatJson retries (bad JSON or a flaky call) were silent —
+      // each retry is a paid extra call the operator never saw.
+      console.warn(
+        `[llm] chatJson attempt ${attempt + 1}/3 failed: ${
+          err instanceof Error ? err.message.slice(0, 120) : String(err)
+        }`
+      );
     }
   }
   throw lastError instanceof Error

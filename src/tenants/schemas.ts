@@ -130,6 +130,12 @@ export const channelSchema = z.object({
   /** Language the workspace produces in. */
   language: z.enum(["my", "en"]).default("my"),
   audience: z.string().min(1),
+  /**
+   * Operator-supplied Burmese-script search queries (Phase B). Topic text is
+   * usually English, so a `my` workspace appends these to reach sources in
+   * its own language — search quality for Burmese was 0/36 without them.
+   */
+  searchQueries: z.array(z.string().min(1)).max(6).default([]),
   taste: z
     .object({
       want: z.array(z.string()).default([]),

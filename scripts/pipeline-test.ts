@@ -386,6 +386,12 @@ const EPISODE_JSON = {
 
 // Phase A2: counts the dossier language-guard attempts (1st English, 2nd Burmese).
 let langGuardAttempt = 0;
+// Phase B: counts the invented-url corrective retry (1st invents, 2nd clean).
+let urlFixAttempt = 0;
+// Phase B: the system prompt of the last request (machine-check rule) and a
+// one-shot malformed-JSON reply so chatJson's retry path gets exercised.
+let lastSystem = "";
+let brokenJsonLeft = 1;
 
 const server = createServer((req, res) => {
   const path = (req.url ?? "/").split("?")[0]!;
@@ -426,12 +432,29 @@ const server = createServer((req, res) => {
     };
     const system = parsed.messages[0]?.content ?? "";
     const user = parsed.messages[parsed.messages.length - 1]?.content ?? "";
+    lastSystem = system;
+    const mentionsBroken = parsed.messages.some((m) => m.content.includes("BROKENJSON"));
 
     res.setHeader("content-type", "application/json");
     const reply = (content: string) =>
-      res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { content } }],
+          // Phase B: real providers return usage — the client now logs it.
+          usage: { prompt_tokens: 111, completion_tokens: 22 },
+        })
+      );
 
-    if (system.includes("match a research topic")) {
+    if (mentionsBroken) {
+      // Phase B: first reply is garbage → chatJson must retry and log it.
+      calls.push("brokenjson");
+      if (brokenJsonLeft > 0) {
+        brokenJsonLeft -= 1;
+        reply("this is not json at all");
+      } else {
+        reply(JSON.stringify({ ok: true }));
+      }
+    } else if (system.includes("match a research topic")) {
       calls.push("service-pick");
       reply("pos-saas-solutions"); // plain-text service pick
     } else if (system.includes("Classify the operator's message")) {
@@ -455,6 +478,11 @@ const server = createServer((req, res) => {
     } else if (user.includes("DOSSIER REQUEST") && user.includes("Topic: INVENT")) {
       calls.push("dossier-invent");
       reply(JSON.stringify(DOSSIER_INVENT_JSON));
+    } else if (user.includes("DOSSIER REQUEST") && user.includes("Topic: URLFIX")) {
+      // Phase B: invents a url on attempt 1, cleans up on the SOURCE RETRY.
+      urlFixAttempt++;
+      calls.push(`dossier-urlfix-${urlFixAttempt}`);
+      reply(JSON.stringify(urlFixAttempt === 1 ? DOSSIER_INVENT_JSON : DOSSIER_JSON_EN));
     } else if (user.includes("DOSSIER REQUEST")) {
       calls.push("dossier");
       reply(
@@ -656,6 +684,19 @@ try {
     /invented a source/,
     "dossier with an unverified URL must fail"
   );
+  // Phase B: one corrective retry when the model hallucinates a link —
+  // the live proof run died on a single invented invite URL.
+  const urlBefore = calls.filter((c) => c.startsWith("dossier-urlfix")).length;
+  const fixed = await runDossier({ topic: "URLFIX dossier", brief: brief2, tenant, language: "en" });
+  assert.equal(
+    calls.filter((c) => c.startsWith("dossier-urlfix")).length,
+    urlBefore + 2,
+    "invented url retried exactly once"
+  );
+  assert.ok(
+    !fixed.summary.includes("evil.example.org"),
+    "retried dossier no longer carries the invented link"
+  );
 
   // Channel workspace: Burmese narrative, channel samples.
   const chTenant = loadTenant("audiobooks");
@@ -672,6 +713,7 @@ try {
   // once, then fails the job with a readable error.
   const langBefore = calls.filter((c) => c.startsWith("dossier-lang")).length;
   const g1 = await runDossier({ topic: "LANGGUARD", brief: brief2, tenant: chTenant, language: "my" });
+  const mySys = lastSystem;
   assert.ok(/[\u1000-\u109F]/.test(g1.summary), "language guard: retry produced Burmese");
   const gCalls = calls.filter((c) => c.startsWith("dossier-lang"));
   assert.equal(gCalls.length - langBefore, 2, "language guard retries exactly once");
@@ -688,6 +730,18 @@ try {
   const enBefore = calls.filter((c) => c === "dossier").length;
   await runDossier({ topic: brief2.topic, brief: brief2, tenant, language: "en" });
   assert.equal(calls.filter((c) => c === "dossier").length, enBefore + 1, "no retry for language en");
+
+  // Phase B fix 2: the machine-checked rule is stated up front — both live
+  // Burmese runs failed attempt 1 before the prompt said so. `mySys` is the
+  // prompt of the LANGGUARD run above; `lastSystem` is now the English one.
+  assert.ok(
+    mySys.includes("MACHINE CHECK (Burmese)"),
+    "my dossier prompt states the machine-checked Burmese rule"
+  );
+  assert.ok(
+    !lastSystem.includes("MACHINE CHECK"),
+    "en dossier prompt carries no Burmese machine-check rule"
+  );
 
   // The guard itself: pure share math + field rules (unit, no LLM).
   const lang = await import("../src/content/language.js");
@@ -889,6 +943,11 @@ try {
   assert.ok(
     planC.titles.my && planC.titles.en && planC.keywords.my.length > 0 && planC.keywords.en.length > 0,
     "bilingual titles + keywords"
+  );
+  // Phase B fix 2: same machine-check rule stated in the episode prompt.
+  assert.ok(
+    lastSystem.includes("MACHINE CHECK (Burmese)"),
+    "my episode prompt states the machine-checked Burmese rule"
   );
 
   const planPd = await episodeMod.runEpisode({ book: pdBook, tenant: chTenant });
@@ -1167,6 +1226,52 @@ try {
     "job state machine",
     `research/create/dossier/scout/episode completed + failed, ${events.length} handler events`
   );
+
+  // ── Phase B: visible LLM cost + Burmese search queries ────────────────
+  {
+    const llm = await import("../src/llm/client.js");
+    const lines: string[] = [];
+    const orig = { log: console.log, warn: console.warn };
+    console.log = (...a: unknown[]) => lines.push(a.join(" "));
+    console.warn = (...a: unknown[]) => lines.push(a.join(" "));
+    let parsed: { ok: boolean } | null = null;
+    let threw: unknown = null;
+    try {
+      parsed = await llm.chatJson<{ ok: boolean }>([{ role: "user", content: "BROKENJSON" }]);
+    } catch (err) {
+      threw = err;
+    } finally {
+      console.log = orig.log;
+      console.warn = orig.warn;
+    }
+    assert.equal(threw, null, "chatJson recovers from a malformed first reply");
+    assert.deepEqual(parsed, { ok: true }, "second attempt parsed");
+    assert.ok(
+      lines.some((l) => l.includes("chatJson attempt 1/3 failed")),
+      `silent retry must be logged, got: ${lines.join(" | ")}`
+    );
+    assert.ok(
+      lines.some((l) => /\[llm\] .*prompt=111 completion=22/.test(l)),
+      `per-call usage must be logged, got: ${lines.join(" | ")}`
+    );
+    ok("llm cost visibility", "usage logged per call, JSON retries no longer silent");
+  }
+  {
+    const { searchQueries } = await import("../src/research/pipeline.js");
+    const base = searchQueries("custom POS for cafes", tenant);
+    assert.ok(base.includes("custom POS for cafes"), "topic itself is queried");
+    assert.equal(new Set(base).size, base.length, "no duplicate queries");
+    const my = searchQueries("public-domain books", chTenant);
+    assert.ok(
+      chTenant.channel?.searchQueries?.every((q) => my.includes(q)),
+      `Burmese-script queries from channel.yaml must be issued, got: ${my.join(" | ")}`
+    );
+    assert.ok(
+      my.some((q) => /[\u1000-\u109F]/.test(q)),
+      "at least one query is actually in Myanmar script"
+    );
+    ok("searchQueries", `${base.length} base queries, +${my.length - base.length} Burmese-script queries for a my workspace`);
+  }
 
   console.log("\n" + results.join("\n"));
   console.log("\n🧪 PIPELINE TEST PASSED — LLM client, quality loop, scorers and job runner all wired.");

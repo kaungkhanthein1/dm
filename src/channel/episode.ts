@@ -128,7 +128,12 @@ ${JSON.stringify(
 
 Rules:
 - Rights mode is decided by the code above — respect it exactly. Mark an episode "verbatim" ONLY if it reads the book word-for-word (requires full-reading rights).
-- scriptOpening is a draft in natural spoken ${language === "my" ? "Burmese" : "English"}; it ALWAYS needs the narrator's review.
+- scriptOpening is a draft in natural spoken ${language === "my" ? "Burmese" : "English"}; it ALWAYS needs the narrator's review.${
+        language === "my"
+          ? `
+- MACHINE CHECK (Burmese): in scriptOpening, every episode title/summary, titles.my, description.my, keywords.my and notes at least 50% of the letters must be Myanmar-script characters — English-heavy fields are rejected by code and the job is retried once. Write pure Burmese; keep only book titles, names and urls in Latin script.`
+          : ""
+      }
 - Provide bilingual titles/description/keywords (my + en).
 - Never include a url except the book's verified source.`,
     },

@@ -29,6 +29,15 @@ the most reliable sources. Two workspaces: **company** (co-define) and
 > until Telegram `/reviewed <id>` (`dossiers.reviewed_at`, rebuilt PDF); and
 > the bot's `/help` is cross-checked against the registered commands in
 > `npm run smoke`, while `stopTopicScheduler()` clears the pending first tick.
+>
+> **Phase B (live proof, 2026-12):** `npx tsx scripts/proof-run.ts` runs both
+> workspaces against real Tavily + LLM and writes `docs/PROOF.md` — duration,
+> searches, fetches, tokens, sources kept/dropped and the guard result per
+> run. Fixes it forced: Burmese-script `searchQueries:` in `channel.yaml`
+> (Myanmar-script hit titles 0/36 → 34/72), the machine-checked language rule
+> stated in both prompts (Burmese guard retries 3 → 0), a corrective retry
+> when the model invents a URL (gate still fails a repeat), and per-call LLM
+> usage + retry logging so cost is visible for every job type.
 
 ## 1. Gap audit (today → vision)
 
