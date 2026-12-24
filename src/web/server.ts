@@ -22,7 +22,7 @@ import { shelfBooks } from "../channel/shelf.js";
 import { computeReliability, type DomainDates, type ReliabilityReport } from "../dossier/reliability.js";
 import type { Dossier } from "../dossier/pipeline.js";
 import { loadIntelligence } from "../intel/config.js";
-import { currentChecks, isOpen, postClaims } from "../checks/checks.js";
+import { currentChecks, isOpen, postClaims, reviewOf } from "../checks/checks.js";
 import type { PostText } from "../content/claims.js";
 import { postSources, type PostSource } from "../content/post-sources.js";
 import { hasQuotedEvidence, quotedEvidence } from "../research/evidence.js";
@@ -52,8 +52,13 @@ import {
   type LibraryItem,
   type LibraryKind,
 } from "./html.js";
-import { bookDecision, bookPage, bookRow, booksPage, collectBooks, hasProblem, stillToDecide, type BookView } from "./books.js";
+import { bookDecision, bookPage, bookRow, booksPage, collectBooks, queueBooks, stillToDecide, type BookView } from "./books.js";
 import { helpPage } from "./guide.js";
+import { plannerPage, reviewBlock } from "./planner.js";
+import { readerPage } from "./reader.js";
+import { insidePage, type InsideData } from "./inside.js";
+import { currentText, notesOf } from "../book/store.js";
+import { env } from "../config.js";
 import type { ItemState } from "./labels.js";
 import { dossierDetailPage } from "./present.js";
 import {
@@ -72,7 +77,7 @@ import {
 const APP_JS = readFileSync(new URL("./app.js", import.meta.url), "utf8");
 
 /**
- * Signature of everything Today shows from this workspace. The page embeds
+ * Signature of everything Today and the Planner show from this workspace. The page embeds
  * it and app.js polls /api/pulse: a different value means "refresh".
  */
 function pulseSig(ws: string): string {
@@ -84,7 +89,10 @@ function pulseSig(ws: string): string {
     (select count(*) from dossiers d join jobs j on j.id = d.job_id where j.tenant_slug = ${ws} and d.reviewed_at is not null) as reviewed,
     (select count(*) from research_briefs b join jobs j on j.id = b.job_id where j.tenant_slug = ${ws}) as briefs,
     (select count(*) from rank_checks where tenant_slug = ${ws}) as ranks,
-    (select max(updated_at) from books where tenant_slug = ${ws}) as books`);
+    (select max(updated_at) from books where tenant_slug = ${ws}) as books,
+    (select count(*) from operator_checks where tenant_slug = ${ws}) as checks,
+    (select count(*) from book_texts where tenant_slug = ${ws}) as texts,
+    (select max(n.created_at) from book_notes n join book_texts t on t.id = n.text_id where t.tenant_slug = ${ws}) as notes`);
   return [ws, ...Object.values(row ?? {}).map((v) => v ?? 0)].join("-");
 }
 
@@ -398,6 +406,30 @@ function parseJson<T>(raw: string | null): T | null {
   }
 }
 
+/** The newest posts waiting for a decision, with what stands behind each. */
+async function draftsOf(ws: string): Promise<Draft[]> {
+  const draftJobs = await db
+    .select()
+    .from(jobs)
+    .where(and(eq(jobs.tenantSlug, ws), eq(jobs.status, "awaiting_approval")))
+    .orderBy(desc(jobs.createdAt))
+    .limit(5);
+  return draftJobs.map((j) => {
+    const pkg = parseJson<PostText & { quality?: { specFailures?: string[] } }>(j.outputJson);
+    const sources = postSources(j);
+    return {
+      id: j.id,
+      prompt: j.prompt,
+      createdAt: j.createdAt.getTime(),
+      captions: pkg?.channels ?? [],
+      specFailures: pkg?.quality?.specFailures ?? [],
+      images: jobImages(j.tenantSlug, j.id),
+      evidence: evidenceFor(sources),
+      claims: postClaims(j, pkg ?? {}),
+    };
+  });
+}
+
 /** Today: the one next decision, then what waits after it. */
 async function today(ws: string): Promise<string> {
   // Taken before the reads: a change mid-render then triggers one extra
@@ -422,27 +454,8 @@ async function today(ws: string): Promise<string> {
     })
     .from(sql`(select 1)`))[0]!;
 
-  const draftJobs = await db
-    .select()
-    .from(jobs)
-    .where(and(eq(jobs.tenantSlug, ws), eq(jobs.status, "awaiting_approval")))
-    .orderBy(desc(jobs.createdAt))
-    .limit(5);
-  const drafts: Draft[] = draftJobs.map((j) => {
-      const pkg = parseJson<PostText & { quality?: { specFailures?: string[] } }>(j.outputJson);
-      const sources = postSources(j);
-      return {
-        id: j.id,
-        prompt: j.prompt,
-        createdAt: j.createdAt.getTime(),
-        captions: pkg?.channels ?? [],
-        specFailures: pkg?.quality?.specFailures ?? [],
-        images: jobImages(j.tenantSlug, j.id),
-        evidence: evidenceFor(sources),
-        claims: postClaims(j, pkg ?? {}),
-      };
-    });
-  const books = isChannel ? (await booksOf(ws)).filter(stillToDecide).sort((a, b) => Number(hasProblem(a)) - Number(hasProblem(b))) : [];
+  const drafts = await draftsOf(ws);
+  const books = isChannel ? queueBooks(await booksOf(ws)) : [];
 
   // Only the newest version of a dossier can need anything.
   const domainDates = await domainDatesFor(ws);
@@ -529,6 +542,43 @@ async function today(ws: string): Promise<string> {
       : `No jobs have run yet. ${isChannel ? "Send /scout and a topic" : "Send a brief"} in Telegram to start.`,
     sections,
     foot,
+    sig,
+  });
+}
+
+/** Planner: the queue, then one book's stages. Null = no such book here. */
+async function planner(ws: string, key: string | null): Promise<string | null> {
+  const sig = pulseSig(ws); // before the reads, as on Today
+  const tenant = listTenants().includes(ws) ? loadTenant(ws) : null;
+  const isChannel = tenant?.kind === "channel";
+  const all = isChannel ? await booksOf(ws) : [];
+  const queued = queueBooks(all);
+  const selected = key ? all.find((b) => b.key === key) : queued[0];
+  if (key && !selected) return null;
+  const withStatus = (status: "awaiting_approval" | "approved") =>
+    db
+      .select({ id: jobs.id, prompt: jobs.prompt })
+      .from(jobs)
+      .where(and(eq(jobs.tenantSlug, ws), eq(jobs.status, status)))
+      .orderBy(desc(jobs.createdAt));
+  const [drafts, awaiting, unpublished] = await Promise.all([
+    draftsOf(ws),
+    withStatus("awaiting_approval"),
+    withStatus("approved"),
+  ]);
+  return plannerPage({
+    channel: tenant?.channel ?? null,
+    books: queued,
+    done: all.filter((b) => !stillToDecide(b)),
+    selected: selected ?? null,
+    review: selected ? reviewOf(ws, selected.key, selected.plans[0]?.id ?? null, selected.checks) : null,
+    inside: selected ? insideOf(ws, selected.key) : { text: null, notes: null },
+    drafts,
+    awaiting: awaiting.length,
+    unpublished,
+    topics: collectTopics([ws]),
+    publisher: env.PUBLISHER,
+    isChannel,
     sig,
   });
 }
@@ -784,7 +834,30 @@ async function booksHtml(ws: string, key?: string): Promise<string | null> {
   const books = await booksOf(ws);
   if (!key) return booksPage(books);
   const book = books.find((b) => b.key === key);
-  return book ? bookPage(book, loadTenant(ws).channel ?? null) : null;
+  return book ? bookPage(book, loadTenant(ws).channel ?? null, insideOf(ws, book.key)) : null;
+}
+
+function insideOf(ws: string, key: string): InsideData {
+  const text = currentText(ws, key);
+  return { text, notes: text ? notesOf(text.id) : null };
+}
+
+/** One chapter of the operator's own file. Null = no such book, text or chapter here. */
+async function readHtml(ws: string, key: string, chapter: number): Promise<string | null> {
+  if (loadTenant(ws).kind !== "channel") return null;
+  const book = (await booksOf(ws)).find((b) => b.key === key);
+  return book ? readerPage(book, insideOf(ws, key), chapter) : null;
+}
+
+/** Chapter summaries and core concepts of one book. Null = no such book here. */
+async function insideHtml(ws: string, key: string): Promise<string | null> {
+  if (loadTenant(ws).kind !== "channel") return null;
+  const sig = pulseSig(ws);
+  const book = (await booksOf(ws)).find((b) => b.key === key);
+  if (!book) return null;
+  const inside = insideOf(ws, key);
+  const review = reviewOf(ws, key, book.plans[0]?.id ?? null, book.checks);
+  return insidePage(book, inside, inside.notes?.concepts ? reviewBlock("summary", key, review) : "", sig);
 }
 
 /** One artefact's present view — payload straight from the dossiers row. */
@@ -1121,13 +1194,24 @@ export function createHandler(getSystem: SystemInfo) {
         return html(res, 200, await today(ws));
       }
 
+      if (path === "/planner" && req.method === "GET") {
+        const page = await planner(ws, url.searchParams.get("book"));
+        return page
+          ? html(res, 200, page)
+          : html(
+              res,
+              404,
+              errorPage(404, "Book not found", "No scouted book at this address in this workspace.", "/planner", "Back to the Planner")
+            );
+      }
+
       if (path === "/library" && req.method === "GET") {
         return html(res, 200, await libraryList(ws));
       }
 
-      const bookMatch = path.match(/^\/books(?:\/([a-f0-9]+))?$/);
+      const bookMatch = path.match(/^\/books(?:\/([a-f0-9]+)(\/inside|\/read\/(\d{1,3}))?)?$/);
       if (bookMatch && req.method === "GET") {
-        const page = await booksHtml(ws, bookMatch[1]);
+        const page = bookMatch[3] ? await readHtml(ws, bookMatch[1]!, Number(bookMatch[3])) : bookMatch[2] ? await insideHtml(ws, bookMatch[1]!) : await booksHtml(ws, bookMatch[1]);
         return page
           ? html(res, 200, page)
           : html(

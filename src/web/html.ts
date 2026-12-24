@@ -95,6 +95,7 @@ function fmtBytes(n: number): string {
 function navEntries(channel: boolean): Array<[string, string]> {
   return [
     ["/", "Today"],
+    ["/planner", "Planner"],
     ...(channel ? ([["/books", "Books"]] as Array<[string, string]>) : []),
     ["/library", "Library"],
     ...(channel ? [] : ([["/intel", "Visibility"]] as Array<[string, string]>)),

@@ -12,6 +12,8 @@ export interface ChatOptions {
   temperature?: number;
   maxTokens?: number;
   timeoutMs?: number;
+  /** Told what each answered call used, retries included. */
+  onUsage?: (used: { promptTokens: number; completionTokens: number }) => void;
 }
 
 const DEFAULT_TIMEOUT_MS = 90_000;
@@ -97,6 +99,7 @@ export async function chat(
       data.usage?.completion_tokens ?? "?"
     }`
   );
+  opts.onUsage?.({ promptTokens: data.usage?.prompt_tokens ?? 0, completionTokens: data.usage?.completion_tokens ?? 0 });
   // Phase C: same numbers go to the ledger that powers month-to-date cost.
   if (data.usage?.prompt_tokens !== undefined || data.usage?.completion_tokens !== undefined) {
     recordUsage({

@@ -1509,6 +1509,231 @@ try {
     assert.ok(rows().every((r) => r.checkedBy === String(ADMIN_CHAT_ID)));
     assert.equal(RIGHTS_ITEMS.length, 6);
 
+    // Book texts: split, estimate, quoted summaries, core concepts, stop, resume, limits.
+    {
+      const { splitChapters, countWords } = await import("../src/book/split.js");
+      const { checkedQuote, pieces } = await import("../src/book/summarize.js");
+      const { decodeText, runBook, runsDone } = await import("../src/book/commands.js");
+      const { currentText, notesOf } = await import("../src/book/store.js");
+      const { normalizeForMatch } = await import("../src/research/evidence.js");
+      const { bookTexts, bookNotes } = await import("../src/db/schema.js");
+      const { env } = await import("../src/config.js");
+
+      const prose = (tag: string) => `The ${tag} morning was cold and grey over the river. ${"He walked on slowly and said nothing at all. ".repeat(8)}`;
+      const names = (t: string) => splitChapters(t).chapters.map((c) => c.title);
+      const classic = [
+        "Licence words here", "*** START OF THE PROJECT ***", "CONTENTS", "PART I", "CHAPTER I", "CHAPTER II", "PART II", "CHAPTER I", "EPILOGUE",
+        `TRANSLATOR’S PREFACE\n\n${prose("preface")}`, "PART I", `CHAPTER I\n\n${prose("first")}`, `CHAPTER II\n\n${prose("second")}`,
+        "PART II", `CHAPTER I\n\n${prose("third")}`, "EPILOGUE", `I\n\n${prose("fourth")}`, `II\n\n${prose("fifth")}`, "*** END OF THE PROJECT ***", prose("legal"),
+      ].join("\n\n");
+      assert.deepEqual(names(classic), ["PART I, CHAPTER I", "PART I, CHAPTER II", "PART II, CHAPTER I", "EPILOGUE, I", "EPILOGUE, II"]);
+      const parts = splitChapters(classic);
+      assert.ok(parts.warnings.length === 0 && parts.wordsLeftOut > 100, JSON.stringify(parts));
+      assert.ok(!classic.slice(parts.chapters[4]!.start, parts.chapters[4]!.end).includes("legal"), "the licence is not read as the last chapter");
+      assert.equal(countWords(classic), parts.wordsLeftOut + parts.chapters.reduce((a, c) => a + c.words, 0), "every word is either in a chapter or counted as left out");
+      assert.deepEqual(names(`Chapter 1. Home\n\n${prose("a")}\n\nChapter 3\n\n${prose("b")}`), ["Chapter 1. Home", "Chapter 3"]);
+      assert.ok(splitChapters(`Chapter 1\n\n${prose("a")}\n\nChapter 3\n\n${prose("b")}`).warnings[0]?.includes("may be missing"));
+      assert.deepEqual(names(`အခန်း (၁)\n\n${prose("a")}\n\nအခန်း (၂)\n\n${prose("b")}`), ["အခန်း (၁)", "အခန်း (၂)"]);
+      assert.equal(names(`${prose("a")}\nPart one of the plan was over, and he slept.\n\nChapter two was never written, he said to her that night.\n\n${prose("b")}`).length <= 1, true, "prose is not a heading");
+
+      const chapterText = normalizeForMatch("He said, “the old bridge fell at dawn,” and left. He said so.");
+      assert.equal(checkedQuote("the old bridge fell at dawn", chapterText), "the old bridge fell at dawn");
+      assert.equal(checkedQuote("the old bridge fell at dusk", chapterText), "");
+      assert.equal(checkedQuote("He said", chapterText), "", "two words prove nothing");
+      assert.equal(pieces(`${"a".repeat(70)}\n\n${"b".repeat(70)}`, 100).length, 2);
+      assert.throws(() => decodeText(new Uint8Array([0xff, 0xfe, 0x41, 0x00])), /not UTF-8/);
+
+      // Through the real bot, with Telegram's file server and the AI replaced.
+      const realFetch = globalThis.fetch;
+      const limit = env.BOOK_RUN_MAX_TOKENS;
+      const file = [1, 2, 3].map((i) => `CHAPTER ${i}\n\n${prose(`number${i}`)} Raskolnikov met Sonia.`).join("\n\n");
+      let calls = 0;
+      let failAt = 0;
+      let onCall = (): void => {};
+      let fileStatus = 200;
+      const prompts: string[] = [];
+      globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("api.telegram.org/file/")) {
+          if (fileStatus === 0) throw new Error(`connect failed ${url}`);
+          return new Response(new TextEncoder().encode(file), { status: fileStatus });
+        }
+        if (!url.includes("/chat/completions")) return realFetch(input, init);
+        calls += 1;
+        onCall();
+        if (failAt && calls >= failAt) return new Response("model exploded", { status: 500 });
+        const prompt = (JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> }).messages[1]!.content;
+        prompts.push(prompt);
+        const i = prompt.match(/The number(\d) morning/)?.[1];
+        const answer = prompt.startsWith("CHAPTER")
+          ? { points: [{ point: `Point ${i}`, quote: `The number${i} morning was cold and grey` }, { point: "Invented", quote: "a dragon burned the whole town down" }] }
+          : {
+              overview: [
+                { point: "It starts cold", chapter: 1, quote: "The number1 morning was cold and grey" },
+                { point: "Wrong chapter", chapter: 1, quote: "The number3 morning was cold and grey" },
+              ],
+              concepts: [
+                { kind: "theme", name: "Cold", explanation: "It is cold.", evidence: [{ chapter: 2, quote: "The number2 morning was cold and grey" }, { chapter: 1, quote: "The number2 morning was cold and grey" }] },
+                { kind: "character", name: "Gandalf", explanation: "Not in this book.", evidence: [{ chapter: 1, quote: "The number1 morning was cold and grey" }] },
+                { kind: "character", name: "Raskolnikov", explanation: "He walks.", evidence: [{ chapter: 1, quote: "The number1 morning was cold and grey" }] },
+                { kind: "idea", name: "Unbacked", explanation: "No quote.", evidence: [] },
+              ],
+            };
+        return Response.json({ choices: [{ message: { content: JSON.stringify(answer) } }], usage: { prompt_tokens: 1000, completion_tokens: 100 } });
+      }) as typeof fetch;
+      bot.api.config.use((async (prev: (m: string, p: unknown) => Promise<unknown>, method: string, payload: unknown) =>
+        method === "getFile" ? { ok: true, result: { file_id: "f", file_unique_id: "f", file_path: "documents/book.txt" } } : prev(method, payload)) as never);
+      const upload = async (caption: string, name = "book.txt", chat = Number(ADMIN_CHAT_ID), size = 5000): Promise<string> => {
+        replies.length = 0;
+        await bot.handleUpdate({
+          update_id: ++update,
+          message: {
+            message_id: update, date: 0, caption, chat: { id: chat, type: "private", first_name: "t" }, from: { id: chat, is_bot: false, first_name: "t" },
+            document: { file_id: "f", file_unique_id: "f", file_name: name, file_size: size },
+            caption_entities: caption ? [{ type: "bot_command", offset: 0, length: caption.split(" ")[0]!.length }] : [],
+          },
+        } as never);
+        return replies.join("\n");
+      };
+      /** Send a command and wait for the run's own reports too. */
+      const runSay = async (text: string): Promise<string> => {
+        const first = await say(text);
+        await runsDone();
+        return `${first}\n${replies.join("\n")}`;
+      };
+      const stored = () => currentText("audiobooks", key);
+      try {
+        assert.equal(await upload(`/book ${key}`, "book.txt", 999), "", "strangers get no answer");
+        assert.ok((await upload("")).includes("caption /book <id>"));
+        assert.ok((await upload(`/book ${key}`, "book.pdf")).includes("plain .txt"));
+        assert.ok((await upload(`/book ${key}`, "book.txt", undefined, 6 * 1024 * 1024)).includes("over 5 MB"));
+        await say(`/uncheck ${key} 2`);
+        assert.ok((await upload(`/book ${key}`)).includes("Check the exact edition first"));
+        await say(`/check ${key} 2 1925 printing`);
+        await say(`/check ${key} 3 problem in copyright`);
+        assert.ok((await upload(`/book ${key}`)).includes("rights problem: Translator"));
+        await say(`/check ${key} 3 no longer applies, original text`.replace("no longer", "ok No longer"));
+        const rights = db.select().from(books).where(eq(books.id, shelfId)).get()!.rightsJson;
+        db.update(books).set({ rightsJson: JSON.stringify({ status: "in_copyright", verifiedAt: now.toISOString() }) }).where(eq(books.id, shelfId)).run();
+        assert.ok((await upload(`/book ${key}`)).includes("commentary only: in copyright"));
+        db.update(books).set({ rightsJson: rights }).where(eq(books.id, shelfId)).run();
+        fileStatus = 0;
+        const leak = await upload(`/book ${key}`);
+        assert.ok(leak.includes("Not saved") && !leak.includes(env.TELEGRAM_BOT_TOKEN), "the token never reaches the chat");
+        fileStatus = 200;
+        assert.equal(stored(), null, "nothing was stored by a refused file");
+
+        const added = await upload(`/book ${key}`);
+        assert.ok(added.includes("Text saved") && added.includes("3 chapters") && added.includes("about 4 AI calls") && added.includes(`/book ${key} run`), added);
+        assert.equal(calls, 0, "adding a text and seeing the estimate costs nothing");
+        await say("/tenant co-define");
+        assert.ok((await say(`/book ${key} run`)).includes("No book"), "a book is invisible from another workspace");
+        await say("/tenant audiobooks");
+
+        failAt = 2;
+        const failed = await runSay(`/book ${key} run`);
+        assert.ok(failed.includes("Started") && failed.includes("stopped at CHAPTER 2") && failed.includes("1 of 3 chapters are done"), failed);
+        failAt = 0;
+        prompts.length = 0;
+        // The stand-in AI answers at once, so stop in the middle of a call.
+        onCall = () => void runBook("audiobooks", `${key} stop`, async () => {});
+        const stopped = await runSay(`/book ${key} run`);
+        assert.ok(stopped.includes("Stopped by you") && notesOf(stored()!.id).chapters.size === 2, stopped);
+        onCall = () => {};
+        env.BOOK_RUN_MAX_TOKENS = 10;
+        assert.ok((await runSay(`/book ${key} run`)).includes("Stopped at the limit of 10 tokens"));
+        env.BOOK_RUN_MAX_TOKENS = limit;
+        const finished = await runSay(`/book ${key} run`);
+        assert.ok(finished.includes("summaries are finished") && finished.includes("3 chapter points, 1 full-book point and 2 core concepts"), finished);
+        assert.equal(prompts.filter((x) => x.includes("The number1 morning") && x.startsWith("CHAPTER")).length, 0, "a finished chapter is never paid for twice");
+        const notes = notesOf(stored()!.id);
+        assert.ok([...notes.chapters.values()].every((c) => c.points.length === 1 && c.dropped === 1), "an invented quote is dropped and counted");
+        assert.deepEqual(notes.concepts!.concepts.map((c) => [c.name, c.evidence.length]), [["Cold", 1], ["Raskolnikov", 1]], "a quote counts only for its own chapter, a name only if it is in the book");
+        assert.deepEqual(notes.concepts!.overview.map((p) => p.point), ["It starts cold"], "a full-book point needs a quote from its own chapter");
+        const before = calls;
+        assert.ok((await runSay(`/book ${key} run`)).includes("Finished.") && calls === before, "running again costs nothing");
+
+        assert.ok((await runSay(`/book ${key} redo 9`)).includes("1 to 3"));
+        await runSay(`/book ${key} redo 2`);
+        assert.equal(calls, before + 2, "redo reads one chapter, then the concepts");
+        assert.ok(notesOf(stored()!.id).concepts && notesOf(stored()!.id).version !== notes.version, "a redo opens your summary checks again");
+
+        assert.ok((await upload(`/book ${key}`)).includes("Same text as before") && notesOf(stored()!.id).chapters.size === 3);
+        await say(`/check ${key} 2 another printing, 1930`);
+        assert.ok((await runSay(`/book ${key} redo 1`)).includes("changed the edition check"));
+        await say(`/check ${key} 2 1925 printing`);
+      } finally {
+        globalThis.fetch = realFetch;
+        env.BOOK_RUN_MAX_TOKENS = limit;
+        for (const t of db.select({ id: bookTexts.id }).from(bookTexts).where(eq(bookTexts.bookKey, key)).all()) {
+          db.delete(bookNotes).where(eq(bookNotes.textId, t.id)).run();
+          db.delete(bookTexts).where(eq(bookTexts.id, t.id)).run();
+        }
+      }
+      for (const n of [1, 3, 4, 5, 6]) await say(`/check ${key} ${n} looked it up`);
+      ok("book summaries", "chapters, estimate, quotes checked, stop, resume, limit, redo, refusals");
+    }
+
+    // Script and cover checks: the operator's own list, read fresh, one plan at a time.
+    {
+      const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import("node:fs");
+      const { tmpdir } = await import("node:os");
+      const { join } = await import("node:path");
+      const { loadReviewList, setReviewRoot } = await import("../src/checks/review.js");
+      const { dossiers } = await import("../src/db/schema.js");
+      const shipped = loadReviewList("audiobooks");
+      assert.equal(shipped.error, "", `tenants/audiobooks/review-checks.yaml: ${shipped.error}`);
+      assert.deepEqual(loadReviewList("co-define"), { file: "tenants/co-define/review-checks.yaml", entries: [], error: "" }, "no file, no checks");
+
+      const dir = mkdtempSync(join(tmpdir(), "dm-review-"));
+      mkdirSync(join(dir, "audiobooks"));
+      const write = (text: string) => writeFileSync(join(dir, "audiobooks", "review-checks.yaml"), text);
+      setReviewRoot(dir);
+      const planJob = `ck${run}e`;
+      db.insert(jobs).values({ id: planJob, tenantSlug: "audiobooks", type: "episode", prompt: "plan", status: "completed", createdAt: now, updatedAt: now }).run();
+      const plan = (id: string, at: number) =>
+        db.insert(dossiers).values({ id, jobId: planJob, kind: "episode", topic: title, language: "my", payloadJson: JSON.stringify({ book: { title, author: "A. Writer" } }), createdAt: new Date(now.getTime() + at) }).run();
+      try {
+        write("script:\n  - id: names\n    check: Names are right\ncover:\n  - id: spacing\n    check: Nothing touches\n");
+        assert.ok(!(await say(`/check ${key}`)).includes("Names are right"), "nothing to review before a plan exists");
+        plan(`ck${run}a`, 0);
+        const list = await say(`/check ${key}`);
+        assert.ok(list.includes("Script\n7. ▫️ Names are right") && list.includes("Cover\n8. ▫️ Nothing touches"), list);
+        const done = await say(`/check ${key} 7 read against the 1925 copy`);
+        assert.ok(done.includes("Saved as verified by you") && done.includes("Script: 0 of 1 still open"), done);
+        assert.ok((await say(`/check ${key} 8 problem title lines touch`)).includes("Cover: 1 of 1 still open"));
+        assert.equal(open(), 0, "a cover problem is not a rights problem");
+
+        write("script:\n  - id: pace\n    check: The pace is calm\n  - id: names\n    check: Every name is right\n");
+        const edited = await say(`/check ${key}`);
+        assert.ok(edited.includes("7. ▫️ The pace is calm") && edited.includes("8. ✅ Every name is right"), `an edit shows at once and keeps what was recorded: ${edited}`);
+        assert.ok(!edited.includes("Nothing touches"), "a removed check leaves the list");
+
+        for (const [bad, why] of [
+          ["script:\n  - id: a\n    check: First one\n  - id: a\n    check: Second one\n", '"a" is used twice'],
+          ["script:\n  - id: Bad Id\n    check: First one\n", "script check 1, id"],
+          ["scripts:\n  - id: a\n", "scripts"],
+          ["script:\n  - id: a\n    check: Title: wrong\n", "review-checks.yaml"],
+        ] as const) {
+          write(bad);
+          const text = await say(`/check ${key}`);
+          assert.ok(text.includes("Your own checks are off") && text.includes(why) && text.includes("6. ✅"), text);
+        }
+        const before = rows().length;
+        assert.ok((await say(`/check ${key} 7 fine`)).includes("there is no item 7") && rows().length === before, "a broken list saves nothing");
+
+        write("script:\n  - id: names\n    check: Names are right\n");
+        plan(`ck${run}b`, 1000);
+        assert.ok((await say(`/check ${key}`)).includes("7. ▫️ Names are right"), "a new plan starts open");
+      } finally {
+        setReviewRoot();
+        rmSync(dir, { recursive: true, force: true });
+        db.delete(dossiers).where(eq(dossiers.jobId, planJob)).run();
+        db.delete(jobs).where(eq(jobs.id, planJob)).run();
+      }
+      ok("script and cover checks", "own list, edits apply at once, broken file reported, new plan reopens");
+    }
+
     // Posts: a check passes one claim of one job.
     const jobId = `ck${run}p`;
     const body = post("Save 62% on rent. We built Golden Duck.");

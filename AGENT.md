@@ -135,6 +135,20 @@ controls it through a Telegram bot. Tenant brand knowledge lives in
       changed. A new edition reopens translator, Myanmar and listener checks.
       `script_ready` and beyond need all six rights checks as well as the
       rights rule. Post claims warn but never block approval.
+    - **Script and cover checks** (`src/checks/review.ts`): the list belongs
+      to the operator, in `tenants/<slug>/review-checks.yaml`, read on every
+      call. Each is stored against one episode plan, so a new plan starts
+      open. They inform; they do not gate `/stage`. Report a broken file,
+      never fall back to a built-in list.
+    - **Book summaries** (`src/book/`, tables `book_texts`, `book_notes`):
+      the text comes from the operator, tied to their edition check. Refuse
+      it unless the edition is checked, no rights problem is recorded and the
+      rights rule allows a full reading. Nothing goes to the AI before
+      `/book <id> run`; a run stops at `BOOK_RUN_MAX_TOKENS`. A point survives
+      only if its quote is in its chapter word for word. Never fill a gap.
+    - **Database upgrades** (`src/db/client.ts`): `initDb()` saves a checked
+      copy first. A new rebuild must add its "is it current" test to
+      `pendingUpgrade()`; new tables are found by themselves.
     - **Claim checks** (`src/content/claims.ts`): plain text matching of a
       post's numbers and client names against quotes, the operator's brief
       and the workspace files. Computed when shown, never stored. A match is

@@ -1,10 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, desc, eq, sql } from "drizzle-orm";
 import { checkClaims, type ClaimCheck, type PostText } from "../content/claims.js";
 import { postSources } from "../content/post-sources.js";
 import { db, initDb } from "../db/client.js";
 import { books, dossiers, jobs, operatorChecks } from "../db/schema.js";
 import { loadTenant } from "../tenants/loader.js";
+import { loadReviewList, type ReviewEntry, type ReviewPart } from "./review.js";
+import { summaryVersion } from "../book/store.js";
 
 /**
  * The operator's own checks: the only thing that may be called "verified".
@@ -82,6 +84,47 @@ export function openRights(checks: Checks): string[] {
   return RIGHTS_ITEMS.filter((r) => checks.get(r.item)?.result !== "ok").map((r) => r.name);
 }
 
+export interface ReviewItem extends ReviewEntry {
+  /** Number to use with /check: they follow the rights items. */
+  n: number;
+  /** Stored key. Names the exact draft reviewed, so a new plan or summary starts open. */
+  item: string;
+  check?: OperatorCheck;
+}
+export interface Review {
+  file: string;
+  error: string;
+  items: ReviewItem[];
+}
+
+/** The operator's own checks for a book's latest episode plan and its finished summary. */
+export function reviewOf(tenantSlug: string, key: string, planId: string | null, checks: Checks): Review {
+  const { file, error, entries } = loadReviewList(tenantSlug);
+  const draft: Record<ReviewPart, string | null> = { script: planId, cover: planId, summary: summaryVersion(tenantSlug, key) };
+  const items = entries.filter((e) => draft[e.part]).map((e, i) => {
+    const item = `${e.part}:${draft[e.part]}:${e.id}`;
+    const check = checks.get(item);
+    return { ...e, n: RIGHTS_ITEMS.length + i + 1, item, ...(check ? { check } : {}) };
+  });
+  return { file, error, items };
+}
+
+/** The newest episode plan of a book: the one the Planner shows. */
+function latestPlan(tenantSlug: string, key: string): string | null {
+  const rows = db
+    .select({ id: dossiers.id, raw: dossiers.payloadJson })
+    .from(dossiers)
+    .innerJoin(jobs, eq(jobs.id, dossiers.jobId))
+    .where(and(eq(jobs.tenantSlug, tenantSlug), eq(dossiers.kind, "episode")))
+    .orderBy(desc(dossiers.createdAt), sql`dossiers.rowid DESC`)
+    .all();
+  const plan = rows.find((r) => {
+    const book = (JSON.parse(r.raw) as { book?: { title?: string; author?: string } }).book;
+    return book?.title && bookKey(book.title, book.author ?? "") === key;
+  });
+  return plan?.id ?? null;
+}
+
 export interface CheckedClaim extends ClaimCheck {
   /** Number to use with /check. Only claims without a source have one. */
   n?: number;
@@ -112,7 +155,10 @@ export interface Subject {
   kind: SubjectKind;
   id: string;
   title: string;
-  items: Array<{ item: string; label: string; check?: OperatorCheck }>;
+  /** `group` is counted on its own: open script checks never count as rights. */
+  items: Array<{ item: string; group: string; label: string; check?: OperatorCheck }>;
+  /** Something the operator must fix before the list is complete. */
+  warning?: string;
 }
 
 /** The book or post an ID names, in this workspace only. */
@@ -136,6 +182,7 @@ export function findSubject(tenantSlug: string, id: string): Subject | null {
         .filter((c) => c.n)
         .map((c) => ({
           item: claimItem(c),
+          group: "",
           label: `${c.text}: ${c.sentences.map((s) => `“${s}”`).join(" ")}`,
           ...(c.check ? { check: c.check } : {}),
         })),
@@ -156,14 +203,24 @@ export function findSubject(tenantSlug: string, id: string): Subject | null {
   if (!book?.title) return null;
   const key = bookKey(book.title, book.author ?? "");
   const checks = currentChecks(tenantSlug, "book", key);
+  const review = reviewOf(tenantSlug, key, latestPlan(tenantSlug, key), checks);
   return {
     kind: "book",
     id: key,
     title: book.author ? `${book.title}, ${book.author}` : book.title,
-    items: RIGHTS_ITEMS.map((r) => {
-      const check = checks.get(r.item);
-      return { item: r.item, label: r.name, ...(check ? { check } : {}) };
-    }),
+    items: [
+      ...RIGHTS_ITEMS.map((r) => {
+        const check = checks.get(r.item);
+        return { item: r.item, group: "Rights", label: r.name, ...(check ? { check } : {}) };
+      }),
+      ...review.items.map((r) => ({
+        item: r.item,
+        group: { script: "Script", cover: "Cover", summary: "Summary" }[r.part],
+        label: r.text,
+        ...(r.check ? { check: r.check } : {}),
+      })),
+    ],
+    ...(review.error ? { warning: `Your own checks are off. Fix ${review.file}: ${review.error}` } : {}),
   };
 }
 
@@ -234,9 +291,10 @@ export function subjectText(s: Subject): string {
     "",
     ...s.items.map(
       (i, k) =>
-        `${k + 1}. ${i.check ? STATE[i.check.result] : "▫️"} ${clip(i.label)}${i.check ? `\n   You: ${clip(i.check.note)}${i.check.sourceUrl ? ` ${i.check.sourceUrl}` : ""}` : ""}`
+        `${i.group && i.group !== s.items[k - 1]?.group ? `${k ? "\n" : ""}${i.group}\n` : ""}${k + 1}. ${i.check ? STATE[i.check.result] : "▫️"} ${clip(i.label)}${i.check ? `\n   You: ${clip(i.check.note)}${i.check.sourceUrl ? ` ${i.check.sourceUrl}` : ""}` : ""}`
     ),
     "",
+    ...(s.warning ? [`⚠️ ${s.warning}`, ""] : []),
     `Checked one? /check ${s.id} <number> <what you found> <link>`,
     `Found a problem? /check ${s.id} <number> problem <what is wrong>`,
   ].join("\n");
@@ -251,7 +309,7 @@ export function runCheck(tenantSlug: string, arg: string, checkedBy: string): st
   if (p.kind === "list") return subjectText(s);
   const target = s.items[p.n - 1];
   if (!target) return `⚠️ Not saved: there is no item ${p.n}.\n\n${subjectText(s)}`;
-  const before = openCount(s);
+  const before = openCount(s, target.group);
   recordCheck(tenantSlug, s, { item: target.item, result: p.result, note: p.note, sourceUrl: p.sourceUrl, checkedBy });
   const after = findSubject(tenantSlug, s.id)!;
   const reopened = s.items.filter((i) => i.check && !after.items.find((a) => a.item === i.item)?.check);
@@ -261,12 +319,17 @@ export function runCheck(tenantSlug: string, arg: string, checkedBy: string): st
     `Note: ${p.note}`,
     `Link: ${p.sourceUrl ?? "none"}`,
     ...(reopened.length ? [`Check again, because the edition changed: ${reopened.map((i) => i.label).join(", ")}`] : []),
-    `${openCount(after)} of ${after.items.length} still open${before === openCount(after) ? "" : ` (was ${before})`}.`,
+    stillOpen(after, target.group, before),
     `Wrong item? /uncheck ${s.id} ${p.n}`,
   ].join("\n");
 }
 
-const openCount = (s: Subject): number => s.items.filter((i) => i.check?.result !== "ok").length;
+const inGroup = (s: Subject, group: string) => s.items.filter((i) => i.group === group);
+const openCount = (s: Subject, group: string): number => inGroup(s, group).filter((i) => i.check?.result !== "ok").length;
+const stillOpen = (s: Subject, group: string, before?: number): string => {
+  const open = openCount(s, group);
+  return `${group ? `${group}: ` : ""}${open} of ${inGroup(s, group).length} still open${before === undefined || before === open ? "" : ` (was ${before})`}.`;
+};
 
 /** /uncheck, start to finish. Returns the reply. */
 export function runUncheck(tenantSlug: string, arg: string, checkedBy: string): string {
@@ -283,6 +346,6 @@ export function runUncheck(tenantSlug: string, arg: string, checkedBy: string): 
     `↩️ Taken back · ${s.title}`,
     `${m[2]}. ${target.label}`,
     ...(reopened.length ? [`Check again, because the edition changed: ${reopened.map((i) => i.label).join(", ")}`] : []),
-    `${openCount(after)} of ${after.items.length} still open.`,
+    stillOpen(after, target.group),
   ].join("\n");
 }

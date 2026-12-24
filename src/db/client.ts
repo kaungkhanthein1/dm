@@ -3,6 +3,7 @@ import { drizzle } from "drizzle-orm/better-sqlite3";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { env } from "../config.js";
+import { backupBeforeUpgrade } from "./backup.js";
 import * as schema from "./schema.js";
 
 const dbPath = resolve(env.DATABASE_PATH);
@@ -160,6 +161,29 @@ const OTHER_DDL = `
     CREATE INDEX IF NOT EXISTS idx_checks_subject
       ON operator_checks(tenant_slug, subject_kind, subject_id, checked_at);
 
+    CREATE TABLE IF NOT EXISTS book_texts (
+      id            TEXT PRIMARY KEY,
+      tenant_slug   TEXT NOT NULL REFERENCES tenants(slug),
+      book_key      TEXT NOT NULL,
+      file_name     TEXT NOT NULL,
+      sha256        TEXT NOT NULL,
+      edition_note  TEXT NOT NULL,
+      text          TEXT NOT NULL,
+      chapters_json TEXT NOT NULL,
+      created_at    INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_book_texts_book ON book_texts(tenant_slug, book_key, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS book_notes (
+      id           TEXT PRIMARY KEY,
+      text_id      TEXT NOT NULL REFERENCES book_texts(id),
+      chapter      INTEGER NOT NULL,
+      payload_json TEXT NOT NULL,
+      model        TEXT NOT NULL,
+      created_at   INTEGER NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_book_notes_chapter ON book_notes(text_id, chapter);
+
     CREATE TABLE IF NOT EXISTS source_registry (
       tenant_slug     TEXT NOT NULL REFERENCES tenants(slug),
       domain          TEXT NOT NULL,
@@ -183,14 +207,7 @@ function migrateJobsIfNeeded(): void {
     .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'jobs'")
     .get() as { sql?: string } | undefined;
   if (!row?.sql) return; // not created yet — JOBS_DDL below creates it
-  if (
-    row.sql.includes("'archived'") &&
-    row.sql.includes("'dossier'") &&
-    row.sql.includes("'scout'") &&
-    row.sql.includes("'episode'")
-  ) {
-    return; // current
-  }
+  if (jobsCurrent(row.sql)) return;
 
   console.log("[db] migrating jobs table (status/type CHECK) …");
   sqlite.pragma("foreign_keys = OFF");
@@ -220,7 +237,7 @@ function migrateDossiersIfNeeded(): void {
     .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'dossiers'")
     .get() as { sql?: string } | undefined;
   if (!row?.sql) return; // not created yet — DOSSIERS_DDL creates it below
-  if (row.sql.includes("'scout'")) return; // current
+  if (dossiersHaveKind(row.sql)) return; // current
 
   console.log("[db] migrating dossiers table (adding kind) …");
   sqlite.pragma("foreign_keys = OFF");
@@ -249,7 +266,7 @@ function migrateDossiersReviewedAt(): void {
     .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'dossiers'")
     .get() as { sql?: string } | undefined;
   if (!row?.sql) return; // not created yet — DOSSIERS_DDL creates it below
-  if (row.sql.includes("reviewed_at")) return; // current
+  if (dossiersHaveReview(row.sql)) return; // current
 
   console.log("[db] migrating dossiers table (adding reviewed_at) …");
   sqlite.pragma("foreign_keys = OFF");
@@ -269,11 +286,39 @@ function migrateDossiersReviewedAt(): void {
   }
 }
 
+// What counts as current. The migrations and the backup before them ask the same questions.
+const jobsCurrent = (sql: string): boolean =>
+  ["'archived'", "'dossier'", "'scout'", "'episode'"].every((v) => sql.includes(v));
+const dossiersHaveKind = (sql: string): boolean => sql.includes("'scout'");
+const dossiersHaveReview = (sql: string): boolean => sql.includes("reviewed_at");
+
+/** Tables initDb() would add or rebuild in a database that is already in use. */
+function pendingUpgrade(): string[] {
+  const rows = sqlite.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string; sql: string }>;
+  const have = new Map(rows.map((r) => [r.name, r.sql]));
+  const jobs = have.get("jobs");
+  if (!jobs) return []; // a new database: nothing to lose
+  const dossiers = have.get("dossiers");
+  const wanted = ["tenants", "dossiers", ...[...OTHER_DDL.matchAll(/CREATE TABLE IF NOT EXISTS (\w+)/g)].map((m) => m[1]!)];
+  return [
+    ...(jobsCurrent(jobs) ? [] : ["jobs"]),
+    ...(dossiers && !(dossiersHaveKind(dossiers) && dossiersHaveReview(dossiers)) ? ["dossiers"] : []),
+    ...wanted.filter((t) => !have.has(t)),
+  ];
+}
+
 /**
  * Idempotent bootstrap: create tables if they don't exist yet, migrate
  * older CHECK constraints, keep indices in sync.
  */
 export function initDb(): void {
+  // Before anything is changed. If the copy cannot be made this throws, and
+  // the database stays as it was.
+  const pending = pendingUpgrade();
+  if (pending.length) {
+    console.log(`[db] backup before upgrade saved: ${backupBeforeUpgrade(sqlite, dbPath)} (changing: ${pending.join(", ")})`);
+  }
+
   sqlite.exec(`
     CREATE TABLE IF NOT EXISTS tenants (
       slug        TEXT PRIMARY KEY,

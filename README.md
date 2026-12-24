@@ -97,7 +97,8 @@ npm run dev        # starts the Telegram bot (long polling)
 |---|---|
 | `/research <topic>` | Fetch + verify pages, build structured brief with evidence & ranked sources |
 | `/dossier <topic\|briefId>` | Build presentation dossier (summary, findings, references, talking points, PDF + Markdown; add `--my`/`--en`) |
-| `/check <id>` | List what a book or post still needs from you. Add a number and a note (and a link) to record a check; put `problem` before the note if it fails |
+| `/book <id>` | A book's chapters, estimate and progress. Add `run`, `stop` or `redo <n>`. Send a UTF-8 `.txt` with `/book <id>` as the caption to add the text (the edition check comes first) |
+| `/check <id>` | List what a book or post still needs from you. Add a number and a note (and a link) to record a check; put `problem` before the note if it fails. Your own script and cover checks come from `tenants/audiobooks/review-checks.yaml`; edits apply at once |
 | `/uncheck <id> <n>` | Take a check back. The history is kept |
 | `/reviewed <id>` | Clear the `Draft: needs narrator review` flag on a Burmese dossier and rebuild its PDF |
 | `/scout <topic>` | Rank candidate books for a channel workspace (rights-gated, auto-shelved) |
@@ -120,7 +121,7 @@ npm run dev        # starts the Telegram bot (long polling)
 1. Open the dashboard. **Today** (`/`) leads with your next decision and what stands behind it, then lists what waits after it. Failures, the standing-topic schedule and month-to-date cost are in **Activity** (`/jobs`, linked at the foot of every page).
 2. Before approving a post, fix or cut every number and client name listed as **without a source** (approval message, Today and the post's page). Only numbers and client names are checked, so read the rest yourself.
 3. Do not present a dossier marked **Quoted, not cross-checked** (`/dossier` PDFs and Telegram still call this "Thin"); find a second source rather than overriding the gate.
-4. For the channel workspace, open **Books** (`/books`) for the six things to prove before recording. dm never marks a book cleared: its rights notes are AI-written.
+4. Open the **Planner** (`/planner`) for the queue. In the channel workspace it also shows the active book’s five stages, starting with the six things to prove before recording. dm never marks a book cleared: its rights notes are AI-written.
 5. Labels mean the same everywhere and are explained in **Help** (`/help`). Only your own `/check` shows as "Verified by you". It records your judgement, not legal clearance, and notes are stored as plain text, so keep private details out.
 
 ### Backups & restore (SQLite)
@@ -385,7 +386,7 @@ DASHBOARD_PASSWORD=… npm run dev
 - Sign-in is a single password checked in constant time; the session is a
   24-hour HMAC-signed `HttpOnly` cookie, so a restart neither logs you out
   nor lets anyone forge one. Ten wrong passwords in ten minutes → 429.
-- Routes: `/` Today · `/library` · `/books` and `/books/<key>` (channel
+- Routes: `/` Today · `/planner` (+ `?book=<key>`) · `/library` · `/books` and `/books/<key>`, `/books/<key>/inside`, `/books/<key>/read/<n>` (channel
   workspaces) · `/dossiers/<id>` · `/research/<briefId>` · `/intel` ·
   `/help` · `/jobs` (+ `?status=`) · `/jobs/<id>` · `/assets/<path>` for
   PNGs · `/logout`. `/shelf` and `/guide` redirect to `/books` and `/help`. `/health` stays public JSON diagnostics.

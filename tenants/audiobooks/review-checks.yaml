@@ -1,0 +1,56 @@
+# Your script and cover checks. Edit this list freely: dm reads it again
+# every time, so a change shows on the next page load or /check. No restart.
+#
+# Each check has:
+#   id     a short name dm stores. Small letters, digits, _ and - only.
+#   check  what must be true. This is the line you see.
+#   how    optional: how to check it.
+#
+# To improve a check, reword "check" or "how" and keep the id: what you
+# already recorded stays. If it now asks something different, change the id
+# too, so it opens again. To add or remove a check, add or delete its lines.
+# /check numbers follow the order here, after the six rights checks.
+# Put text in "quotes" if it contains a colon.
+#
+# A new episode plan is a new script and cover, so all of these start open.
+
+script:
+  - id: opening_spoken
+    check: The opening sounds told, not read
+    how: Read it aloud once. Note any sentence you would not say to a listener.
+  - id: names
+    check: People and places are spelled right in Burmese
+    how: Compare every name with the text you will read from.
+  - id: story_facts
+    check: Each episode summary matches the book
+    how: Compare it with the pages that episode covers.
+  - id: length
+    check: The minutes fit what the title promises
+    how: Read one page aloud with a timer, then multiply. A full reading has to cover the whole book.
+  - id: other_script
+    check: No word from another language slipped in
+    how: Look for letters that are not Burmese, except names you chose to keep.
+
+cover:
+  - id: title
+    check: The Burmese title is right
+    how: Compare it with the title you will publish under.
+  - id: spacing
+    check: No letters touch or are cut off
+    how: Open the cover at full size and look at the marks above and below each line.
+  - id: author
+    check: The author's name is right
+    how: Compare it with the edition you chose.
+
+# These show once a book's chapter summaries are finished. Running or
+# redoing a chapter opens them again.
+summary:
+  - id: spot_check
+    check: Five points mean what their quotes say
+    how: Pick five from different chapters and read the passage around each quote.
+  - id: names
+    check: Names match your edition
+    how: Compare the characters listed with the text.
+  - id: nothing_big_missing
+    check: No important event or idea is missing
+    how: Read the chapters where points were dropped, or that look thin.

@@ -18,6 +18,8 @@ const envSchema = z.object({
   LLM_COST_USD_PER_1M_OUTPUT: z.coerce.number().min(0).default(0),
   /** Month-to-date spend alerts the admin chat once when this is crossed. 0 = no cap. */
   MONTHLY_BUDGET_USD: z.coerce.number().min(0).default(0),
+  /** Hard stop for one /book run, tokens in and out together. "run" again continues. */
+  BOOK_RUN_MAX_TOKENS: z.coerce.number().int().min(10_000).default(800_000),
 
   // Phase F: dossier reliability thresholds — below these a dossier is
   // labelled "thin" and never presented as presentation-ready.

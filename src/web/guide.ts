@@ -13,13 +13,14 @@ import { esc, layout, pageHead } from "./html.js";
 import { proofLabel, type Proof } from "./labels.js";
 
 /**
- * Help: one short page. What to do, what the labels mean, what dm cannot do.
+ * Help: the whole of dm in a few diagrams, for the person who presents it.
+ * Each part is also a slide, so "Present" walks through the same page.
  *
- * STEPS, LIMITS and FILES are a written judgement of the code. When a change
+ * The diagrams, LABELS, LIMITS and FILES are a written judgement of the code. When a change
  * closes a gap or opens one, edit the line and REVIEWED_ON in the same change.
  * "Settings and state" comes from config and the database and needs no upkeep.
  */
-const REVIEWED_ON = "2026-12-24";
+const REVIEWED_ON = "2026-12-25";
 
 /** Before this moment = left over from an earlier run of the app. */
 const BOOTED_AT = new Date(Date.now() - process.uptime() * 1000);
@@ -35,36 +36,152 @@ const table = (heads: string[], rows: string[][]): string =>
     )
     .join("")}</tbody></table>`;
 
-const STEPS = {
-  company: [
-    ["Send a brief in Telegram", "dm researches it, then writes a post for each channel with images."],
-    ["Open Today", "The next draft is on top, with what stands behind it and what you still have to check. Send /check and its ID to record what you find."],
-    ["Check, then decide in Telegram", "Approve, regenerate or save as a draft with the buttons under the post."],
-    ["For a client meeting", "Send /dossier and a topic. Copy its points or download the PDF from the Library."],
-  ],
+// ── Diagrams: plain HTML lists, so they fold to one column and read aloud in order ──
+
+type Who = "you" | "dm";
+interface Step {
+  who: Who;
+  name: string;
+  text: string;
+  command?: string;
+}
+
+const flow = (steps: Step[], end = ""): string =>
+  `<ol class="flow">${steps
+    .map(
+      (s) =>
+        `<li class="by-${s.who}"><p class="who">${s.who === "you" ? "You" : "dm"}</p><h4>${esc(s.name)}</h4><p>${esc(s.text)}</p>${
+          s.command ? `<p><code class="cmd">${esc(s.command)}</code></p>` : ""
+        }</li>`
+    )
+    .join("")}${end}</ol>`;
+
+/** The end of a diagram that splits in two. */
+const fork = (yes: [string, string], no: [string, string]): string =>
+  `<li class="fork"><div><h4>✓ ${esc(yes[0])}</h4><p>${esc(yes[1])}</p></div><div><h4>✕ ${esc(no[0])}</h4><p>${esc(no[1])}</p></div></li>`;
+
+const JOURNEY: Record<"company" | "channel", Array<{ name: string; steps: Step[] }>> = {
   channel: [
-    ["Send /scout and a topic in Telegram", "dm ranks books and notes what it read about their rights."],
-    ["Open Books", "Each book lists the six things to prove before you record it. Send /check and the book’s ID to record each one."],
-    ["Send /episode with the scout’s ID and #1", "You get an episode plan, a Burmese script opening and a cover."],
-    ["Read every Burmese draft yourself", "Then send /reviewed and the dossier’s ID. It stays a draft until you do."],
+    {
+      name: "First, understand the book",
+      steps: [
+        { who: "you", name: "Ask for books", text: "Name a topic. dm suggests books.", command: "/scout <topic>" },
+        { who: "you", name: "Check the rights", text: "Six checks. Start with the exact edition.", command: "/check <id>" },
+        { who: "you", name: "Send the book", text: "A .txt file with this caption. Look at the chapters and the estimate, then add run.", command: "/book <id>" },
+        { who: "dm", name: "Summarize it", text: "The full book in short, its core concepts and every chapter, each point with a quote." },
+      ],
+    },
+    {
+      name: "Then, make the episode",
+      steps: [
+        { who: "dm", name: "Draft the episode", text: "A plan, a Burmese opening and a cover. The Planner shows the exact command.", command: "/episode" },
+        { who: "you", name: "Read and correct", text: "Read the draft against the book. Then mark it as read.", command: "/reviewed <id>" },
+        { who: "you", name: "Record", text: "Outside dm, and only when all six rights checks are done." },
+        { who: "you", name: "Tell dm", text: "Move the book on, so the Planner stays right.", command: "/stage <book> recorded" },
+      ],
+    },
+  ],
+  company: [
+    {
+      name: "From a brief to a post",
+      steps: [
+        { who: "you", name: "Send a brief", text: "One message in Telegram, in your own words.", command: "/create <brief>" },
+        { who: "dm", name: "Research and draft", text: "A post for each channel, with images." },
+        { who: "you", name: "Check the claims", text: "Today shows what is still open.", command: "/check <id>" },
+        { who: "you", name: "Decide", text: "Approve, regenerate or save, with the buttons under the post." },
+        { who: "dm", name: "Post it", text: "Only where a channel is connected and posting is on. See the settings below." },
+      ],
+    },
   ],
 };
 
-const LABELS: Array<[Proof, string]> = [
-  ["quoted", "dm read a page and saved a passage from it. The passage is real. Whether it is right is still your call."],
-  ["record", "A fact from dm’s database or your own files, such as a date, a count or a case study."],
-  ["unverified", "Written by AI, or found once. The line says what to check."],
-  ["missing", "Nothing on file."],
-  ["you", "You checked it and recorded it with /check in Telegram. Your note, link and date are shown. It is your judgement, not legal clearance."],
+/** How dm decides what may carry a quote. */
+const PROOF_FLOW = {
+  channel: {
+    title: "Where a summary point comes from",
+    html: flow(
+      [
+        { who: "dm", name: "Split", text: "Your file is cut into its chapters. No AI." },
+        { who: "dm", name: "Read", text: "The AI writes a point and copies the words behind it." },
+        { who: "dm", name: "Look it up", text: "Code searches for those words in that same chapter." },
+      ],
+      fork(["Found", "The point is kept, with its quote."], ["Not found", "The point is dropped, and counted."])
+    ),
+    yours: "So the passage is real. Whether the point reads it correctly is for you to judge: follow “See it in the book”.",
+  },
+  company: {
+    title: "How a claim in a post is checked",
+    html: flow(
+      [
+        { who: "dm", name: "Draft", text: "The AI writes the post." },
+        { who: "dm", name: "Pick out", text: "Code lists its numbers and client names." },
+        { who: "dm", name: "Look it up", text: "Code searches your brief, your files and the saved quotes." },
+      ],
+      fork(["Found", "The matching words are shown beside it."], ["Not found", "It is flagged for you to check."])
+    ),
+    yours: "So the same words exist. Whether the claim is true is for you to judge. Other claims are not checked at all.",
+  },
+};
+
+const LABELS: Array<[Proof, string, string]> = [
+  ["you", "Yes.", "You checked it with /check. Your note and date are shown. It is your judgement, not legal clearance."],
+  ["record", "Yes, as a fact from your own records.", "A date, a count or a case study from dm’s database or your files."],
+  ["quoted", "Read the quote first. Then say where it comes from.", "The passage is real. Whether it is right is your call."],
+  ["unverified", "Not yet.", "Written by AI, or found only once. The line says what to check."],
+  ["missing", "No.", "Nothing is on file. Leave it out."],
 ];
 
-const LIMITS = [
-  "dm compares only the numbers and client names in a post with its quotes, your brief and your files. A match means the same text was found, not that the claim is true. Read every post before you approve it.",
-  "Rights notes on books are AI-written and carry no quotes. Never record on the strength of one.",
-  "Burmese drafts can contain a word from another script.",
-  "Live posting has been tested against stand-in services only, never a real page. Facebook and LinkedIn get one image, X and Threads are copy and paste.",
-  "The monthly budget warns you. It does not stop spending.",
-  "The deploy setup has no HTTPS, so the dashboard password travels unencrypted. Backups stay on the same server and are lost with it.",
+const PAGES: Record<"company" | "channel", string[][]> = {
+  channel: [
+    ["What needs me now?", '<a href="/">Today</a>'],
+    ["Which book is next, and what is left to do?", '<a href="/planner">Planner</a>'],
+    ["What is this book about? Can I read it?", '<a href="/books">Books</a>, then Inside the book'],
+    ["Where is that older draft?", '<a href="/library">Library</a>'],
+  ],
+  company: [
+    ["What needs me now?", '<a href="/">Today</a>'],
+    ["Where is that post or dossier?", '<a href="/library">Library</a>'],
+    ["What can I show in a client meeting?", 'Send /dossier and a topic, then open it in the <a href="/library">Library</a>'],
+    ["What ran, and what failed?", '<a href="/jobs">Activity</a>'],
+  ],
+};
+
+const LIMITS: Array<[string, string[]]> = [
+  [
+    "Always check these yourself",
+    [
+      "Every post, before you approve it. A match means the same words were found, not that a claim is true.",
+      "Rights notes on books. They are AI-written and carry no quotes. Never record on the strength of one.",
+      "Burmese drafts. They can contain a word from another script.",
+      "Summaries. The quote is real, but the point beside it can still be wrong.",
+    ],
+  ],
+  [
+    "Not built yet",
+    [
+      "Episode plans do not use the book’s summaries or full text yet.",
+      "Books and posts have no planned date. Only scheduled topics have one.",
+      "Facebook and LinkedIn get one image. X and Threads are copy and paste.",
+      "Live posting has been tested against stand-in services only, never a real page.",
+    ],
+  ],
+  [
+    "Take care",
+    [
+      "The monthly budget warns you. It does not stop spending. Only a book run has a hard limit.",
+      "The deploy setup has no HTTPS, so the dashboard password travels unencrypted.",
+      "Backups stay on the same server and are lost with it.",
+    ],
+  ],
+];
+
+/** The five Planner stages: what is wired to real data, and what needs building. */
+const STAGE_GAPS = [
+  ["Rights and edition", "Your six checks and dm’s own rule.", "Nothing."],
+  ["Source and translation", "The scout’s page, your edition check, the full book, and summaries with quotes.", "Recording a Burmese translation, its translator and its licence."],
+  ["Episodes and narration", "The plan, script opening, narrator notes and your own script checks.", "A full script, and saving your corrections to a draft."],
+  ["Cover", "The draft cover, your own cover checks, and a warning while its badge is not cleared.", "A badge that follows your checks."],
+  ["Publish and export", "The stage you set and the publishing mode.", "Storing audio, exporting an audiobook and publishing it."],
 ];
 
 // ── Files behind each output ───────────────────────────────────────────
@@ -108,6 +225,11 @@ const FILES: Array<{ goal: string; files: string[]; how: string }> = [
     goal: "Post images",
     files: ["src/render/design.ts", "src/render/templates.ts"],
     how: "The first picks and trims the words, the second sets the slide layout.",
+  },
+  {
+    goal: "Your script, cover and summary checks",
+    files: ["tenants/audiobooks/review-checks.yaml"],
+    how: "The list the Planner and /check show after the six rights checks. No restart needed for this one.",
   },
   {
     goal: "Episode plans and covers",
@@ -177,18 +299,31 @@ export function helpPage(ws: string): string {
   const c = jobCounts(ws);
   const channel = listTenants().includes(ws) && loadTenant(ws).kind === "channel";
 
-  const body = `${pageHead("Help", "How to use dm, what its labels mean, and what it cannot do yet.")}
-  <section><h2 id="use">Using ${channel ? "the audiobook desk" : "dm for marketing"}</h2>
-  <ol class="steps">${STEPS[channel ? "channel" : "company"]
-    .map(([what, why]) => `<li><strong>${esc(what)}.</strong> ${esc(why)}</li>`)
-    .join("")}</ol></section>
+  const kind = channel ? "channel" : "company";
+  const proof = PROOF_FLOW[kind];
+  const slide = (id: string, title: string, html: string): string =>
+    `<section data-slide data-title="How dm works"><h2 id="${id}">${esc(title)}</h2>${html}</section>`;
 
-  <section><h2 id="labels">What the labels mean</h2>
-  <ul class="proofs">${LABELS.map(([k, text]) => `<li>${proofLabel(k)}<div><p>${esc(text)}</p></div></li>`).join("")}</ul></section>
+  const body = `${pageHead("Help", "dm finds and drafts. You check and decide.", `<div class="act"><button type="button" class="btn" data-present>Present this page</button></div>`)}
+  <div class="present wide">
+  ${JOURNEY[kind]
+    .map((j, i) =>
+      slide(i ? `use-${i + 1}` : "use", j.name, `${flow(j.steps)}<p class="hint">Filled steps are yours. Outlined steps are dm’s.</p>`)
+    )
+    .join("")}
+  ${slide("labels", "Can I say this out loud?", `<ul class="proofs">${LABELS.map(
+    ([k, answer, text]) => `<li>${proofLabel(k)}<div><p><strong>${esc(answer)}</strong></p><p class="do">${esc(text)}</p></div></li>`
+  ).join("")}</ul>`)}
+  ${slide("proof", proof.title, `${proof.html}<p class="hint">${esc(proof.yours)}</p>`)}
+  ${slide("pages", "Which page do I open?", `<dl class="kv ask">${PAGES[kind].map(([q, where]) => `<dt>${esc(q!)}</dt><dd>${where}</dd>`).join("")}</dl>`)}
+  ${slide("limits", "What dm cannot do for you", `<div class="three">${LIMITS.map(
+    ([name, items]) => `<div><h3>${esc(name)}</h3><ul>${items.map((l) => `<li>${esc(l)}</li>`).join("")}</ul></div>`
+  ).join("")}</div>`)}
+  </div>
+  <p class="hint">Written from the code on ${REVIEWED_ON}. It does not update itself.</p>
 
-  <section><h2 id="limits">What dm cannot do yet</h2>
-  <ul>${LIMITS.map((l) => `<li>${esc(l)}</li>`).join("")}</ul>
-  <p class="hint">Written from the code on ${REVIEWED_ON}. It does not update itself.</p></section>
+  ${channel ? `<details><summary id="planner">Planner stages: what works and what needs a rebuild</summary>
+  ${table(["Stage", "Works now", "Needs a rebuild"], STAGE_GAPS.map((r) => r.map(esc)))}</details>` : ""}
 
   <section><h2 id="now">Settings and state</h2>
   <dl class="kv">

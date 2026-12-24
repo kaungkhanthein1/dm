@@ -11,9 +11,10 @@ import { bookRightsSchema, readingDecision, type BookRights } from "../channel/r
 import { nextStep, stageIndex, type ShelfBook } from "../channel/shelf.js";
 import { checkHint, copyBtn, layout, pageHead, safeLink, timeTag } from "./html.js";
 import { esc, proofLabel, proofList, type ProofItem } from "./labels.js";
+import { textProof, type InsideData } from "./inside.js";
 import { operatorProof, type Decision, type TodayRow } from "./today.js";
 
-type Channel = Parameters<typeof readingDecision>[1];
+export type Channel = Parameters<typeof readingDecision>[1];
 
 /** One `dossiers` row of kind scout or episode, payload already parsed. */
 export interface SavedPayload {
@@ -52,6 +53,9 @@ export interface EpisodePlanRef {
   mode: string;
   /** AI-drafted Burmese title of the first episode. */
   titleMy: string;
+  /** AI-drafted script opening and narrator notes. */
+  opening: string;
+  notes: string;
 }
 
 export interface BookView {
@@ -66,6 +70,8 @@ export interface BookView {
   dmAllows: boolean;
   /** Newest first. */
   sightings: Sighting[];
+  /** In the newest scout, so /shortlist can reach it by rank. */
+  inLatestScout: boolean;
   /** Newest first. */
   plans: EpisodePlanRef[];
   shelf: ShelfBook | null;
@@ -99,6 +105,7 @@ export function collectBooks(
     sourceUrl: "",
     dmAllows: false,
     sightings: [],
+    inLatestScout: false,
     plans: [],
     shelf: null,
     coverUrl: null,
@@ -154,12 +161,15 @@ export function collectBooks(
       minutes: eps.reduce((sum, x) => sum + (Number(x.minutes) || 0), 0),
       mode: String(e.payload.mode ?? ""),
       titleMy: String((e.payload.titles as { my?: unknown } | undefined)?.my ?? ""),
+      opening: String(e.payload.scriptOpening ?? "").trim(),
+      notes: String(e.payload.notes ?? "").trim(),
     });
   }
 
   const views = [...byId.values()];
   for (const v of views) {
     v.checks = checksFor(v.key);
+    v.inLatestScout = Boolean(scouts[0]) && v.sightings[0]?.scoutId === scouts[0]!.id;
     v.dmAllows = readingDecision(v.rights, channel).allowed;
     v.coverUrl = v.plans[0] ? coverFor(v.plans[0].jobId) : null;
   }
@@ -172,7 +182,7 @@ export function collectBooks(
 
 const words = (status: string): string => status.replace(/_/g, " ");
 
-function hostOf(url: string): string {
+export function hostOf(url: string): string {
   try {
     return new URL(url).hostname.replace(/^www\./, "");
   } catch {
@@ -195,9 +205,10 @@ export function rightsProofs(v: BookView): RightsProof[] {
   });
 }
 
-export const hasProblem = (v: BookView): boolean => [...v.checks.values()].some((c) => c.result === "problem");
-const passed = (v: BookView): number => RIGHTS_ITEMS.length - openRights(v.checks).length;
-const allPassed = (v: BookView): boolean => openRights(v.checks).length === 0;
+/** A rights problem. Problems in the script or cover are fixable and never demote a book. */
+export const hasProblem = (v: BookView): boolean => RIGHTS_ITEMS.some((r) => v.checks.get(r.item)?.result === "problem");
+export const passed = (v: BookView): number => RIGHTS_ITEMS.length - openRights(v.checks).length;
+export const allPassed = (v: BookView): boolean => openRights(v.checks).length === 0;
 
 /** What dm's AI-written rights record says about each item. */
 function noteProofs(v: BookView): Record<RightsItem, RightsProof> {
@@ -270,6 +281,18 @@ export function stillToDecide(v: BookView): boolean {
   return !v.shelf || stageIndex(v.shelf.stage) < stageIndex("recorded");
 }
 
+/**
+ * The one queue order, for Today and the Planner: problems last, then the
+ * furthest stage, then the scout's order. A book not on the shelf counts as
+ * scouted. The sort is stable, so equal books keep the order they came in.
+ */
+export function queueBooks(books: BookView[]): BookView[] {
+  const at = (v: BookView): number => (v.shelf ? stageIndex(v.shelf.stage) : 0);
+  return books
+    .filter(stillToDecide)
+    .sort((a, b) => Number(hasProblem(a)) - Number(hasProblem(b)) || at(b) - at(a));
+}
+
 const readingNote = (v: BookView): string =>
   v.dmAllows ? "dm suggests a full reading. That is not a check by you." : "Commentary only, by dm’s own rule";
 
@@ -317,7 +340,7 @@ export function bookDecision(v: BookView, position: string): Decision {
   };
 }
 
-const coverCaption = (v: BookView): string =>
+export const coverCaption = (v: BookView): string =>
   v.plans[0]?.mode === "full-reading" && !allPassed(v)
     ? "AI draft cover. Its “Full reading” badge is not cleared."
     : "AI draft cover.";
@@ -344,22 +367,42 @@ export function booksPage(books: BookView[]): string {
   );
 }
 
-/** The next Telegram step dm can offer. None that commits to recording before all six checks. */
-function nextCommand(v: BookView, channel: Channel): string {
-  if (v.shelf) {
-    if (stageIndex(v.shelf.stage) >= stageIndex("episode_plan") && !allPassed(v)) return "";
-    const step = nextStep(v.shelf, channel, openRights(v.checks));
-    return step.kind === "command" ? step.command : "";
+/**
+ * The next Telegram step for a book, or what blocks it. Never both, and never
+ * a command that commits to recording before all six checks.
+ */
+export function nextMove(v: BookView, channel: Channel): { command: string; blocked: string } {
+  const go = (command: string) => ({ command, blocked: "" });
+  const stop = (blocked: string) => ({ command: "", blocked });
+  if (hasProblem(v)) {
+    const names = RIGHTS_ITEMS.filter((r) => v.checks.get(r.item)?.result === "problem").map((r) => r.name);
+    return stop(`You found a problem: ${names.join(", ")}.`);
   }
-  const last = v.sightings[0];
-  return last && !v.plans.length ? `/episode ${last.jobId} #${last.rank}` : "";
+  if (!v.shelf) {
+    const last = v.sightings[0];
+    // /shortlist reads only the newest scout, so an older rank would pick another book.
+    if (last && v.inLatestScout) return go(`/shortlist ${last.rank}`);
+    return go(last && !v.plans.length ? `/episode ${last.jobId} #${last.rank}` : "");
+  }
+  if (stageIndex(v.shelf.stage) >= stageIndex("episode_plan") && v.shelf.stage !== "published") {
+    const rule = readingDecision(v.shelf.rights, channel);
+    const why = [
+      allPassed(v) ? "" : `${plural(openRights(v.checks).length, "rights check")} not passed by you.`,
+      rule.allowed ? "" : `dm’s own rule says commentary only: ${rule.reason.split(" — ")[0]}.`,
+    ].filter(Boolean);
+    if (why.length) return stop(why.join(" "));
+  }
+  // A plan is already drafted: move on with it instead of paying for another.
+  if (v.shelf.stage === "shortlisted" && v.plans.length) return go(`/stage ${v.shelf.id} episode_plan`);
+  const step = nextStep(v.shelf, channel, openRights(v.checks));
+  return go(step.kind === "command" ? step.command : "");
 }
 
-export function bookPage(v: BookView, channel: Channel): string {
+export function bookPage(v: BookView, channel: Channel, inside: InsideData): string {
   const proofs = rightsProofs(v);
   const host = hostOf(v.sourceUrl);
   const plan = v.plans[0];
-  const command = nextCommand(v, channel);
+  const { command } = nextMove(v, channel);
   const allowed = v.sightings.filter((s) => s.allowed).length;
   const cover = v.coverUrl
     ? `<figure><a href="${esc(v.coverUrl)}" data-preview="${esc(v.coverUrl)}"><img src="${esc(v.coverUrl)}" alt="Draft Burmese cover"></a><figcaption>${esc(coverCaption(v))}</figcaption></figure>`
@@ -429,6 +472,8 @@ export function bookPage(v: BookView, channel: Channel): string {
        }</div>
        <div><h3>The Burmese text</h3>${textBlock}</div>
      </div></section>
+
+     <section><h2>Inside the book</h2>${proofList([textProof(v, inside)])}</section>
 
      <section><h2>Why it was suggested</h2><div class="two">
        <div>${

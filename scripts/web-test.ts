@@ -13,6 +13,7 @@ import { initDb, db } from "../src/db/client.js";
 import { approvals, books, budgetAlerts, dossiers, jobs, llmUsage, publications, researchBriefs, tenants } from "../src/db/schema.js";
 import { createHandler } from "../src/web/server.js";
 import { SESSION_COOKIE } from "../src/web/auth.js";
+import { OUTPUT_ROOT } from "../src/render/renderer.js";
 import { env } from "../src/config.js";
 
 initDb();
@@ -828,11 +829,13 @@ async function run(): Promise<void> {
         pdBook.includes("That is not a check by you.") &&
         !/eligible|cleared for|>\s*Ready\s*</i.test(pdBook)
     );
+    // The six rights checks only: the book text has its own section below them.
+    const rightsPart = pdBook.slice(pdBook.indexOf("<main"), pdBook.indexOf("<h2>If it clears</h2>"));
     const main = pdBook.slice(pdBook.indexOf("<main"), pdBook.indexOf("</main>"));
     check(
       "book page lists six proofs: noted ones unverified, the rest missing",
-      (main.match(/<li><span class="proof proof-unverified"/g) ?? []).length === 4 &&
-        (main.match(/<li><span class="proof proof-missing"/g) ?? []).length === 2 &&
+      (rightsPart.match(/<li><span class="proof proof-unverified"/g) ?? []).length === 4 &&
+        (rightsPart.match(/<li><span class="proof proof-missing"/g) ?? []).length === 2 &&
         !main.includes("proof-you")
     );
     // The operator's own checks replace dm's notes, escaped, and only theirs say verified.
@@ -881,6 +884,8 @@ async function run(): Promise<void> {
       id, jobId: "wt-ch-scout-01", kind: "scout" as const, topic: "Repeat scout", language: "my" as const,
       payloadJson: JSON.stringify({ books }), createdAt: new Date(NOW + offset),
     });
+    // The database persists: clear what a crashed run may have left behind.
+    for (const id of ["wt-rep-1", "wt-rep-2", "wt-pl-old", "wt-pl-new", "wt-pl-plan"]) await db.delete(dossiers).where(eq(dossiers.id, id));
     await db.insert(dossiers).values([
       scoutRow("wt-rep-1", [scouted("Repeat Me", 1, "public_domain", true)], 5000),
       scoutRow("wt-rep-2", [scouted("repeat  me", 1, "unknown", false)], 6000),
@@ -896,7 +901,249 @@ async function run(): Promise<void> {
         repBooks!.includes("Scouts disagreed on its rights: unknown, public domain.")
     );
     check("repeats collapse in the Library", repLib!.includes("Latest of 2 versions"));
-    check("channel Today leads with the top scouted book", repToday!.includes("Can you narrate repeat  me? Not proven yet."));
+    check(
+      "channel Today leads with the furthest book, scouted ones after it",
+      repToday!.includes("Can you narrate မြန်မာဝတ္ထု? Not proven yet.") && repToday!.includes("<h3>repeat  me</h3>")
+    );
+
+    // 8b-2. Planner: queue order, five stages, exact commands, and nothing claimed that dm cannot know.
+    const planner = async (c: string, q = ""): Promise<string> => {
+      const b = await (await get(`/planner${q}`, c)).text();
+      return b.slice(b.indexOf("<main"), b.indexOf("</main>"));
+    };
+    check("/planner without a session → login", (await get("/planner")).status === 302);
+    const { bookKey } = await import("../src/checks/checks.js");
+    const plKey = bookKey("Plan Me", "Test Author");
+    const evil = "<img src=x onerror=alert(1)>";
+    await db.insert(jobs).values({
+      id: "wt-pl-ep-01", tenantSlug: "audiobooks", type: "episode", prompt: "episode plan", status: "completed",
+      createdAt: new Date(NOW), updatedAt: new Date(NOW),
+    }).onConflictDoNothing();
+    await db.insert(dossiers).values([
+      scoutRow("wt-pl-old", [scouted("Older Find", 1, "public_domain", true)], 7000),
+      scoutRow("wt-pl-new", [scouted("Plan Me", 1, "unknown", false), scouted("Fresh Find", 2, "unknown", false)], 8000),
+      {
+        id: "wt-pl-plan", jobId: "wt-pl-ep-01", kind: "episode", topic: "Plan Me", language: "my", createdAt: new Date(NOW + 9000),
+        payloadJson: JSON.stringify({
+          ...episodePayload, mode: "full-reading", book: { title: "Plan Me", author: "Test Author" }, scriptOpening: `မင်္ဂလာပါ ${evil}`, notes: evil,
+        }),
+      },
+    ]);
+    const coverDir = join(OUTPUT_ROOT, "audiobooks", "wt-pl-ep-01");
+    mkdirSync(coverDir, { recursive: true });
+    writeFileSync(join(coverDir, "cover.png"), "png");
+    const order = (b: string, names: string[]): boolean => {
+      const at = names.map((n) => b.indexOf(`>${n}</a></h3>`));
+      return at.every((x, i) => x > 0 && (i === 0 || x > at[i - 1]!));
+    };
+    const pl = await planner(channelWs);
+    check(
+      "Planner queue: furthest stage first, then the newest scout's order",
+      order(pl, ["မြန်မာဝတ္ထု", "Old Burmese Classic", "Plan Me", "Fresh Find", "Older Find"])
+    );
+    check(
+      "Planner marks one active item and says why it is blocked",
+      (pl.match(/>Active(, blocked)?</g) ?? []).length === 1 && pl.includes(">Active, blocked<") &&
+        pl.includes("6 rights checks not passed by you. dm’s own rule says commentary only: rights unverified or verification stale.")
+    );
+    const rowsOf = pl.split('<div class="row">').slice(1, 6);
+    check(
+      "Planner rows say commentary only for every book but the one dm's rule allows",
+      rowsOf.length === 5 && rowsOf.every((r) => r.includes("Commentary only, by dm’s own rule.") !== r.includes(">Old Burmese Classic<"))
+    );
+    const plNav = await (await get("/planner", channelWs)).text();
+    check(
+      "Planner is in both workspaces' nav, active on its own page",
+      plNav.includes('<a href="/planner" class="on">Planner</a>') && coNav.includes('<a href="/planner">Planner</a>')
+    );
+    const picked = await planner(channelWs, `?book=${plKey}`);
+    check(
+      "Planner shows the five stages in order",
+      ["1. Rights and edition", "2. Source and translation", "3. Episodes and narration", "4. Cover", "5. Publish and export"]
+        .map((n) => picked.indexOf(`<span>${n}</span>`)).every((x, i, a) => x > 0 && (i === 0 || x > a[i - 1]!))
+    );
+    check(
+      "Planner gives an exact /check command per item, edition first",
+      [1, 2, 3, 4, 5, 6].every((n) => picked.includes(`data-copy="/check ${plKey} ${n}"`)) && picked.includes("Do item 2, the exact edition, first.")
+    );
+    check(
+      "Planner: a drafted plan is reused, an old scout's rank is never offered to /shortlist",
+      picked.includes('data-copy="/shortlist 1"') && pl.includes('data-copy="/shortlist 2"') &&
+        picked.includes('<strong>Next in Telegram:</strong> <code class="cmd">/shortlist 1</code>') &&
+        (await planner(channelWs, `?book=${bookKey("Older Find", "Test Author")}`)).includes('<strong>Next in Telegram:</strong> <code class="cmd">/episode wt-ch-scout-01 #1</code>')
+    );
+    check(
+      "Planner warns about an uncleared Full reading badge and names what is missing",
+      picked.includes("Badge not cleared") && picked.includes("Do not publish this cover. 0 of 6") && picked.includes("No recording is on file.") &&
+        picked.includes("The plan holds only an opening.") && picked.includes("dm’s own rule now says commentary only.") &&
+        !picked.includes("proof-you")
+    );
+    check("Planner escapes drafts", picked.includes("&lt;img src=x") && !picked.includes("<img src=x"));
+    check(
+      "Planner flags what dm cannot do in stages 2 to 5",
+      (picked.match(/dm can’t do this yet:/g) ?? []).length === 4 && (await (await get("/help", channelWs)).text()).includes("Needs a rebuild")
+    );
+
+    // Inside the book: what is on file, each point beside its quote, nothing claimed for the rest.
+    {
+      const { saveText, saveNotes } = await import("../src/book/store.js");
+      const { splitChapters } = await import("../src/book/split.js");
+      const { bookTexts, bookNotes } = await import("../src/db/schema.js");
+      const inside = async (c = channelWs): Promise<{ status: number; body: string }> => {
+        const r = await get(`/books/${plKey}/inside`, c);
+        const b = await r.text();
+        return { status: r.status, body: r.status === 200 ? b.slice(b.indexOf("<main"), b.indexOf("</main>")) : b };
+      };
+      check("inside a book: login first, own workspace only", (await get(`/books/${plKey}/inside`)).status === 302 && (await inside(cookie)).status === 404);
+      check("no text on file reads as Missing, with the caption to send", (await inside()).body.includes("No text on file") && picked.includes(`data-copy="/book ${plKey}"`));
+      const body = "He walked on slowly and said nothing at all. ".repeat(8);
+      const text = `Chapter 1 <b>\n\n${body}\n\nChapter 2\n\n${body}`;
+      recordCheck("audiobooks", { kind: "book", id: plKey }, { item: "edition", result: "ok", note: "1914 <i>H</i>", ...by });
+      const { id } = saveText("audiobooks", plKey, { fileName: "<b>x.txt", text, editionNote: "1914 <i>H</i>", split: splitChapters(text) });
+      saveNotes(id, 1, { points: [{ point: "He <u>walks</u>", quote: "He walked on <u>slowly" }, { point: "Slowly", quote: "He walked on slowly" }], dropped: 2 }, "m");
+      const half = (await inside()).body;
+      check(
+        "a half-finished summary shows its quotes, what was dropped and what is missing, escaped",
+        half.includes("He &lt;u&gt;walks&lt;/u&gt;") && half.includes("2 points dropped") && half.includes("Missing, not summarized yet") && half.includes("Missing, not made yet") && !/<u>|<b>x|<i>H/.test(half)
+      );
+      check("Planner shows how far the summary is", (await planner(channelWs, `?book=${plKey}`)).includes("1 of 2 chapters summarized"));
+      saveNotes(id, 2, { points: [], dropped: 1 }, "m");
+      saveNotes(id, 0, { overview: [{ point: "He <u>stays</u> quiet", chapter: 1, quote: "said nothing at all" }], concepts: [{ kind: "theme", name: "Silence", explanation: "He is quiet.", evidence: [{ chapter: 1, quote: "said nothing at all" }] }], dropped: 0 }, "m");
+      const full = (await inside()).body;
+      check("the full book in short is told with quotes, and can be presented", full.includes("The full book in short") && full.includes("He &lt;u&gt;stays&lt;/u&gt; quiet") && full.includes("data-present") && !half.includes("data-present"));
+      const read = async (n: number | string, c = channelWs) => { const r = await get(`/books/${plKey}/read/${n}`, c); return { status: r.status, body: await r.text() }; };
+      const page1 = (await read(1)).body;
+      check(
+        "the full book reads chapter by chapter, escaped, with quoted passages marked",
+        !page1.includes('id="q-1"') && page1.includes('<mark id="q-2">He walked on slowly</mark>') && page1.includes("said nothing at all.") &&
+          page1.includes("Chapter 1 &lt;b&gt;") && !page1.includes("<b>x") && page1.includes(`href="/books/${plKey}/read/2"`) && full.includes(`href="/books/${plKey}/read/1#q-1"`)
+      );
+      check(
+        "the reader needs a login, its own workspace and a real chapter",
+        (await get(`/books/${plKey}/read/1`)).status === 302 && (await read(1, cookie)).status === 404 && (await read(3)).status === 404 && (await read(0)).status === 404
+      );
+      const { chapterHtml } = await import("../src/web/reader.js");
+      check(
+        "reader keeps every word, joins wrapped lines, keeps verse and marks across line breaks",
+        chapterHtml(`A long line of prose that was wrapped by the file at\nabout seventy <i>letters</i> here.\n\nshort verse\nline two\n\nLast.`, ["wrapped by the file at about seventy", "gone entirely from here"]) ===
+          `<p>A long line of prose that was <mark id="q-1">wrapped by the file at\nabout seventy</mark> &lt;i&gt;letters&lt;/i&gt; here.</p>\n<p class="verse">short verse\nline two</p>\n<p>Last.</p>`
+      );
+      check(
+        "core concepts link to their chapter, and empty groups say Missing",
+        full.includes("<strong>Silence</strong>") && full.includes('href="#ch-1"') && full.includes("Missing, no point had a quote") && /<h3>Ideas<\/h3><p><span class="proof proof-missing"/.test(full) &&
+          !full.includes("proof-you\"")
+      );
+      const { setReviewRoot } = await import("../src/checks/review.js");
+      const sumDir = resolve("tenants", TENANT, "review-summary");
+      mkdirSync(join(sumDir, "audiobooks"), { recursive: true });
+      writeFileSync(join(sumDir, "audiobooks", "review-checks.yaml"), "script:\n  - id: a\n    check: Script one\nsummary:\n  - id: spot\n    check: Spot <b>check\n");
+      setReviewRoot(sumDir);
+      const { runCheck } = await import("../src/checks/checks.js");
+      const listed = (await inside()).body;
+      const said = runCheck("audiobooks", `${plKey} 8 read five passages`, "t");
+      const reviewedOnce = (await inside()).body;
+      saveNotes(id, 2, { points: [{ point: "P", quote: "said nothing at all" }], dropped: 0 }, "m");
+      check(
+        "your summary checks follow the script ones, and a redone chapter opens them again",
+        listed.includes("8. Spot &lt;b&gt;check") && !listed.includes("Script one") && String(said).includes("Summary") && reviewedOnce.includes("read five passages") &&
+          !(await inside()).body.includes("read five passages")
+      );
+      setReviewRoot();
+      recordCheck("audiobooks", { kind: "book", id: plKey }, { item: "edition", result: "ok", note: "1951 Penguin", ...by });
+      check("a changed edition is called out", (await inside()).body.includes("Edition changed"));
+      await db.delete(bookNotes).where(eq(bookNotes.textId, id));
+      await db.delete(bookTexts).where(eq(bookTexts.id, id));
+      await db.delete(operatorChecks).where(eq(operatorChecks.subjectId, plKey));
+    }
+
+    // The operator's own script and cover checks, from a list this test controls.
+    const { setReviewRoot } = await import("../src/checks/review.js");
+    const listDir = resolve("tenants", TENANT, "review");
+    const writeList = (text: string): void => {
+      mkdirSync(join(listDir, "audiobooks"), { recursive: true });
+      writeFileSync(join(listDir, "audiobooks", "review-checks.yaml"), text);
+    };
+    setReviewRoot(listDir);
+    try {
+      writeList(`script:\n  - id: names\n    check: "Names <b>right</b>"\n    how: Compare them\ncover:\n  - id: spacing\n    check: Nothing touches\n`);
+      const own = await planner(channelWs, `?book=${plKey}`);
+      check(
+        "Planner lists your own script and cover checks, escaped, with commands and the file to edit",
+        own.includes("7. Names &lt;b&gt;right&lt;/b&gt;") && own.includes(`data-copy="/check ${plKey} 7"`) && own.includes(`data-copy="/check ${plKey} 8"`) &&
+          own.includes("tenants/audiobooks/review-checks.yaml") && own.includes("0 of 1 checked by you") && !own.includes("<b>right")
+      );
+      const target = { kind: "book" as const, id: plKey };
+      recordCheck("audiobooks", target, { item: "script:wt-pl-plan:names", result: "ok", note: "compared all", ...by });
+      recordCheck("audiobooks", target, { item: "cover:wt-pl-plan:spacing", result: "problem", note: "lines touch", ...by });
+      const reviewed = await planner(channelWs, `?book=${plKey}`);
+      check(
+        "Planner: a reviewed script is verified by you; a cover problem never counts as a rights problem",
+        reviewed.includes("1 item checked by you") && reviewed.includes("compared all") && reviewed.includes("lines touch") &&
+          reviewed.includes("0 of 6 checked by you") && !reviewed.includes("You found a problem:") && order(await planner(channelWs), ["Plan Me", "Fresh Find"])
+      );
+      check("an uncleared badge still shows over cover checks", reviewed.includes('Badge not cleared</span></h2>'));
+      writeList("script:\n  - id: pace\n    check: The pace is calm\n");
+      const edited = await planner(channelWs, `?book=${plKey}`);
+      check("Planner shows an edited list on the next load", edited.includes("7. The pace is calm") && !edited.includes("Names &lt;b&gt;") && edited.includes("None listed. Add your own in"));
+      writeList("script:\n  - id: a\n    check: One of them\n  - id: a\n    check: Two of them\n");
+      const broken = await planner(channelWs, `?book=${plKey}`);
+      check("Planner says why a broken list is off and keeps the rights checks", broken.includes("List not readable") && broken.includes("is used twice") && broken.includes(`data-copy="/check ${plKey} 6"`));
+    } finally {
+      setReviewRoot();
+      await db.delete(operatorChecks).where(eq(operatorChecks.subjectId, plKey));
+    }
+
+    const pulseOf = async (): Promise<string> => ((await (await get("/api/pulse", channelWs)).json()) as { sig: string }).sig;
+    const quiet = await pulseOf();
+    const unkKey = bookKey("မြန်မာဝတ္ထု", "Modern Author");
+    recordCheck("audiobooks", { kind: "book", id: unkKey }, { item: "translator", result: "problem", note: "in copyright", ...by });
+    check("pulse changes when a check is recorded", (await pulseOf()) !== quiet);
+    const demoted = await planner(channelWs);
+    check(
+      "a problem moves a book to the end, with no command",
+      order(demoted, ["Old Burmese Classic", "Plan Me", "Older Find", "မြန်မာဝတ္ထု"]) &&
+        demoted.includes("You found a problem: Translator’s rights.")
+    );
+    const todayAfter = await (await get("/", channelWs)).text();
+    check("Today and the Planner agree on the active book", todayAfter.includes("Can you narrate Old Burmese Classic?") && demoted.includes('<h2 class="bookname">Old Burmese Classic</h2>'));
+    check("Planner: an edition check sets the text to read from", await (async () => {
+      recordCheck("audiobooks", { kind: "book", id: plKey }, { item: "edition", result: "ok", note: "1914 Heinemann", ...by });
+      const b = await planner(channelWs, `?book=${plKey}`);
+      return b.includes("<strong>Text you will read from</strong>: 1914 Heinemann") && b.includes("Changing the edition reopens items 3, 4 and 5.") && !b.includes(`data-copy="/check ${plKey} 2"`);
+    })());
+    for (const k of [unkKey, plKey]) await db.delete(operatorChecks).where(eq(operatorChecks.subjectId, k));
+
+    await db.update(books).set({ stage: "shortlisted" }).where(eq(books.id, "bk-wt-unk"));
+    await db.insert(books).values({
+      id: "bk-wt-plan", tenantSlug: "audiobooks", title: "Plan Me", author: "Test Author", rightsJson: "{}", stage: "shortlisted",
+      sourceUrl: "https://example.org/t", scoutRank: 1, jobId: "wt-ch-scout-01", createdAt: new Date(NOW), updatedAt: new Date(NOW),
+    });
+    check("a shortlisted book with a plan moves on without paying for another", (await planner(channelWs, `?book=${plKey}`)).includes('data-copy="/stage bk-wt-plan episode_plan"'));
+    await db.update(books).set({ stage: "published" }).where(eq(books.id, "bk-wt-plan"));
+    const pub = await planner(channelWs, `?book=${plKey}`);
+    check("a published stage is the operator's record, not proof", pub.includes("not proof that anything went live") && pub.includes("Recorded or published"));
+    await db.delete(books).where(eq(books.id, "bk-wt-plan"));
+    await db.update(books).set({ stage: "episode_plan" }).where(eq(books.id, "bk-wt-unk"));
+
+    await db.insert(jobs).values({
+      id: "wt-pl-appr", tenantSlug: TENANT, type: "create", prompt: "Approved, not out", status: "approved", createdAt: new Date(NOW), updatedAt: new Date(NOW),
+    });
+    const co = await planner(cookie);
+    await db.delete(jobs).where(eq(jobs.id, "wt-pl-appr"));
+    check(
+      "company Planner: drafts, then unpublished posts, then scheduled topics; no books",
+      co.indexOf(`/jobs/${CREATE_JOB}`) > 0 && co.indexOf('data-copy="/retry wt-pl-appr"') > co.indexOf(`/jobs/${CREATE_JOB}`) &&
+        co.indexOf("Scheduled topics") > co.indexOf("/retry wt-pl-appr") && co.includes("Stale topic that failed") &&
+        !co.includes("Old Burmese Classic") && !co.includes("Rights and edition")
+    );
+    check("channel Planner never shows company posts", !pl.includes(CREATE_JOB));
+    check(
+      "Planner: another workspace's or unknown book → 404",
+      (await get(`/planner?book=${plKey}`, cookie)).status === 404 && (await get("/planner?book=%3Cscript%3E", channelWs)).status === 404
+    );
+    check("Planner is read-only", !/<form|method="post"/i.test(pl + picked + co));
+    for (const id of ["wt-pl-old", "wt-pl-new", "wt-pl-plan"]) await db.delete(dossiers).where(eq(dossiers.id, id));
+    rmSync(coverDir, { recursive: true, force: true });
     check(
       "a scout page never repeats the AI's own \"verified\"",
       repScout!.includes("(AI note, unverified)") && !repScout!.includes("(verified)")
@@ -934,8 +1181,8 @@ async function run(): Promise<void> {
         broken.join(", ")
       );
     };
-    await crawl(cookie, ["/", "/library", "/jobs", "/intel", "/help"], "web-test");
-    await crawl(channelWs, ["/", "/library", "/books", "/jobs", "/intel", "/help"], "audiobooks");
+    await crawl(cookie, ["/", "/planner", "/library", "/jobs", "/intel", "/help"], "web-test");
+    await crawl(channelWs, ["/", "/planner", "/library", "/books", "/jobs", "/intel", "/help"], "audiobooks");
 
     // 8d. Client script + the two endpoints it calls.
     const appJs = await get("/static/app.js", cookie);
@@ -1004,8 +1251,10 @@ async function run(): Promise<void> {
     check("/help without a session → login", guideAnon.status === 302, `status ${guideAnon.status}`);
     const guide = await guideHtml(cookie);
     check(
-      "Help has its four sections",
-      ['id="use"', 'id="labels"', 'id="limits"', 'id="now"'].every((h) => guide.includes(h))
+      "Help has its sections as slides, with a diagram for each workspace",
+      ['id="use"', 'id="labels"', 'id="proof"', 'id="pages"', 'id="limits"', 'id="now"'].every((h) => guide.includes(h)) &&
+        guide.includes("data-present") && (guide.match(/data-slide/g) ?? []).length === 5 && (guide.match(/class="flow"/g) ?? []).length === 2 &&
+        guide.includes("How a claim in a post is checked") && (await guideHtml(channelWs)).includes("Where a summary point comes from")
     );
     check(
       "Help is in the nav, active on its own page only",

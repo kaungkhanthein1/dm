@@ -9,6 +9,7 @@ import { enqueue, getJob, recentJobs, researchForJob, runJob, setJobHandlers } f
 import { loadTenant, listTenants, defaultTenantSlug, type Tenant } from "../tenants/loader.js";
 import type { ContentPackage } from "../content/copywriter.js";
 import { bookKey, currentChecks, openRights, postClaims, runCheck, runUncheck } from "../checks/checks.js";
+import { addText, MAX_FILE_BYTES, runBook } from "../book/commands.js";
 import { renderDesign, type DesignBatch } from "../render/pipeline.js";
 import { isFile, jobOutputDir, shortReason } from "../render/renderer.js";
 import {
@@ -62,6 +63,7 @@ export const HELP = `🤖 DM Agent — commands
 /episode <scoutJobId> [#n]  Episode plan + Burmese script draft + cover PNG
 /shortlist <n>        Shortlist book #n from the newest scout report (channel Shelf)
 /stage <book> <stage> Advance a shelf book: scouted → shortlisted → episode_plan → script_ready → recorded → published (rights-gated)
+/book <id>             A book’s chapters, summaries and AI estimate. Add run, stop or redo <n>. Add a text: send a .txt with this as the caption
 /check <id>            List what a book or post still needs from you
 /check <id> <n> <note> [link]   Record your own check (put problem before the note if it fails)
 /uncheck <id> <n>      Take a check back
@@ -575,6 +577,49 @@ export function createBot(): Bot {
       for (const chunk of splitMessage(reply)) await ctx.reply(chunk, { link_preview_options: { is_disabled: true } });
     });
   }
+
+  // ── /book: a book's text, chapter summaries and core concepts ───────
+  const say = async (chatId: number, text: string): Promise<void> => {
+    for (const chunk of splitMessage(text)) await bot.api.sendMessage(chatId, chunk, { link_preview_options: { is_disabled: true } });
+  };
+  cmd("book", async (ctx) => {
+    const chatId = ctx.chat.id;
+    let reply: string;
+    try {
+      reply = runBook(activeTenant, (ctx.match ?? "").toString(), (text) => say(chatId, text));
+    } catch (err) {
+      console.error("[book] /book failed:", err);
+      reply = `⚠️ ${shortReason(err)}`;
+    }
+    await say(chatId, reply);
+  });
+
+  bot.on("message:document", async (ctx) => {
+    const { document: doc, caption = "" } = ctx.message;
+    const id = caption.trim().match(/^\/book(?:@\w+)?\s+(\S+)$/i)?.[1]?.toLowerCase();
+    if (!id) return ctx.reply("To add a book’s text, send the .txt file with the caption /book <id>. The ID is on the book’s dashboard page.");
+    const name = doc.file_name ?? "book.txt";
+    if (!/\.txt$/i.test(name)) return ctx.reply("⚠️ Not saved: send a plain .txt file.");
+    if ((doc.file_size ?? 0) > MAX_FILE_BYTES) return ctx.reply("⚠️ Not saved: the file is over 5 MB.");
+    const tenant = activeTenant;
+    let reply: string;
+    try {
+      const file = await ctx.getFile();
+      const res = await fetch(`https://api.telegram.org/file/bot${env.TELEGRAM_BOT_TOKEN}/${file.file_path}`, {
+        signal: AbortSignal.timeout(60_000),
+      });
+      if (!res.ok) throw new Error(`Telegram did not hand over the file (${res.status}).`);
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      if (bytes.length > MAX_FILE_BYTES) throw new Error("The file is over 5 MB.");
+      reply = addText(tenant, id, name, bytes);
+    } catch (err) {
+      // The download address holds the bot token: it must reach neither the chat nor the log.
+      const why = shortReason(err).split(env.TELEGRAM_BOT_TOKEN).join("<token>");
+      console.error(`[book] text for ${id} not saved: ${why}`);
+      reply = `⚠️ Not saved: ${why}`;
+    }
+    await say(ctx.chat.id, reply);
+  });
 
   // ── /retry <jobId>: rerun only the publishers that failed ───────────
   cmd("retry", async (ctx) => {

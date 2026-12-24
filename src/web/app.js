@@ -329,7 +329,7 @@
     if (e.target.closest && e.target.closest("[data-present]")) startPresent();
   });
 
-  /* ── Today: live pulse. Counts are checked every 30 s while visible and the
+  /* ── Today and Planner: live pulse. Counts are checked every 30 s while visible and the
         page content is swapped in place when something changed. ── */
   function stamp() {
     var s = $("#pulse-status");
@@ -338,8 +338,8 @@
     var hh = ("0" + d.getUTCHours()).slice(-2), mm = ("0" + d.getUTCMinutes()).slice(-2);
     s.textContent = "Up to date, checked " + hh + ":" + mm + " UTC";
   }
-  function refreshToday() {
-    return fetch("/", { headers: { accept: "text/html" } })
+  function refreshPage() {
+    return fetch(location.pathname + location.search, { headers: { accept: "text/html" } })
       .then(function (r) { return r.ok ? r.text() : ""; })
       .then(function (t) {
         if (!t) return;
@@ -359,7 +359,7 @@
         .then(function (r) { return r.ok ? r.json() : null; })
         .then(function (d) {
           if (!d) return;
-          if (d.sig !== cur.getAttribute("data-sig")) return refreshToday();
+          if (d.sig !== cur.getAttribute("data-sig")) return refreshPage();
           stamp();
         })
         .catch(function () { /* offline — try again next tick */ });
@@ -368,7 +368,15 @@
     doc.addEventListener("visibilitychange", function () { if (!doc.hidden) tick(); });
   }
 
+  /* A link to a folded chapter unfolds it. */
+  function openTarget() {
+    var t = location.hash && doc.getElementById(location.hash.slice(1));
+    if (t && t.tagName === "DETAILS") { t.open = true; t.scrollIntoView(); }
+  }
+  window.addEventListener("hashchange", openTarget);
+
   function init() {
+    openTarget();
     initLibrary();
     initPulse();
   }

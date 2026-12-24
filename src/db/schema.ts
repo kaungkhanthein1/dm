@@ -1,4 +1,4 @@
-import { sqliteTable, text, integer, primaryKey } from "drizzle-orm/sqlite-core";
+import { sqliteTable, text, integer, primaryKey, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 export const jobStatus = [
   "queued",
@@ -249,6 +249,39 @@ export const operatorChecks = sqliteTable("operator_checks", {
   checkedBy: text("checked_by").notNull(),
   checkedAt: integer("checked_at", { mode: "timestamp_ms" }).notNull(),
 });
+
+/** The text of one edition of a book, as the operator sent it. */
+export const bookTexts = sqliteTable("book_texts", {
+  id: text("id").primaryKey(),
+  tenantSlug: text("tenant_slug")
+    .notNull()
+    .references(() => tenants.slug),
+  /** Title + author key, as in operator_checks. */
+  bookKey: text("book_key").notNull(),
+  fileName: text("file_name").notNull(),
+  sha256: text("sha256").notNull(),
+  /** The operator's edition check when they sent the file. */
+  editionNote: text("edition_note").notNull(),
+  text: text("text").notNull(),
+  chaptersJson: text("chapters_json").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+/** One finished chapter summary per row, so a stopped run loses nothing. Chapter 0 = core concepts. */
+export const bookNotes = sqliteTable(
+  "book_notes",
+  {
+    id: text("id").primaryKey(),
+    textId: text("text_id")
+      .notNull()
+      .references(() => bookTexts.id),
+    chapter: integer("chapter").notNull(),
+    payloadJson: text("payload_json").notNull(),
+    model: text("model").notNull(),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (t) => ({ onePerChapter: uniqueIndex("idx_book_notes_chapter").on(t.textId, t.chapter) })
+);
 
 export type BookRow = typeof books.$inferSelect;
 

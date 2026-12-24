@@ -29,6 +29,8 @@ Short operational guide to deploying DM Agent safely.
 - Disposable page cache (24 h TTL): **`/var/app/data/cache/`**
 - Daily online backups: **`/var/app/data/backups/dm-agent-YYYY-MM-DD.db`** (override with `BACKUP_DIR`, retention via `BACKUP_KEEP_DAYS`, default `14`)
 
+- Copy made before each database upgrade: **`/var/app/data/backups/dm-agent-before-upgrade-<time>.db`**. Never pruned. If it cannot be made, the app refuses to start and leaves the database as it was.
+
 `/var/app/data` survives **redeploys** (version swaps), but **not** instance replacement.
 
 ## 3. Enable off-host backups

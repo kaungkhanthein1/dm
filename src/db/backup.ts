@@ -1,6 +1,6 @@
 import Database from "better-sqlite3";
-import { existsSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, unlinkSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { env } from "../config.js";
 
 /**
@@ -55,6 +55,52 @@ export function pruneOldBackups(
     }
   }
   return pruned.sort();
+}
+
+/**
+ * Full copy of the database, taken just before its tables are changed.
+ *
+ * Synchronous, because the upgrade must not start until the copy is finished
+ * and checked. Throws when it cannot be made: the caller must then leave the
+ * database alone. Never pruned, since there is one per upgrade.
+ */
+export function backupBeforeUpgrade(
+  source: Database.Database,
+  dbPath: string,
+  now: Date = new Date()
+): string {
+  const dir = defaultBackupDir(dbPath);
+  const stamp = now.toISOString().slice(0, 19).replace(/:/g, "-");
+  const dest = join(dir, `${basename(dbPath, ".db")}-before-upgrade-${stamp}-${process.pid}.db`);
+  const partial = `${dest}.partial`;
+  try {
+    mkdirSync(dir, { recursive: true });
+    // Reads one consistent state, WAL included, and waits for it to be written.
+    source.prepare("VACUUM INTO ?").run(partial);
+    const copy = new Database(partial, { readonly: true, fileMustExist: true });
+    try {
+      const result = copy.pragma("integrity_check", { simple: true });
+      if (result !== "ok") throw new Error(`the copy is damaged: ${String(result)}`);
+      const jobs = "SELECT count(*) AS n FROM jobs";
+      const [a, b] = [source, copy].map((d) => (d.prepare(jobs).get() as { n: number }).n);
+      if (a !== b) throw new Error(`the copy has ${b} of ${a} jobs`);
+    } finally {
+      copy.close();
+    }
+    renameSync(partial, dest);
+    return dest;
+  } catch (err) {
+    try {
+      rmSync(partial, { force: true });
+    } catch {
+      // The folder itself is unusable. The reason below says so.
+    }
+    throw new Error(
+      `Database not upgraded, nothing was changed: the backup before it failed in ${dir} (${
+        err instanceof Error ? err.message : String(err)
+      }). Free some disk space or fix BACKUP_DIR, then start again.`
+    );
+  }
 }
 
 export async function backupDatabase(

@@ -755,6 +755,66 @@ assert.ok(dossierToHtml(thinDossier, tenant, true, thinRel).includes("Thin — n
 assert.ok(!dossierToMarkdown(strongDossier, tenant, strongRel).includes("Thin — not presentation-ready"));
 ok("dossier reliability", "domains, tiers, freshness, single-source share, thin gate in md/html");
 
+// ── Backup before an upgrade: a real process start on a database in the old shape ──
+{
+  const { spawnSync } = await import("node:child_process");
+  const { mkdtempSync, readdirSync, rmSync, writeFileSync, existsSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const { default: Database } = await import("better-sqlite3");
+  const dir = mkdtempSync(join(tmpdir(), "dm-upgrade-"));
+  const file = join(dir, "live.db");
+  const start = (backupDir: string) =>
+    spawnSync(process.execPath, ["--import", "tsx", "-e", `import("./src/db/client.ts").then((m) => m.initDb())`], {
+      encoding: "utf8",
+      env: { ...process.env, DATABASE_PATH: file, BACKUP_DIR: backupDir },
+    });
+  const backups = (): string[] => (existsSync(join(dir, "b")) ? readdirSync(join(dir, "b")) : []);
+  const look = <T>(path: string, sql: string): T => {
+    const d = new Database(path, { readonly: true });
+    try {
+      return d.prepare(sql).get() as T;
+    } finally {
+      d.close();
+    }
+  };
+  const tables = "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN ('book_texts','operator_checks')";
+  const shape = "SELECT sql FROM sqlite_master WHERE name = 'dossiers'";
+  try {
+    assert.equal(start(join(dir, "b")).status, 0);
+    assert.deepEqual(backups(), [], "a new database has nothing to back up");
+    // Back to the shape that ran before: no review column, no newer tables.
+    const old = new Database(file);
+    old.pragma("foreign_keys = OFF");
+    old.exec(`DROP TABLE book_notes; DROP TABLE book_texts; DROP TABLE operator_checks; ALTER TABLE dossiers DROP COLUMN reviewed_at;
+      INSERT INTO tenants VALUES ('t','T','x',1);
+      INSERT INTO jobs (id,tenant_slug,type,prompt,status,created_at,updated_at) VALUES ('j','t','episode','p','completed',1,1);
+      INSERT INTO dossiers (id,job_id,kind,topic,language,payload_json,created_at) VALUES ('d','j','episode','မြန်မာ','my','{}',1);`);
+    old.close();
+
+    writeFileSync(join(dir, "blocked"), "a file where the folder should be");
+    const refused = start(join(dir, "blocked"));
+    assert.ok(refused.status !== 0 && refused.stderr.includes("Database not upgraded, nothing was changed"), refused.stderr);
+    assert.ok(!look<{ sql: string }>(file, shape).sql.includes("reviewed_at") && look<{ n: number }>(file, tables).n === 0, "no backup, no upgrade");
+
+    const upgraded = start(join(dir, "b"));
+    assert.equal(upgraded.status, 0, upgraded.stderr);
+    assert.ok(upgraded.stdout.includes("backup before upgrade saved") && upgraded.stdout.indexOf("backup before") < upgraded.stdout.indexOf("migrating"), upgraded.stdout);
+    const [copy, ...more] = backups();
+    assert.ok(copy?.startsWith("live-before-upgrade-") && copy.endsWith(".db") && more.length === 0, backups().join());
+    const saved = join(dir, "b", copy!);
+    assert.ok(!look<{ sql: string }>(saved, shape).sql.includes("reviewed_at"), "the copy is the database from before");
+    assert.equal(look<{ topic: string }>(saved, "SELECT topic FROM dossiers").topic, "မြန်မာ");
+    assert.equal(look<{ topic: string }>(file, "SELECT topic FROM dossiers").topic, "မြန်မာ");
+    assert.equal(look<{ n: number }>(file, tables).n, 2, "then it is upgraded");
+    assert.equal(start(join(dir, "b")).status, 0);
+    assert.equal(backups().length, 1, "a normal restart makes no copy");
+    console.log("✅ backup before upgrade — saved and checked first, refused upgrade when it fails, none on a normal restart");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 // ── SQLite daily backup + prune (Phase G) ──────────────────────────────
 import { backupDatabase } from "../src/db/backup.js";
 import { mkdtempSync, writeFileSync as smokeWrite, existsSync as smokeExists, rmSync as smokeRm } from "node:fs";
