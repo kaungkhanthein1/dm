@@ -52,7 +52,10 @@ const envSchema = z.object({
   // default user cache is used.
   PLAYWRIGHT_BROWSERS_PATH: z.string().default(""),
 
-  PUBLISHER: z.enum(["dryrun", "webhook"]).default("dryrun"),
+  // dryrun  = local bundle only, nothing leaves the machine even with tokens set
+  // webhook = webhook, plus Meta/LinkedIn when their tokens are set
+  // live    = Meta/LinkedIn when their tokens are set, no webhook
+  PUBLISHER: z.enum(["dryrun", "webhook", "live"]).default("dryrun"),
   PUBLISHER_WEBHOOK_URL: z.string().default(""),
 
   // Meta (Facebook Pages) — adapter activates when both are set

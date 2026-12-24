@@ -3,6 +3,7 @@ import { chat, chatJson, type ChatMessage } from "../llm/client.js";
 import type { Tenant } from "../tenants/loader.js";
 import type { Dossier } from "../dossier/pipeline.js";
 import type { ResearchBrief } from "../research/pipeline.js";
+import { hasQuotedEvidence } from "../research/evidence.js";
 import { scoreSocial, scoreWebSnippet, type SeoReport } from "./seo.js";
 import { scoreAeo, type AeoReport, type AnswerBlock } from "./aeo.js";
 import { scoreGeo, buildJsonLd, type GeoReport } from "./geo.js";
@@ -35,7 +36,7 @@ export interface ChannelVariant {
 }
 
 export interface QualityMeta {
-  /** Copy was produced from a real research brief (no invented venues). */
+  /** The brief or dossier behind the copy has at least one verified source. */
   grounded: boolean;
   /** A targeted repair call ran to fix hard-spec violations. */
   repaired: boolean;
@@ -59,7 +60,7 @@ export interface ContentPackage {
   jsonLd: Record<string, unknown>;
   targetCommunities: ResearchBrief["communities"];
   quality: QualityMeta;
-  grounding: { source: "linked" | "auto" | "none"; topic: string; dossierId?: string };
+  grounding: { source: "linked" | "auto" | "none"; topic: string; dossierId?: string; note?: string };
   scores: {
     seo: number;
     aeo: number;
@@ -669,7 +670,7 @@ ${jsonShape(tenant)}`,
     jsonLd: buildJsonLd(tenant, service),
     targetCommunities,
     quality: {
-      grounded: Boolean(research || opts.dossier),
+      grounded: hasQuotedEvidence(research) || hasQuotedEvidence(opts.dossier),
       repaired,
       editorApplied,
       specFailures,
@@ -679,6 +680,7 @@ ${jsonShape(tenant)}`,
       source: opts.source ?? (research || opts.dossier ? "linked" : "none"),
       topic: opts.dossier?.topic ?? research?.topic ?? "",
       ...(opts.dossierId ? { dossierId: opts.dossierId } : {}),
+      ...(research?.sourceNote ? { note: research.sourceNote } : {}),
     },
     scores: {
       seo: scored.seoReport.score,

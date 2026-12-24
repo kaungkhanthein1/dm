@@ -49,6 +49,10 @@ const getMetaReq = (): { url: string; message: string; hasImage: boolean } | nul
   metaReq;
 let linkedinPost: Record<string, unknown> | null = null;
 let linkedinUploads = 0;
+// Switches for the retry and dryrun checks.
+const hits = { webhook: 0, meta: 0, linkedin: 0 };
+let linkedinDown = false;
+let metaLookupBroken = false;
 const server = createServer((req, res) => {
   const url = req.url ?? "/";
   const send = (code: number, body: unknown) => {
@@ -65,12 +69,17 @@ const server = createServer((req, res) => {
         const msgMatch = body.match(
           /name="message"\r?\n\r?\n([\s\S]*?)\r?\n--/
         );
+        hits.meta++;
         metaReq = {
           url,
           message: msgMatch?.[1]?.trim() ?? "",
           hasImage: body.includes('name="source"'),
         };
         return send(200, { id: "111_222", post_id: "111_333" });
+      }
+      if (metaLookupBroken) {
+        res.statusCode = 502;
+        return res.end("<html>bad gateway</html>");
       }
       return send(200, { permalink_url: "https://facebook.example/p/111_333" });
     }
@@ -91,11 +100,17 @@ const server = createServer((req, res) => {
     }
     // LinkedIn create post lives at the API root
     if (url === "/rest/posts") {
+      hits.linkedin++;
+      if (linkedinDown) return send(503, { message: "service unavailable" });
       linkedinPost = JSON.parse(body || "{}") as Record<string, unknown>;
-      return send(201, { id: "urn:li:share:444555" });
+      // As documented: the URN is in the header and the body is empty.
+      res.statusCode = 201;
+      res.setHeader("x-restli-id", "urn:li:share:444555");
+      return res.end();
     }
     // Phase 2 webhook
     if (url === "/publish") {
+      hits.webhook++;
       webhookBody = JSON.parse(body) as Record<string, unknown>;
       res.statusCode = 200;
       return res.end("ok");
@@ -323,6 +338,40 @@ try {
     !enHtml.includes("needs narrator review"),
     "English dossiers never carry the draft banner"
   );
+  assert.ok(draftHtml.includes("- DRAFT</title>") && !reviewedHtml.includes("DRAFT"), "draft mark follows the review flag");
+
+  // Layout: links only for web addresses, one number per finding, no split items.
+  const linkHtml = dossierToHtml(
+    {
+      ...fixtureDossier,
+      notes: "",
+      findings: [
+        {
+          ...fixtureDossier.findings[0]!,
+          evidence: [
+            { url: "https://example.com/book", excerpt: "listed page" },
+            { url: "https://other.example/a?x=1&y=2", excerpt: "unlisted page" },
+            { url: "javascript:alert(1)", excerpt: "not a web address" },
+          ],
+        },
+      ],
+    },
+    { ...chTenant, brand: { ...chTenant.brand, name: 'A"}</style><b>' } }
+  );
+  assert.ok(linkHtml.includes('Source 1: <a href="https://example.com/book">example.com</a>'), "evidence cites its numbered source");
+  assert.ok(linkHtml.includes(">https://other.example/a?x=1&amp;y=2</a>"), "an unlisted page keeps its full address");
+  assert.ok(!linkHtml.includes('href="javascript:'), "only web addresses become links");
+  assert.equal(linkHtml.split("</style>").length, 2, "a brand name cannot break out of the stylesheet");
+  assert.ok(!linkHtml.includes("Notes and caveats"), "an empty section is left out");
+
+  const pageCount = (path: string): number =>
+    (readFileSync(path, "latin1").match(/\/Type\s*\/Page\b/g) ?? []).length;
+  const longExport = await exportDossier(
+    { ...fixtureDossier, findings: Array.from({ length: 14 }, () => fixtureDossier.findings[0]!) },
+    chTenant,
+    "render-test"
+  );
+  const longPages = pageCount(longExport.pdfPath);
   const dossierExport = await exportDossier(fixtureDossier, chTenant, "render-test");
   assert.ok(existsSync(dossierExport.mdPath), "dossier.md written");
   assert.ok(statSync(dossierExport.mdPath).size > 500, "dossier.md non-trivial");
@@ -338,6 +387,10 @@ try {
   assert.ok(
     dossierExport.pdfPath.includes(resolve("output", "audiobooks", "render-test")),
     "dossier export lands in its tenant dir"
+  );
+  assert.ok(
+    longPages > pageCount(dossierExport.pdfPath),
+    `a long dossier flows onto more pages (${longPages} vs ${pageCount(dossierExport.pdfPath)})`
   );
   ok(
     "dossier export",
@@ -501,6 +554,74 @@ try {
   const { activeAdapters } = await import("../src/publishers/index.js");
   assert.deepEqual(activeAdapters(), ["dryrun", "webhook", "meta", "linkedin"]);
   ok("adapter registry", `active: ${activeAdapters().join(" → ")}`);
+
+  // ── Retry: only what failed runs again, nothing is posted twice ──────
+  const { env } = await import("../src/config.js");
+  const { publications } = await import("../src/db/schema.js");
+  const resetHits = () => Object.assign(hits, { webhook: 0, meta: 0, linkedin: 0 });
+
+  resetHits();
+  linkedinDown = true;
+  metaLookupBroken = true; // the Meta post is live, only its link lookup fails
+  const retryJob = mkAwaiting("Retry me");
+  const firstTry = await queue.approveAndPublish(retryJob, 12345, pkg as never, batch.paths);
+  assert.equal(firstTry.published, false);
+  assert.equal(runner.getJob(retryJob)?.status, "approved", "failed publish stays approved");
+  assert.equal(
+    firstTry.results.find((r) => r.adapter === "meta")!.ok,
+    true,
+    "a live Meta post is never reported as failed over its permalink"
+  );
+  assert.deepEqual(hits, { webhook: 1, meta: 1, linkedin: 1 });
+
+  // Switched off since: refuse, and never call the job published.
+  env.PUBLISHER = "dryrun";
+  await assert.rejects(
+    () => queue.retryPublish(retryJob, pkg as never, batch.paths),
+    /linkedin failed earlier and is switched off/
+  );
+  assert.equal(runner.getJob(retryJob)?.status, "approved");
+  env.PUBLISHER = "webhook";
+
+  const stillDown = await queue.retryPublish(retryJob, pkg as never, batch.paths);
+  assert.equal(stillDown.published, false);
+  assert.equal(runner.getJob(retryJob)?.status, "approved", "can be retried again");
+
+  linkedinDown = false;
+  metaLookupBroken = false;
+  const overlapping = queue.retryPublish(retryJob, pkg as never, batch.paths);
+  await assert.rejects(
+    () => queue.retryPublish(retryJob, pkg as never, batch.paths),
+    /still publishing/,
+    "a double-sent /retry must not post twice"
+  );
+  const recovered = await overlapping;
+  assert.deepEqual(recovered.results.map((r) => r.adapter), ["linkedin"]);
+  assert.equal(recovered.published, true);
+  assert.equal(runner.getJob(retryJob)?.status, "published");
+  assert.deepEqual(hits, { webhook: 1, meta: 1, linkedin: 3 }, "successful channels ran once");
+  await assert.rejects(
+    () => queue.retryPublish(retryJob, pkg as never, batch.paths),
+    queue.ApprovalError,
+    "a published job cannot be retried"
+  );
+  const attempts = db.select().from(publications).where(eqFn(publications.jobId, retryJob)).all();
+  assert.equal(attempts.filter((a) => a.status === "failed").length, 2, "failed attempts stay on record");
+  ok("publish retry", "linkedin 503 twice → /retry posts linkedin only, webhook + meta ran once");
+
+  // ── PUBLISHER=dryrun is a kill switch, tokens or not ─────────────────
+  resetHits();
+  assert.ok(env.META_ACCESS_TOKEN && env.LINKEDIN_ACCESS_TOKEN, "tokens are set for this check");
+  env.PUBLISHER = "dryrun";
+  assert.deepEqual(activeAdapters(), ["dryrun"]);
+  const dryJob = mkAwaiting("Dry only");
+  const dry = await queue.approveAndPublish(dryJob, 12345, pkg as never, batch.paths);
+  assert.deepEqual(dry.results.map((r) => r.adapter), ["dryrun"]);
+  assert.deepEqual(hits, { webhook: 0, meta: 0, linkedin: 0 }, "nothing left the machine");
+  env.PUBLISHER = "live";
+  assert.deepEqual(activeAdapters(), ["dryrun", "meta", "linkedin"], "live = channels, no webhook");
+  env.PUBLISHER = "webhook";
+  ok("dryrun kill switch", "tokens set, 0 requests to webhook, Meta and LinkedIn");
 
   // draft → archived
   const draftJob = mkAwaiting("Threads teaser");

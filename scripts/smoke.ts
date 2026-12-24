@@ -496,6 +496,8 @@ for (const required of [
   "shortlist",
   "stage",
   "reviewed",
+  "check",
+  "uncheck",
   "research",
   "create",
 ]) {
@@ -629,19 +631,30 @@ assert.equal(afterRescout.scoutRank, 3, "re-scout refreshes rank");
 assert.equal(afterRescout.sourceUrl, "https://example.org/river-tale-v2");
 
 // Forward-only stage ladder
-assert.equal(advanceStage(afterRescout, "scouted", channelRights, nowDate).ok, false);
-assert.equal(advanceStage(afterRescout, "shortlisted", channelRights, nowDate).ok, false);
-assert.equal(advanceStage(afterRescout, "episode_plan", channelRights, nowDate).ok, true);
-assert.equal(advanceStage(afterRescout, "script_ready", channelRights, nowDate).ok, true);
-assert.equal(advanceStage(afterRescout, "bogus", channelRights, nowDate).ok, false);
+assert.equal(advanceStage(afterRescout, "scouted", channelRights, [], nowDate).ok, false);
+assert.equal(advanceStage(afterRescout, "shortlisted", channelRights, [], nowDate).ok, false);
+assert.equal(advanceStage(afterRescout, "episode_plan", channelRights, [], nowDate).ok, true);
+assert.equal(advanceStage(afterRescout, "script_ready", channelRights, [], nowDate).ok, true);
+assert.equal(advanceStage(afterRescout, "bogus", channelRights, [], nowDate).ok, false);
 
 // Rights gate on script_ready and beyond (unknown + stale PD)
 const unk = findByTitle("audiobooks", "River Tale Two", "Author Two")!;
-assert.equal(advanceStage(unk, "shortlisted", channelRights, nowDate).ok, true);
-assert.equal(advanceStage(unk, "episode_plan", channelRights, nowDate).ok, true);
-assert.equal(advanceStage(unk, "script_ready", channelRights, nowDate).ok, false);
-assert.equal(advanceStage(unk, "recorded", channelRights, nowDate).ok, false);
-assert.equal(advanceStage(unk, "published", channelRights, nowDate).ok, false);
+assert.equal(advanceStage(unk, "shortlisted", channelRights, [], nowDate).ok, true);
+assert.equal(advanceStage(unk, "episode_plan", channelRights, [], nowDate).ok, true);
+assert.equal(advanceStage(unk, "script_ready", channelRights, [], nowDate).ok, false);
+assert.equal(advanceStage(unk, "recorded", channelRights, [], nowDate).ok, false);
+assert.equal(advanceStage(unk, "published", channelRights, [], nowDate).ok, false);
+
+// An AI-written rights note alone never reaches script_ready.
+for (const to of ["script_ready", "recorded", "published"]) {
+  const refused = advanceStage(afterRescout, to, channelRights, ["Exact edition"], nowDate);
+  assert.ok(!refused.ok && refused.reason.includes("not checked by you yet: Exact edition"), `${to} needs the operator`);
+}
+assert.equal(advanceStage(afterRescout, "episode_plan", channelRights, ["Exact edition"], nowDate).ok, true);
+assert.equal(
+  nextStep({ ...afterRescout, stage: "episode_plan" }, channelRights, ["Exact edition"], nowDate).kind,
+  "blocked"
+);
 
 const staleBook = {
   ...afterRescout,
@@ -649,15 +662,15 @@ const staleBook = {
   rights: { ...afterRescout.rights, verifiedAt: staleDate.toISOString() },
 };
 assert.equal(
-  advanceStage(staleBook, "script_ready", channelRights, nowDate).ok,
+  advanceStage(staleBook, "script_ready", channelRights, [], nowDate).ok,
   false,
   "stale verification ages to unknown and blocks script_ready"
 );
-assert.equal(nextStep(staleBook, channelRights, nowDate).kind, "blocked");
+assert.equal(nextStep(staleBook, channelRights, [], nowDate).kind, "blocked");
 
 setStage(afterRescout.id, "published", undefined, nowDate);
 assert.equal(
-  nextStep({ ...afterRescout, stage: "published" }, channelRights, nowDate).kind,
+  nextStep({ ...afterRescout, stage: "published" }, channelRights, [], nowDate).kind,
   "done"
 );
 
@@ -775,6 +788,51 @@ try {
   smokeRm(backupTmp, { recursive: true, force: true });
 }
 ok("sqlite backup", "online snapshot created, idempotent per day, old snapshots pruned");
+
+// ── Acceptance pass: evidence substring + talking-point grounding ──────
+import { gateFindings, isExcerptInText } from "../src/research/evidence.js";
+import { assertGroundedTalkingPoints } from "../src/dossier/pipeline.js";
+
+const pageUrl = "https://example.org/cafe-pos";
+const pageText = "Payment fees and hardware shape total cost. Offline mode keeps orders flowing when wifi drops.";
+assert.equal(isExcerptInText("Offline mode keeps orders flowing when wifi drops.", pageText), true);
+assert.equal(isExcerptInText("Offline mode keeps orders flowing when wifi drops…", pageText), true);
+assert.equal(isExcerptInText("Studies show 87% of cafes fail in year one.", pageText), false);
+
+const gated = gateFindings(
+  [
+    { claim: "Real claim", evidence: [{ url: pageUrl, excerpt: "Payment fees and hardware shape total cost." }] },
+    { claim: "Fabricated quote", evidence: [{ url: pageUrl, excerpt: "This quote never appeared on the page." }] },
+  ],
+  new Set([pageUrl]),
+  new Map([[pageUrl, pageText]])
+);
+assert.equal(gated.length, 1, "fabricated excerpt finding must be dropped");
+assert.equal(gated[0]?.claim, "Real claim");
+
+const sampleBrief: ResearchBrief = {
+  topic: "Cafe POS pricing",
+  objective: "Compare phased POS builds for 3-counter cafes.",
+  painPoints: ["Upfront hardware fees hit $1,200 per counter."],
+  trendingAngles: ["Offline-first saves 20% in lost rush orders."],
+  keywordClusters: [],
+  communities: [],
+  outreachAngles: [],
+  contentIdeas: [],
+  sources: [{ title: "POS Guide", url: pageUrl }],
+  findings: gated,
+  references: [],
+  estimatedInputTokens: 100,
+};
+assertGroundedTalkingPoints(
+  ["Upfront hardware costs $1,200 per counter.", "Offline-first saves 20% during rush hour."],
+  sampleBrief
+);
+assert.throws(
+  () => assertGroundedTalkingPoints(["Cafes lose 64% of orders without QR menus."], sampleBrief),
+  /ungrounded claim "64%"/
+);
+ok("honesty gates", "evidence substring check + talking-point numeric claim gate");
 
 // ── Summary ────────────────────────────────────────────────────────────
 console.log("\n" + results.join("\n"));

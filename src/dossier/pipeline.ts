@@ -92,6 +92,42 @@ export function verifiedUrlsOf(brief: ResearchBrief): Set<string> {
   ]);
 }
 
+const CLAIM_NUMBER_RE = /(?:\$\d[\d,.]*(?:[kmb])?|\b\d[\d,.]*%|\b\d[\d,.]*(?:x|[kmb])\b|\b\d{2,}(?:[,.]\d+)*\b)/gi;
+
+/**
+ * Talking points may not introduce numeric claims (percentages, prices,
+ * multipliers, multi-digit figures) absent from the verified brief.
+ */
+export function assertGroundedTalkingPoints(
+  talkingPoints: string[],
+  brief: ResearchBrief
+): void {
+  const corpus = [
+    brief.topic,
+    brief.objective,
+    ...brief.findings.flatMap((f) => [f.claim, ...f.evidence.map((e) => e.excerpt)]),
+    ...brief.references.map((r) => `${r.title} ${r.why}`),
+    ...brief.painPoints,
+    ...brief.trendingAngles,
+    ...brief.outreachAngles,
+    ...brief.contentIdeas,
+  ]
+    .join("\n")
+    .toLowerCase()
+    .replace(/,/g, "");
+
+  for (const tp of talkingPoints) {
+    for (const raw of tp.match(CLAIM_NUMBER_RE) ?? []) {
+      const token = raw.toLowerCase().replace(/,/g, "");
+      if (!corpus.includes(token)) {
+        throw new Error(
+          `Dossier talking point introduces ungrounded claim "${raw}": "${tp.slice(0, 120)}"`
+        );
+      }
+    }
+  }
+}
+
 const LANG_NAME = { en: "English", my: "Burmese (Myanmar)" } as const;
 
 export async function runDossier(input: DossierInput): Promise<Dossier> {
@@ -210,6 +246,7 @@ Delete it. Cite only urls that appear in the Research brief above (this exact fa
 
     try {
       assertNoInventedUrls(parsed.data, verifiedUrlsOf(brief));
+      assertGroundedTalkingPoints(parsed.data.talkingPoints, brief);
     } catch (err) {
       // Phase B: a live run died on one hallucinated invite link. One
       // corrective retry, then the gate fails the job as before.

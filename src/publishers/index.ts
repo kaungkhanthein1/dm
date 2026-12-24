@@ -13,44 +13,66 @@ export interface PublishOutcome {
 }
 
 /**
- * Publishes through the configured adapters in order:
+ * The adapters the current env allows, in run order:
  *
- * 1. **DryRunPublisher — always runs first** (local bundle under
- *    `output/published/` is the durable record, even when a live channel
- *    fails mid-publish).
- * 2. **WebhookPublisher** — when `PUBLISHER=webhook` and a URL is set.
- * 3. **MetaPublisher** — when `META_PAGE_ID` + `META_ACCESS_TOKEN` are set.
- * 4. **LinkedInPublisher** — when `LINKEDIN_ORGANIZATION_ID` +
- *    `LINKEDIN_ACCESS_TOKEN` are set.
+ * 1. **DryRunPublisher, always first**: the local bundle under
+ *    `output/published/` is the durable record even when a live channel fails.
+ * 2. **WebhookPublisher** when `PUBLISHER=webhook` and a URL is set.
+ * 3. **MetaPublisher** / 4. **LinkedInPublisher** when their tokens are set
+ *    AND `PUBLISHER` is `webhook` or `live`.
  *
- * `ok` is true when every *configured* adapter succeeded (the dry-run
- * always counts); each result carries the adapter's per-channel verdict
- * for the Telegram confirmation message and the publications table.
+ * `PUBLISHER=dryrun` is the kill switch: it returns only the dry run, no
+ * matter which tokens are present.
  */
-export async function publishAssets(
-  assets: PublishAssets
-): Promise<PublishOutcome> {
+function enabledAdapters(): PublisherAdapter[] {
   const adapters: PublisherAdapter[] = [new DryRunPublisher()];
-
+  if (env.PUBLISHER === "dryrun") return adapters;
   if (env.PUBLISHER === "webhook" && env.PUBLISHER_WEBHOOK_URL) {
     adapters.push(new WebhookPublisher());
   }
   if (MetaPublisher.isConfigured()) adapters.push(new MetaPublisher());
   if (LinkedInPublisher.isConfigured()) adapters.push(new LinkedInPublisher());
+  return adapters;
+}
 
+export interface PublishHooks {
+  /** Adapters that already succeeded for this job, never run twice. */
+  skip?: ReadonlySet<string>;
+  onStart?: (adapter: string) => void;
+  onResult?: (result: PublishResult) => void;
+}
+
+/**
+ * Runs every enabled adapter in order. `ok` is true when all that ran
+ * succeeded; each result carries that adapter's verdict for the Telegram
+ * confirmation and the publications table. A throwing adapter is a failed
+ * result, so it can neither block the others nor strand the job.
+ */
+export async function publishAssets(
+  assets: PublishAssets,
+  hooks: PublishHooks = {}
+): Promise<PublishOutcome> {
   const results: PublishResult[] = [];
-  for (const adapter of adapters) {
-    results.push(await adapter.publish(assets));
+  for (const adapter of enabledAdapters()) {
+    if (hooks.skip?.has(adapter.name)) continue;
+    hooks.onStart?.(adapter.name);
+    let result: PublishResult;
+    try {
+      result = await adapter.publish(assets);
+    } catch (err) {
+      result = {
+        ok: false,
+        adapter: adapter.name,
+        detail: `${adapter.name} threw: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+    hooks.onResult?.(result);
+    results.push(result);
   }
-
   return { results, ok: results.every((r) => r.ok) };
 }
 
-/** Adapters that are live with the current env (for /status display). */
+/** Names of the adapters that would run with the current env. */
 export function activeAdapters(): string[] {
-  const active = ["dryrun"];
-  if (env.PUBLISHER === "webhook" && env.PUBLISHER_WEBHOOK_URL) active.push("webhook");
-  if (MetaPublisher.isConfigured()) active.push("meta");
-  if (LinkedInPublisher.isConfigured()) active.push("linkedin");
-  return active;
+  return enabledAdapters().map((a) => a.name);
 }

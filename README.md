@@ -65,7 +65,7 @@ cp .env.example .env
 | `DOSSIER_MIN_DOMAINS` / `DOSSIER_MAX_SINGLE_SOURCE_SHARE` / `DOSSIER_MIN_CLAIMS` | | reliability thresholds; below these a dossier is marked `thin` (defaults `2` / `0.5` / `1`) |
 | `DASHBOARD_PASSWORD` | | enables the read-only dashboard; empty leaves `/` as EB JSON health |
 | `PLAYWRIGHT_BROWSERS_PATH` | | optional browser cache path (used on Elastic Beanstalk) |
-| `PUBLISHER` | | `dryrun` (default) or `webhook` |
+| `PUBLISHER` | | `dryrun` (default: nothing is posted, even with tokens set), `live` (Meta/LinkedIn) or `webhook` (webhook plus Meta/LinkedIn) |
 | `PUBLISHER_WEBHOOK_URL` | | Make/n8n/Zapier endpoint when `PUBLISHER=webhook` |
 | `META_PAGE_ID` | | Facebook Page id — Meta adapter activates when set with the token |
 | `META_ACCESS_TOKEN` | | long-lived Page token (`pages_manage_posts`, `pages_read_user_content`) |
@@ -97,6 +97,8 @@ npm run dev        # starts the Telegram bot (long polling)
 |---|---|
 | `/research <topic>` | Fetch + verify pages, build structured brief with evidence & ranked sources |
 | `/dossier <topic\|briefId>` | Build presentation dossier (summary, findings, references, talking points, PDF + Markdown; add `--my`/`--en`) |
+| `/check <id>` | List what a book or post still needs from you. Add a number and a note (and a link) to record a check; put `problem` before the note if it fails |
+| `/uncheck <id> <n>` | Take a check back. The history is kept |
 | `/reviewed <id>` | Clear the `Draft: needs narrator review` flag on a Burmese dossier and rebuild its PDF |
 | `/scout <topic>` | Rank candidate books for a channel workspace (rights-gated, auto-shelved) |
 | `/shortlist <n>` | Shortlist book `#n` from the newest scout report onto the Shelf |
@@ -106,6 +108,7 @@ npm run dev        # starts the Telegram bot (long polling)
 | `/create <brief> --research <jobId>` | Reuse a research brief's pain points & communities |
 | `/create <brief> --dossier <id>` | Ground copy in a dossier's verified findings & talking points |
 | `/jsonld <jobId>` | Fetch the JSON-LD block for a finished content job |
+| `/retry <jobId>` | Retry a failed publish; channels that already posted are skipped |
 | `/status` | Recent jobs and states |
 | `/tenants`, `/tenant <slug>` | List / switch the active workspace |
 | `/help` | List all registered commands |
@@ -114,9 +117,11 @@ npm run dev        # starts the Telegram bot (long polling)
 ## Operations Runbook
 
 ### Daily checks
-1. Open the dashboard (`/` = Today) to check **New in your Library**, **Needs you** (pending approvals + unreviewed Burmese dossiers), the **Factory** strip (last run, failures, next due time per standing topic), and **month-to-date cost**.
-2. Review any dossier showing **Thin — not presentation-ready** before presenting; broaden sources rather than overriding the gate.
-3. For the channel workspace, use **Shelf** (`/shelf`) or **Library** (`/library`) to copy the next Telegram command (`/shortlist`, `/episode`, `/reviewed`, `/stage`).
+1. Open the dashboard. **Today** (`/`) leads with your next decision and what stands behind it, then lists what waits after it. Failures, the standing-topic schedule and month-to-date cost are in **Activity** (`/jobs`, linked at the foot of every page).
+2. Before approving a post, fix or cut every number and client name listed as **without a source** (approval message, Today and the post's page). Only numbers and client names are checked, so read the rest yourself.
+3. Do not present a dossier marked **Quoted, not cross-checked** (`/dossier` PDFs and Telegram still call this "Thin"); find a second source rather than overriding the gate.
+4. For the channel workspace, open **Books** (`/books`) for the six things to prove before recording. dm never marks a book cleared: its rights notes are AI-written.
+5. Labels mean the same everywhere and are explained in **Help** (`/help`). Only your own `/check` shows as "Verified by you". It records your judgement, not legal clearance, and notes are stored as plain text, so keep private details out.
 
 ### Backups & restore (SQLite)
 The bot runs `startBackupScheduler()` (`src/db/backup.ts`) automatically: it takes one online SQLite snapshot per UTC day via `better-sqlite3`'s `backup()` API (safe under WAL mode) into `BACKUP_DIR` (default `<dirname(DATABASE_PATH)>/backups/dm-agent-YYYY-MM-DD.db`) and prunes snapshots older than `BACKUP_KEEP_DAYS` (default `14`).
@@ -178,13 +183,16 @@ adapter's verdict with its permalink:
    the durable local record even if a live channel fails mid-publish.
 2. **webhook** — when `PUBLISHER=webhook`: POSTs the same payload to
    `PUBLISHER_WEBHOOK_URL` (Make / n8n / Zapier).
-3. **Meta** — when `META_PAGE_ID` + `META_ACCESS_TOKEN` are set:
+3. **Meta** — when `PUBLISHER` is `live` or `webhook` and `META_PAGE_ID` + `META_ACCESS_TOKEN` are set:
    `POST /<page>/photos` with the hero PNG + Facebook caption, then
    resolves the `permalink_url`.
-4. **LinkedIn** — when `LINKEDIN_ORGANIZATION_ID` + `LINKEDIN_ACCESS_TOKEN`
-   are set: register upload → PUT the PNG → `POST /rest/posts` with the
+4. **LinkedIn** — when `PUBLISHER` is `live` or `webhook` and
+   `LINKEDIN_ORGANIZATION_ID` + `LINKEDIN_ACCESS_TOKEN` are set: register upload → PUT the PNG → `POST /rest/posts` with the
    LinkedIn caption; **falls back to text-only** if media upload fails so
    copy never gets stuck. Permalink: `linkedin.com/feed/update/<urn>`.
+
+If an adapter fails, the job stays `approved`: `/retry <jobId>` reruns only
+the adapters that have not succeeded. After a timeout, check the page first.
 
 Each adapter implements `PublisherAdapter` (`publish(assets) →
 PublishResult`) from `src/publishers/types.ts`; `DryRunPublisher` is the
@@ -205,8 +213,8 @@ product if needed → OAuth 2 with `w_organization_social` +
 `r_organization_social` → copy the organization id from
 `/v2/organizationMembers?q=me` → put id + token in `.env`.
 
-Adapters activate automatically once their env pair is present — nothing
-else to wire. Unconfigured adapters simply never run.
+Adapters activate once their env pair is present and `PUBLISHER` is `live`
+(or `webhook`). With `PUBLISHER=dryrun` they never run. Unconfigured adapters simply never run.
 
 ## Deployment (AWS Elastic Beanstalk)
 
@@ -377,11 +385,12 @@ DASHBOARD_PASSWORD=… npm run dev
 - Sign-in is a single password checked in constant time; the session is a
   24-hour HMAC-signed `HttpOnly` cookie, so a restart neither logs you out
   nor lets anyone forge one. Ten wrong passwords in ten minutes → 429.
-- Routes: `/` overview · `/jobs` (+ `?status=`) · `/jobs/<id>` ·
-  `/research` · `/research/<briefId>` · `/assets/<path>` for PNGs ·
-  `/logout`. `/health` stays public JSON diagnostics.
+- Routes: `/` Today · `/library` · `/books` and `/books/<key>` (channel
+  workspaces) · `/dossiers/<id>` · `/research/<briefId>` · `/intel` ·
+  `/help` · `/jobs` (+ `?status=`) · `/jobs/<id>` · `/assets/<path>` for
+  PNGs · `/logout`. `/shelf` and `/guide` redirect to `/books` and `/help`. `/health` stays public JSON diagnostics.
 
-Guarantees enforced by `scripts/web-test.ts` (29 assertions): no data is
+Guarantees enforced by `scripts/web-test.ts`: no data is
 served before sign-in, every database/LLM value is HTML-escaped (captions
 are model output), assets cannot escape `OUTPUT_DIR`, and the EB health
 contract holds with the dashboard disabled.

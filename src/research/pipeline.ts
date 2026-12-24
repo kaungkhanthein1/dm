@@ -7,7 +7,7 @@ import {
   estimateTokens,
   type FetchResult,
 } from "./fetch.js";
-import { gateFindings, gateSources, type RawFinding } from "./evidence.js";
+import { gateFindings, gateSources, hasQuotedEvidence, type RawFinding } from "./evidence.js";
 import { rankReferences, touchSource, domainOf, type Reference } from "./registry.js";
 import type { Tenant } from "../tenants/loader.js";
 
@@ -59,6 +59,8 @@ export const researchBriefSchema = z.object({
       })
     )
     .default([]),
+  /** Why sources are missing or incomplete. Set in code, never by the LLM. */
+  sourceNote: z.string().optional(),
   /** Estimated input tokens for this research job (cost visibility). */
   estimatedInputTokens: z.number().optional(),
 });
@@ -67,7 +69,7 @@ export type ResearchBrief = z.infer<typeof researchBriefSchema>;
 
 /** Injection points for offline tests (defaults = real search + fetch). */
 export interface ResearchDeps {
-  search?: (topic: string, tenant: Tenant) => Promise<SearchHit[]>;
+  search?: (topic: string, tenant: Tenant, failures?: string[]) => Promise<SearchHit[]>;
   fetchPages?: (hits: SearchHit[], topic: string) => Promise<FetchResult>;
 }
 
@@ -110,15 +112,19 @@ export function searchQueries(topic: string, tenant: Tenant): string[] {
   return [...new Set([...base, ...extra])];
 }
 
-/** Search for a topic: capped queries, deduped hits (shared with scout). */
+/**
+ * Search for a topic: capped queries, deduped hits (shared with scout).
+ * The reason of every failed query is added to `failures`.
+ */
 export async function gatherSearchResults(
   topic: string,
-  tenant: Tenant
+  tenant: Tenant,
+  failures: string[] = []
 ): Promise<SearchHit[]> {
   if (!searchEnabled()) return [];
   const queries = searchQueries(topic, tenant);
 
-  const results = await Promise.all(queries.map((q) => webSearch(q, 6)));
+  const results = await Promise.all(queries.map((q) => webSearch(q, 6, (reason) => failures.push(reason))));
   // De-dupe by URL, keep order of relevance.
   const seen = new Set<string>();
   const flat: SearchHit[] = [];
@@ -129,6 +135,25 @@ export async function gatherSearchResults(
     }
   }
   return flat.slice(0, 18);
+}
+
+/** Plain-language reason a brief has no sources, or may be missing some. */
+function sourceNoteFor(
+  grounded: boolean,
+  failures: string[],
+  hits: number,
+  pagesRead: number,
+  searchOff: boolean
+): string | undefined {
+  const failed = `${failures.length} web search${failures.length === 1 ? "" : "es"} failed (${[
+    ...new Set(failures),
+  ].join("; ")})`;
+  if (grounded) return failures.length ? `${failed}, so some sources may be missing.` : undefined;
+  if (searchOff) return "Web search is not set up.";
+  if (failures.length) return `${failed}.`;
+  if (!hits) return "Web search returned no results.";
+  if (!pagesRead) return `None of the ${hits} pages found could be read.`;
+  return "Pages were read, but nothing in the brief could be traced to them.";
 }
 
 /**
@@ -146,9 +171,10 @@ export async function runResearch(
   tenant: Tenant,
   deps: ResearchDeps = {}
 ): Promise<ResearchBrief> {
+  const failures: string[] = [];
   const [serviceSlug, hits] = await Promise.all([
     pickService(topic, tenant),
-    (deps.search ?? gatherSearchResults)(topic, tenant),
+    (deps.search ?? gatherSearchResults)(topic, tenant, failures),
   ]);
   const service = tenant.services.find((s) => s.slug === serviceSlug);
 
@@ -218,9 +244,18 @@ Return a JSON object with EXACTLY this shape:
   }
   const brief = parsed.data;
 
-  // ── Verification gates: only retrieved URLs survive ──────────────────
+  // ── Verification gates: only retrieved URLs + verbatim excerpts survive ─
   gateSources(brief, verified);
-  brief.findings = gateFindings(brief.findings as RawFinding[], verified);
+  const pageTextByUrl = new Map<string, string>();
+  for (const p of fetched.passages) {
+    const prev = pageTextByUrl.get(p.url);
+    pageTextByUrl.set(p.url, prev ? `${prev}\n${p.text}` : p.text);
+  }
+  brief.findings = gateFindings(
+    brief.findings as RawFinding[],
+    verified,
+    pageTextByUrl
+  );
 
   // ── Registry + ranked references (deterministic, code-computed) ──────
   const cited: Array<{ url: string; title?: string }> = [
@@ -236,6 +271,14 @@ Return a JSON object with EXACTLY this shape:
     }
   }
   brief.references = rankReferences(tenant.slug, cited);
+
+  brief.sourceNote = sourceNoteFor(
+    hasQuotedEvidence(brief),
+    failures,
+    hits.length,
+    fetched.pages.length,
+    !deps.search && !searchEnabled()
+  );
 
   // ── Cost visibility: report estimated tokens for this job ────────────
   brief.estimatedInputTokens = estimateTokens(

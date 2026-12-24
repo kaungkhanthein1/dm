@@ -12,8 +12,10 @@
 import { readFileSync } from "node:fs";
 import { defaultTenantSlug, listTenants, loadTenant } from "../tenants/loader.js";
 import { myanmarFaceCss } from "../render/fonts.js";
-import type { NextStep } from "../channel/shelf.js";
-import { formatTiers, type ReliabilityReport } from "../dossier/reliability.js";
+import { hasQuotedEvidence } from "../research/evidence.js";
+import { esc, proofLabel, proofLegend, proofList, type ItemState, type ProofItem } from "./labels.js";
+
+export { esc };
 
 /**
  * The workspace the session is looking at (server sets it per request from
@@ -33,22 +35,26 @@ export function activeTenantSlug(): string {
   return defaultTenantSlug();
 }
 
-export function esc(value: unknown): string {
-  return String(value ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
 
 /** Escape then turn a URL into a link — refuses anything that isn't http(s). */
-function safeLink(url: string, label?: string): string {
+/** How to record a check, with the ID ready to copy. */
+export const checkHint = (id: string): string =>
+  `<p class="hint">Checked one? Send this in Telegram with the item’s number, what you found and a link: <code class="cmd">/check ${esc(id)}</code>${copyBtn(`/check ${id}`, "Copy")}</p>`;
+
+export function safeLink(url: string, label?: string): string {
   const trimmed = String(url ?? "").trim();
   if (!/^https?:\/\//i.test(trimmed)) return esc(label ?? trimmed);
   return `<a href="${esc(trimmed)}" target="_blank" rel="noopener noreferrer nofollow">${esc(
     label ?? trimmed
   )}</a>`;
+}
+
+/**
+ * A copy button — no inline handler: the same-origin app.js copies the
+ * literal text in data-copy (escaped like any other attribute value).
+ */
+export function copyBtn(text: string, label = "Copy", cls = "copy"): string {
+  return `<button type="button" class="${esc(cls)}" data-copy="${esc(text)}">${esc(label)}</button>`;
 }
 
 /** Status → tone. Amber = needs you, red = failed, green = done, gray = idle. */
@@ -85,24 +91,15 @@ function fmtBytes(n: number): string {
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
-/**
- * Phase D: the Shelf is a channel-workspace view — company workspaces never
- * see the link (and /shelf 404s there anyway, so the nav can't lie).
- */
+/** Books belongs to a channel workspace, Visibility to a company one. */
 function navEntries(channel: boolean): Array<[string, string]> {
-  const entries: Array<[string, string]> = [
+  return [
     ["/", "Today"],
+    ...(channel ? ([["/books", "Books"]] as Array<[string, string]>) : []),
     ["/library", "Library"],
+    ...(channel ? [] : ([["/intel", "Visibility"]] as Array<[string, string]>)),
+    ["/help", "Help"],
   ];
-  if (channel) entries.push(["/shelf", "Shelf"]);
-  entries.push(["/jobs", "Work"], ["/intel", "Visibility"]);
-  return entries;
-}
-
-/** Small numbers as words in the headline ("Two drafts…"), digits in the sub-line. */
-const NUM_WORD = ["No", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"];
-function word(n: number): string {
-  return n >= 0 && n < 10 ? NUM_WORD[n]! : String(n);
 }
 
 /** "5 days ago" — exact UTC rides along in the title attribute. */
@@ -119,7 +116,7 @@ function ago(ms: number): string {
   return `${mo} month${mo === 1 ? "" : "s"} ago`;
 }
 
-function timeTag(ms: number): string {
+export function timeTag(ms: number): string {
   return `<time datetime="${esc(new Date(ms).toISOString())}" title="${esc(
     fmtDate(ms)
   )}">${esc(ago(ms))}</time>`;
@@ -216,7 +213,7 @@ export function nextStep(status: string, pubs: ReadonlyArray<PubFact>): string {
     case "awaiting_approval":
       return "approve in Telegram to publish";
     case "approved":
-      return "publishing is next";
+      return "not fully published: send /retry with this job id in Telegram";
     case "draft":
       return "saved as a draft in Telegram";
     case "regenerating":
@@ -246,23 +243,22 @@ function pubState(adapter: string, error: string | null): { label: string; cls: 
  * With tenants on disk the header carries the default (company) workspace's
  * name and colors; with none it stays neutral so no tenant gets billing.
  */
-function shell(): { label: string; kind: string; channel: boolean; ink: string; accent: string } {
+function shell(): { label: string; channel: boolean; head: string; accent: string } {
   try {
     const slugs = listTenants();
     if (slugs.length >= 1) {
       const brand = loadTenant(activeTenantSlug()).brand;
       return {
         label: brand.name,
-        kind: "growth desk",
         channel: brand.kind === "channel",
-        ink: brand.visual.colors.bg,
+        head: brand.visual.colors.bg,
         accent: brand.visual.colors.primary,
       };
     }
   } catch {
     /* no tenant folder on disk — fall through to the neutral shell */
   }
-  return { label: "Growth desk", kind: "", channel: false, ink: "#14211C", accent: "#146C43" };
+  return { label: "dm", channel: false, head: "#14211C", accent: "#4ADE80" };
 }
 
 type Shell = ReturnType<typeof shell>;
@@ -275,72 +271,78 @@ function head(title: string, s: Shell, burmese = false): string {
 <meta name="robots" content="noindex,nofollow">
 <title>${esc(title)} · DM Agent</title>
 <style>${STYLES}
-${burmese ? myanmarFaceCss() : ""}:root{--ink:${esc(s.ink)};--accent:${esc(s.accent)}}</style>`;
+${burmese ? myanmarFaceCss() : ""}:root{--head:${esc(s.head)};--accent:${esc(s.accent)}}</style>`;
 }
 
-function brandTag(s: Shell): string {
-  const kind = s.kind ? ` <span class="brand-kind">${esc(s.kind)}</span>` : "";
-  return `<span class="brand-dot"></span>${esc(s.label)}${kind}`;
-}
-
-/** The dark header every page shares (rule: one shell) + tenant switcher. */
-function headerBar(s: Shell, active: string, withSignout: boolean): string {
+/** The dark header every page shares: workspaces, that workspace's pages, search. */
+function headerBar(s: Shell, active: string, signedIn: boolean): string {
+  const on = (yes: boolean): string => (yes ? ' class="on"' : "");
+  // Companies first, then channels. A switch is a plain link: it only
+  // changes which workspace this browser is reading.
+  const spaces = listTenants()
+    .map((slug) => ({ slug, brand: loadTenant(slug).brand }))
+    .sort((a, b) => Number(a.brand.kind === "channel") - Number(b.brand.kind === "channel"));
+  const switcher = signedIn && spaces.length
+    ? spaces
+        .map(
+          ({ slug, brand }) =>
+            `<a href="/workspace/${esc(slug)}"${
+              slug === activeTenantSlug() ? ' class="on" aria-current="true"' : ""
+            }>${esc(brand.name)}</a>`
+        )
+        .join("")
+    : `<a href="/" class="on">${esc(s.label)}</a>`;
   const nav = navEntries(s.channel)
-    .map(
-      ([href, label]) =>
-        `<a href="${href}" class="${active === href ? "on" : ""}">${label}</a>`
-    )
+    .map(([href, label]) => `<a href="${href}"${on(active === href)}>${label}</a>`)
     .join("");
-  const slugs = listTenants();
-  // Session-scoped, read-only: just switches the active workspace.
-  const switcher =
-    slugs.length > 1
-      ? `<select class="switch" onchange="location='/workspace/'+this.value" aria-label="Active workspace">
-  ${slugs
-    .map(
-      (slug) =>
-        `<option value="${esc(slug)}"${slug === activeTenantSlug() ? " selected" : ""}>${esc(
-          loadTenant(slug).brand.name
-        )}</option>`
-    )
-    .join("")}
-</select>`
-      : `<span class="switch-flat">${esc(s.label)}</span>`;
-  return `<header>
-  <a class="brand" href="/">${brandTag(s)}</a>
-  ${switcher}
-  <nav>${nav}</nav>
-  <div class="spacer"></div>
-  ${withSignout ? `<a class="signout" href="/logout">Sign out</a>` : ""}
-</header>`;
+  return `<header><div class="wrap">
+  <div class="spaces" role="group" aria-label="Workspace">${switcher}</div>
+  ${
+    signedIn
+      ? `<nav aria-label="Main">${nav}</nav>
+  <button type="button" class="find" data-palette aria-label="Search">Search <kbd>/</kbd></button>`
+      : ""
+  }
+</div></header>`;
 }
 
-export function layout(
-  title: string,
-  body: string,
-  active = "",
-  band = false,
-  bodyClass = ""
-): string {
+export function layout(title: string, body: string, active = "", bodyClass = ""): string {
   const s = shell();
   // The Myanmar subset is 150 KB — only ship it when the page has Burmese.
   const burmese = /[\u1000-\u109F]/.test(body);
+  const classes = [s.channel ? "channel" : "", bodyClass].filter(Boolean).join(" ");
   return `<!doctype html>
 <html lang="en">
 <head>
 ${head(title, s, burmese)}
 </head>
-<body${band ? ` class="today"` : bodyClass ? ` class="${esc(bodyClass)}"` : ""}>
+<body${classes ? ` class="${esc(classes)}"` : ""}>
 ${headerBar(s, active, true)}
-<main${band ? ` class="flush"` : ""}>${body}</main>
-<footer><span>${esc(s.label)}${s.kind ? ` ${s.kind}` : ""} · read-only console</span><span>timestamps in UTC</span></footer>
+<main class="wrap">${body}</main>
+<footer class="wrap">${body.includes('class="proof ') ? proofLegend() : ""}
+  <p class="foot-links"><a href="/jobs">Activity</a> <a href="/logout">Sign out</a> <span>Times are UTC</span></p>
+</footer>
+<script src="/static/app.js" defer></script>
 </body>
 </html>`;
 }
 
+/** Warning for a brief no quoted passage stands behind (or with gaps). */
+function sourceWarning(brief: Record<string, unknown>): string {
+  const note = typeof brief.sourceNote === "string" ? brief.sourceNote : "";
+  if (hasQuotedEvidence(brief)) return note ? `<div class="draft">${esc(note)}</div>` : "";
+  const pages = Array.isArray(brief.sources) ? brief.sources.length : 0;
+  return `<div class="draft"><strong>No quoted sources.</strong> ${esc(
+    note ||
+      (pages
+        ? `This brief lists ${pages} web page${pages === 1 ? "" : "s"}, but quotes none of them.`
+        : "Nothing in this brief was traced to a source.")
+  )} Treat everything here as the AI's general knowledge. Do not quote it as fact.</div>`;
+}
+
 /** The page head every content page shares: serif title, one line, hairline. */
-function pageHead(title: string, line: string, extra = ""): string {
-  return `<div class="pagehead"><h1>${title}</h1><p class="sub">${line}</p>${extra}</div>`;
+export function pageHead(title: string, line: string, extra = ""): string {
+  return `<div class="pagehead"><h1>${title}</h1>${line ? `<p class="sub">${line}</p>` : ""}${extra}</div>`;
 }
 
 /** 404 / 500 — same shell, same tokens. */
@@ -358,14 +360,15 @@ export function errorPage(
 <head>
 ${head(title, s, burmese)}
 </head>
-<body>
+<body${s.channel ? ' class="channel"' : ""}>
 ${headerBar(s, "", true)}
-<main class="error-page">
+<main class="wrap error-page">
   <p class="code">${code}</p>
   <h1>${esc(title)}</h1>
   <p>${esc(message)}</p>
   <p><a href="${esc(backHref)}">${esc(backLabel)}</a></p>
 </main>
+<script src="/static/app.js" defer></script>
 </body>
 </html>`;
 }
@@ -378,52 +381,33 @@ export function loginPage(error?: string): string {
 <head>
 ${head("Sign in", s)}
 </head>
-<body>
+<body${s.channel ? ' class="channel"' : ""}>
 ${headerBar(s, "", false)}
 <form class="login" method="post" action="/login">
   <p class="head">${esc(s.label)}</p>
-  <p class="tag">Read-only console — every action happens in Telegram.</p>
   ${error ? `<div class="err">${esc(error)}</div>` : ""}
   <label for="pw">Password</label>
   <input id="pw" name="password" type="password" autocomplete="current-password" autofocus required>
   <button type="submit">Sign in</button>
-  <p class="foot">Research briefs, drafts, your approval queue, published results and
-  visibility tracking — one place to see what the agent has done for you.</p>
 </form>
 </body>
 </html>`;
 }
 
-// ── Today: the morning briefing ─────────────────────────────────────────
-export interface TodayItem {
-  id: string;
-  tenantSlug: string;
-  type: string;
-  prompt: string;
-  error: string | null;
-  createdAt: number;
-  thumb: { url: string; name: string } | null;
+/** Short human topic title from a raw job prompt or linked brief topic. */
+export function humanJobTitle(prompt: string, briefTopic?: string | null): string {
+  if (briefTopic && briefTopic.trim()) return briefTopic.trim();
+  const cleaned = prompt
+    .replace(/^\/[a-z]+\s+/i, "")
+    .replace(/--(?:research|dossier)\s+\S+/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned.length > 72 ? `${cleaned.slice(0, 72)}…` : cleaned || "Untitled job";
 }
 
-export interface OverviewData {
-  awaiting: TodayItem[]; // up to 4, newest first
-  awaitingTotal: number;
-  failed: TodayItem[]; // up to 3
-  failedTotal: number;
-  briefs: number; // research briefs on file
-  approved: number; // jobs approved from Telegram
-  live: number; // jobs actually posted somewhere
-  dry: number; // jobs recorded as a dry run only
-  ranks: Array<{ keyword: string; position: number | null }>;
-  sent: Array<{
-    jobId: string;
-    prompt: string;
-    channels: string[];
-    adapter: string;
-    error: string | null;
-    publishedAt: number | null;
-  }>;
-  /** Phase C: every standing topic of this workspace — last result, next run. */
+// ── Activity (operator area: jobs, Factory schedule, cost, system health) ─
+export interface ActivityExtras {
+  /** Every standing topic of this workspace: last result, next run. */
   topics: Array<{
     topic: string;
     kind: string;
@@ -434,18 +418,7 @@ export interface OverviewData {
     nextRunAt: number | null;
     active: boolean;
   }>;
-  /** Phase C: the five newest artefacts in this workspace's Library. */
-  newInLibrary: Array<{
-    id: string;
-    kind: string;
-    topic: string;
-    language: string;
-    reviewedAt: number | null;
-    createdAt: number;
-  }>;
-  /** Phase C: Burmese dossiers waiting for /reviewed — a real needs-you item. */
-  needsReview: Array<{ id: string; topic: string; createdAt: number }>;
-  /** Phase C: month-to-date LLM spend (tokens always; USD when priced). */
+  /** Month-to-date LLM spend (tokens always; USD when priced). */
   spend: {
     promptTokens: number;
     completionTokens: number;
@@ -453,7 +426,7 @@ export interface OverviewData {
     usd: number;
     priced: boolean;
   };
-  /** Phase C: the monthly cap from env — 0 = no cap configured. */
+  /** The monthly cap from env. 0 = no cap configured. */
   budget: {
     capUsd: number;
     spentUsd: number;
@@ -463,319 +436,6 @@ export interface OverviewData {
   system: Record<string, unknown>;
 }
 
-export function overviewPage(d: OverviewData): string {
-  // ── Headline: one plain sentence built from the real numbers ──
-  let headline: string;
-  if (d.awaitingTotal > 0) {
-    headline = `${word(d.awaitingTotal)} draft${
-      d.awaitingTotal === 1 ? " is" : "s are"
-    } waiting for your approval.`;
-  } else if (d.failedTotal > 0) {
-    headline = `${word(d.failedTotal)} job${d.failedTotal === 1 ? "" : "s"} failed.`;
-  } else {
-    headline = "Nothing needs you this morning.";
-  }
-
-  const nothingYet =
-    d.awaitingTotal + d.failedTotal + d.briefs + d.approved + d.live + d.dry === 0;
-
-  // The headline already states failures on its own — never say it twice.
-  const sub = nothingYet
-    ? "No jobs have run yet."
-    : [
-        ...(d.awaitingTotal > 0 && d.failedTotal > 0
-          ? [`<span class="bad">${d.failedTotal} job${d.failedTotal === 1 ? "" : "s"} failed</span>`]
-          : []),
-        [
-          d.dry > 0 ? `${d.dry} job${d.dry === 1 ? "" : "s"} ran as a dry run` : "",
-          d.live > 0
-            ? `${d.live} post${d.live === 1 ? " is" : "s are"} live`
-            : "nothing is live yet",
-        ]
-          .filter(Boolean)
-          .join("; "),
-      ]
-        .filter(Boolean)
-        .join(". ") + ".";
-
-  // ── Pipeline: three job counts on one hairline; briefs counted apart ──
-  const pipe = (
-    [
-      ["Waiting for you", d.awaitingTotal],
-      ["Ready to send", d.approved],
-      ["Live", d.live],
-    ] as Array<[string, number]>
-  )
-    .map(
-      ([label, n], i) =>
-        `${i > 0 ? `<span class="prule"></span>` : ""}<span class="pstep"><span class="plabel">${esc(
-          label
-        )}</span><span class="pnum">${n}</span></span>`
-    )
-    .join("");
-
-  const briefsLine =
-    d.briefs > 0
-      ? `<p class="band-briefs">${d.briefs} research brief${d.briefs === 1 ? "" : "s"} on file</p>`
-      : "";
-
-  // ── Needs you ──
-  const awaitingItems = d.awaiting
-    .map((j) => {
-      const service = serviceFor(j.prompt, j.tenantSlug) ?? typeLabel(j.type);
-      const thumb = j.thumb
-        ? `<a class="thumb" href="/jobs/${esc(j.id)}"><img src="${esc(
-            j.thumb.url
-          )}" alt="" loading="lazy"></a>`
-        : `<span class="thumb empty">no render</span>`;
-      return `<li class="qitem">
-        ${thumb}
-        <div class="qbody">
-          <a class="qtitle" href="/jobs/${esc(j.id)}">${esc(j.prompt.slice(0, 120))}${
-            j.prompt.length > 120 ? "…" : ""
-          }</a>
-          <p class="qmeta">${esc(service)} · ${timeTag(j.createdAt)}</p>
-          <p class="qhint">Approve in Telegram</p>
-        </div>
-      </li>`;
-    })
-    .join("");
-
-  const failedItems = d.failed
-    .map(
-      (j) => `<li class="qitem is-failed">
-        <div class="qbody">
-          <a class="qtitle" href="/jobs/${esc(j.id)}">${esc(j.prompt.slice(0, 120))}${
-            j.prompt.length > 120 ? "…" : ""
-          }</a>
-          <p class="qerr">${esc(j.error ?? "Unknown error")}</p>
-          <p class="qnext">Next: <a href="/jobs/${esc(j.id)}">open the job</a> for the full
-          error, then rerun the command in Telegram.</p>
-          <p class="qmeta">${timeTag(j.createdAt)}</p>
-        </div>
-      </li>`
-    )
-    .join("");
-
-  // Phase C: Burmese dossiers that only the narrator can clear — the copy
-  // is the exact Telegram command, so the fix is one tap away.
-  const reviewItems = d.needsReview
-    .map(
-      (r) => `<li class="qitem is-review">
-        <div class="qbody">
-          <a class="qtitle" href="/library/${esc(r.id)}">${esc(r.topic)}</a>
-          <p class="qerr">Draft: needs narrator review</p>
-          <p class="qnext">Next: send <code>/reviewed ${esc(r.id)}</code> in Telegram once the
-          narration is checked — the banner drops from the page and the PDF.</p>
-          <p class="qmeta">${timeTag(r.createdAt)}</p>
-        </div>
-      </li>`
-    )
-    .join("");
-
-  const needsYou =
-    awaitingItems || failedItems || reviewItems
-      ? `<ul class="queue">${awaitingItems}${failedItems}${reviewItems}</ul>`
-      : `<p class="t-empty">Nothing needs you. Drafts appear here as soon as a job finishes.</p>`;
-
-  // ── Visibility ──
-  const rankRows = d.ranks.length
-    ? d.ranks
-        .map((r) => {
-          const pos =
-            r.position === null
-              ? `<span class="rk-pos none">not in top 10</span>`
-              : `<span class="rk-scale"><i style="left:${Math.min(
-                  95,
-                  Math.max(5, r.position * 10 - 5)
-                )}%"></i></span><span class="rk-pos">#${r.position}</span>`;
-          return `<li class="rk-row"><span class="rk-word">${esc(r.keyword)}</span>${pos}</li>`;
-        })
-        .join("")
-    : "";
-
-  const sentRows = d.sent
-    .map((p) => {
-      const st = pubState(p.adapter, p.error);
-      const chans = p.channels.map((c) => `<span class="chan">${esc(c)}</span>`).join("");
-      const title = esc(p.prompt.slice(0, 90)) + (p.prompt.length > 90 ? "…" : "");
-      return `<li>
-        ${
-          p.jobId
-            ? `<a class="sent-title" href="/jobs/${esc(p.jobId)}">${title}</a>`
-            : `<span class="sent-title">${title}</span>`
-        }
-        <p class="sent-meta">${chans}<span class="state ${st.cls}">${esc(st.label)}</span>${
-          p.publishedAt ? timeTag(p.publishedAt) : ""
-        }</p>
-      </li>`;
-    })
-    .join("");
-
-  // ── Phase C: the factory strip — every standing topic, honest result ──
-  const topicRows = d.topics
-    .map((t) => {
-      const status = t.active
-        ? `<span class="st-run">running now</span>`
-        : t.lastStatus === "failed"
-          ? `<a class="st-fail" href="/jobs/${esc(t.lastJobId ?? "")}">failed</a>`
-          : t.lastStatus
-            ? `<span class="st-ok">${esc(t.lastStatus)}</span>`
-            : `<span class="st-new">never run</span>`;
-      const last = t.lastRunAt
-        ? timeTag(t.lastRunAt)
-        : `<span class="t-dim">due now</span>`;
-      const next = t.active
-        ? `<span class="t-dim">in progress</span>`
-        : t.nextRunAt === null
-          ? `<span class="t-due">now</span>`
-          : t.nextRunAt <= Date.now()
-            ? `<span class="t-due">due</span>`
-            : `<time datetime="${esc(new Date(t.nextRunAt).toISOString())}" title="${esc(
-                fmtDate(t.nextRunAt)
-              )}">${esc(until(t.nextRunAt))}</time>`;
-      return `<li class="tp-row">
-        <span class="tp-topic" title="${esc(t.topic)}">${esc(t.topic)}</span>
-        <span class="tp-kind">${esc(t.kind)} · ${esc(t.cadence)}</span>
-        <span class="tp-last">${last} ${status}</span>
-        <span class="tp-next">next ${next}</span>
-      </li>`;
-    })
-    .join("");
-
-  const factoryStrip = topicRows
-    ? `<section class="factory">
-        <h2>Factory</h2>
-        <p class="sec-note">Standing topics from <code>topics.yaml</code> — what ran, what it
-        produced, and when it refreshes next. The scheduler only queues; you still approve.</p>
-        <ul class="topics">${topicRows}</ul>
-      </section>`
-    : "";
-
-  // ── Phase C: New in your Library ─────────────────────────────────────
-  const KIND_WORD: Record<string, string> = {
-    dossier: "Dossier",
-    scout: "Book scout",
-    episode: "Episode plan",
-  };
-  const newItems = d.newInLibrary
-    .map((i) => {
-      const draft =
-        i.kind === "dossier" && i.language === "my" && i.reviewedAt === null
-          ? ` <span class="chip chip-wait">needs review</span>`
-          : i.reviewedAt !== null
-            ? ` <span class="chip chip-ok">reviewed</span>`
-            : "";
-      return `<li>
-        <a class="sent-title" href="/library/${esc(i.id)}">${esc(i.topic)}</a>
-        <p class="sent-meta"><span class="chan">${esc(KIND_WORD[i.kind] ?? i.kind)}</span>${draft}
-        ${timeTag(i.createdAt)}</p>
-      </li>`;
-    })
-    .join("");
-
-  const libraryStrip = newItems
-    ? `<section class="newlib">
-        <h2>New in your Library</h2>
-        <ul class="sent">${newItems}</ul>
-        <p class="t-more"><a href="/library">Open the Library →</a></p>
-      </section>`
-    : "";
-
-  // ── Phase C: month-to-date cost + budget cap ─────────────────────────
-  const s = d.spend;
-  const money = s.priced ? `$${s.usd.toFixed(2)}` : "cost not priced";
-  const costLine = `<p class="cost-line">
-    <span class="cost-num">${money}</span> month to date ·
-    ${s.calls} LLM call${s.calls === 1 ? "" : "s"} ·
-    ${s.promptTokens.toLocaleString("en-GB")} in / ${s.completionTokens.toLocaleString("en-GB")} out tokens
-    ${s.priced ? "" : `<span class="t-dim">(set LLM_COST_USD_PER_1M_INPUT/OUTPUT for $)</span>`}
-  </p>`;
-  const budgetLine =
-    d.budget.capUsd > 0
-      ? `<p class="cost-line ${d.budget.alertedThisMonth ? "over" : ""}">
-          Budget $${d.budget.capUsd.toFixed(2)}/month —
-          ${
-            d.budget.fraction === null
-              ? `<span class="t-dim">prices unset, percentage unavailable</span>`
-              : `${Math.round(d.budget.fraction * 100)}% used${
-                  d.budget.alertedThisMonth ? " · <strong>alert sent</strong>" : ""
-                }`
-          }
-        </p>`
-      : `<p class="cost-line t-dim">No monthly budget set (<code>MONTHLY_BUDGET_USD</code>).</p>`;
-
-  // ── One footer line of system health ──
-  const sys = d.system;
-  const tenants = Array.isArray(sys.tenants) ? sys.tenants : [];
-  const bot = sys.bot === "online" ? "online" : String(sys.bot ?? "unknown");
-  const renderer =
-    sys.chromium === "present" ? "ready" : String(sys.chromium ?? "unknown");
-  const uptime = humanUptime(Number(sys.uptimeSec ?? 0));
-
-  const now = new Date();
-  const dateLine = `${now.toLocaleDateString("en-GB", {
-    weekday: "long",
-    timeZone: "UTC",
-  })}, ${now.toLocaleDateString("en-GB", {
-    day: "numeric",
-    month: "long",
-    timeZone: "UTC",
-  })}`;
-
-  return layout(
-    "Today",
-    `<div class="band">
-      <div class="band-inner">
-        <p class="band-date">${esc(dateLine)}</p>
-        <h1 class="headline">${esc(headline)}</h1>
-        <p class="band-sub">${sub}</p>
-        <div class="pipeline">${pipe}</div>
-        ${briefsLine}
-      </div>
-    </div>
-
-    <div class="today-inner">
-      <div class="today-grid">
-        <section>
-          <h2>Needs you</h2>
-          <p class="sec-note">Approvals and fixes happen in Telegram — this page never acts on its own.</p>
-          ${needsYou}
-        </section>
-
-        <aside class="vis">
-          <h2>Visibility</h2>
-          <p class="sec-note">Where clients can find you in search.</p>
-          ${
-            rankRows
-              ? `<ul class="ranks">${rankRows}</ul>`
-              : `<p class="t-empty">Not checked yet — the first check runs after boot.</p>`
-          }
-
-          <h3>Recently sent</h3>
-          ${
-            sentRows
-              ? `<ul class="sent">${sentRows}</ul>`
-              : `<p class="t-empty">Nothing sent yet.</p>`
-          }
-        </aside>
-      </div>
-
-      ${costLine}
-      ${budgetLine}
-      ${factoryStrip}
-      ${libraryStrip}
-
-      <p class="sysline">Bot ${esc(bot)} · renderer ${esc(renderer)} · ${tenants.length} tenant${
-        tenants.length === 1 ? "" : "s"
-      } · up ${esc(uptime)}</p>
-    </div>`,
-    "/",
-    true
-  );
-}
-
-// ── Work list ────────────────────────────────────────────────────────────
 export function jobsPage(
   jobs: Array<{
     id: string;
@@ -788,7 +448,8 @@ export function jobsPage(
     error: string | null;
     pubs: Array<{ adapter: string }>;
   }>,
-  filter: string
+  filter: string,
+  extras?: ActivityExtras
 ): string {
   const filters = ["all", "awaiting_approval", "completed", "published", "failed", "archived"]
     .map(
@@ -805,8 +466,8 @@ export function jobsPage(
           const service = serviceFor(j.prompt, j.tenantSlug) ?? typeLabel(j.type);
           return `<tr>
         <td data-label="Title"><a class="rowlink" href="/jobs/${esc(j.id)}">${esc(
-            j.prompt.slice(0, 80)
-          )}${j.prompt.length > 80 ? "…" : ""}</a></td>
+            humanJobTitle(j.prompt)
+          )}</a>${j.status === "failed" ? `<p class="why">${esc(j.error ?? "No error was recorded.")}</p>` : ""}</td>
         <td data-label="Service" class="muted">${esc(service)}</td>
         <td data-label="Status">${jobChip(j.status, j.pubs)}</td>
         <td data-label="When" class="muted nw">${timeTag(j.createdAt)}</td>
@@ -817,21 +478,88 @@ export function jobsPage(
 
   const head = `${jobs.length} job${jobs.length === 1 ? "" : "s"}${
     filter === "all" ? "" : ` matching “${esc(filter.replace(/_/g, " "))}”`
-  } — every request the bot accepted. Needs you first, then failures, then the rest.`;
+  }.`;
+
+  let factoryStrip = "";
+  let costBlock = "";
+  let sysLine = "";
+  if (extras) {
+    const topicRows = extras.topics
+      .map((t) => {
+        const status = t.active
+          ? `<span class="st-run">running now</span>`
+          : t.lastStatus === "failed"
+            ? `<a class="st-fail" href="/jobs/${esc(t.lastJobId ?? "")}">failed</a>`
+            : t.lastStatus
+              ? `<span class="st-ok">${esc(t.lastStatus)}</span>`
+              : `<span class="st-new">never run</span>`;
+        const last = t.lastRunAt ? timeTag(t.lastRunAt) : `<span class="t-dim">due now</span>`;
+        const next = t.active
+          ? `<span class="t-dim">in progress</span>`
+          : t.nextRunAt === null
+            ? `<span class="t-due">now</span>`
+            : t.nextRunAt <= Date.now()
+              ? `<span class="t-due">due</span>`
+              : `<time datetime="${esc(new Date(t.nextRunAt).toISOString())}" title="${esc(
+                  fmtDate(t.nextRunAt)
+                )}">${esc(until(t.nextRunAt))}</time>`;
+        return `<li class="tp-row">
+          <span class="tp-topic" title="${esc(t.topic)}">${esc(t.topic)}</span>
+          <span class="tp-kind">${esc(t.kind)} · ${esc(t.cadence)}</span>
+          <span class="tp-last">${last} ${status}</span>
+          <span class="tp-next">next ${next}</span>
+        </li>`;
+      })
+      .join("");
+    if (topicRows) {
+      factoryStrip = `<section class="factory"><h2>Factory schedule</h2><ul class="topics">${topicRows}</ul></section>`;
+    }
+
+    const s = extras.spend;
+    const money = s.priced ? `$${s.usd.toFixed(2)}` : "cost not priced";
+    const costLine = `<p class="cost-line">
+      <span class="cost-num">${money}</span> month to date ·
+      ${s.calls} LLM call${s.calls === 1 ? "" : "s"} ·
+      ${s.promptTokens.toLocaleString("en-GB")} in / ${s.completionTokens.toLocaleString("en-GB")} out tokens
+    </p>`;
+    const budgetLine =
+      extras.budget.capUsd > 0
+        ? `<p class="cost-line ${extras.budget.alertedThisMonth ? "over" : ""}">
+            Budget $${extras.budget.capUsd.toFixed(2)}/month —
+            ${
+              extras.budget.fraction === null
+                ? `<span class="t-dim">prices unset</span>`
+                : `${Math.round(extras.budget.fraction * 100)}% used${
+                    extras.budget.alertedThisMonth ? " · <strong>alert sent</strong>" : ""
+                  }`
+            }
+          </p>`
+        : `<p class="cost-line t-dim">No monthly budget set (<code>MONTHLY_BUDGET_USD</code>).</p>`;
+    costBlock = `<section><h2>Cost &amp; budget</h2>${costLine}${budgetLine}</section>`;
+
+    const sys = extras.system;
+    const tenants = Array.isArray(sys.tenants) ? sys.tenants : [];
+    const bot = sys.bot === "online" ? "online" : String(sys.bot ?? "unknown");
+    const renderer = sys.chromium === "present" ? "ready" : String(sys.chromium ?? "unknown");
+    const uptime = humanUptime(Number(sys.uptimeSec ?? 0));
+    sysLine = `<p class="sysline">Bot ${esc(bot)} · renderer ${esc(renderer)} · ${tenants.length} tenant${
+      tenants.length === 1 ? "" : "s"
+    } · up ${esc(uptime)}</p>`;
+  }
 
   return layout(
-    "Work",
-    `${pageHead("Work", head)}
+    "Activity",
+    `${pageHead("Activity", head)}
      <div class="filters">${filters}</div>
      ${
        jobs.length
          ? `<table><thead><tr><th>Title</th><th>Service</th><th>Status</th><th>When</th></tr></thead><tbody>${rows}</tbody></table>`
          : `<div class="empty">No jobs match this filter.</div>`
-     }`,
-    "/jobs",
-    false,
-    "detail"
-  );
+     }
+     ${factoryStrip}
+     ${costBlock}
+     ${sysLine}`,
+    "/jobs");
 }
 
 // ── Job detail ───────────────────────────────────────────────────────────
@@ -845,6 +573,11 @@ export interface JobDetail {
   updatedAt: number;
   error: string | null;
   brief: { topic?: string } | null;
+  /** Posts only: the line saying what stands behind this draft, read from the research itself. */
+  evidence?: ProofItem;
+  claims?: ProofItem[];
+  /** True while a number or name still needs the operator. */
+  canCheck?: boolean;
   pkg: Record<string, unknown> | null;
   images: Array<{ name: string; url: string; size: number }>;
   approvals: Array<{ decision: string; decidedByChatId: string; decidedAt: number }>;
@@ -874,8 +607,17 @@ export function jobPage(j: JobDetail): string {
     | Array<{ name: string; platform: string; why?: string; url?: string }>
     | null;
   const grounding = (j.pkg?.grounding ?? null) as
-    | { source: string; topic: string }
+    | { source: string; topic: string; note?: string }
     | null;
+  // Read from the research now, not from the flag stored with the post: older
+  // posts were marked grounded on nothing more than a list of web pages.
+  const groundingWarning = j.evidence
+    ? `<div class="evidence">${proofList([j.evidence])}</div>${
+        j.claims ? `<h2 id="claims">Numbers and client names</h2>${proofList(j.claims)}${j.canCheck ? checkHint(j.id) : ""}` : ""
+      }`
+    : j.type === "research" && j.brief
+      ? sourceWarning(j.brief as Record<string, unknown>)
+      : "";
 
   const scoreStrip = scores
     ? `<div class="scores">
@@ -890,6 +632,7 @@ export function jobPage(j: JobDetail): string {
 
   const qualityRows = quality
     ? Object.entries(quality)
+        .filter(([k]) => k !== "grounded")
         .map(([k, v]) => {
           const val = Array.isArray(v)
             ? v.length
@@ -903,7 +646,6 @@ export function jobPage(j: JobDetail): string {
 
   const channelBlocks = channels?.length
     ? `<h2>Channel captions</h2>
-       <p class="purpose">Copy-paste ready — one caption per channel, trimmed to that platform's character limit.</p>
        <div class="caps">
        ${channels
         .map(
@@ -919,13 +661,11 @@ export function jobPage(j: JobDetail): string {
 
   const researchLink = j.brief?.topic
     ? `<h2>Research</h2>
-       <p class="purpose">Grounded in “${esc(j.brief.topic)}” —
-       <a href="/research/${esc(j.id)}">open the full brief →</a></p>`
+       <p><a href="/research/${esc(j.id)}">${esc(j.brief.topic)} →</a></p>`
     : "";
 
   const images = j.images.length
     ? `<h2>Rendered designs (${j.images.length})</h2>
-       <p class="purpose">The exact creatives that publish when you approve — click to open full size.</p>
        <div class="gallery">
         ${j.images
           .map(
@@ -955,7 +695,7 @@ export function jobPage(j: JobDetail): string {
           )
           .join("")}</tbody></table>`
     : j.status === "awaiting_approval"
-      ? `<h3>Approvals</h3><p class="purpose">Awaiting a decision in Telegram.</p>`
+      ? `<h3>Approvals</h3><p class="hint">Awaiting a decision in Telegram.</p>`
       : "";
 
   // Publications apply only when something was actually attempted.
@@ -1004,38 +744,19 @@ export function jobPage(j: JobDetail): string {
         .join("")}</ul></details>`
     : "";
 
-  const TYPE_PURPOSE: Record<string, string> = {
-    research: "Live web search → a structured brief with sources, angles and keywords. No approval needed.",
-    create:
-      "The writing pipeline: copy package, per-channel captions, scores and rendered designs — waiting for your approval before anything publishes.",
-  };
-
   const errBox = j.error
     ? `<div class="errbox"><strong>Failed:</strong> ${esc(j.error)}</div>`
     : "";
 
-  const shortTitle = j.prompt.length > 100 ? `${j.prompt.slice(0, 100)}…` : j.prompt;
+  const shortTitle = humanJobTitle(j.prompt, j.brief?.topic);
   const step = nextStep(j.status, j.publications);
   const meta = `<p class="job-meta">${jobChip(j.status, j.publications)}${
     step ? `<span>Next: ${esc(step)}</span>` : ""
   }${timeTag(j.createdAt)}</p>`;
 
-  const request = `<h2>Original request</h2><p class="req">${esc(j.prompt)}</p>`;
-
   const scoresBlock = scores
-    ? `<h2>Scores</h2>${scoreStrip}
-       <p class="purpose">0–100 checks — overall weights substance at 40%.</p>`
+    ? `<h2>Writing scores</h2><p class="hint">Automatic scores for structure and specifics. They do not measure whether the post is true.</p>${scoreStrip}`
     : "";
-
-  const qualityBlock =
-    quality || grounding
-      ? `<details><summary>Quality checks</summary>
-         <dl class="kv">${qualityRows}${
-           grounding
-             ? `<dt>Grounding</dt><dd>${esc(grounding.source)} · ${esc(grounding.topic)}</dd>`
-             : ""
-         }</dl></details>`
-      : "";
 
   const webBlock = web
     ? `<details><summary>Web snippet</summary>
@@ -1052,47 +773,48 @@ export function jobPage(j: JobDetail): string {
       ? `<details><summary>History</summary>${approvalRows}${pubRows}</details>`
       : "";
 
-  const identifiers = `<details><summary>Identifiers</summary>
+  const technicalDetails = `<details><summary>Technical details</summary>
+    <h3>Full request</h3>
+    <p class="req">${esc(j.prompt)}</p>
+    <h3>Identifiers</h3>
     <dl class="kv">
       <dt>Job</dt><dd class="mono">${esc(j.id)}</dd>
       <dt>Tenant</dt><dd class="mono">${esc(j.tenantSlug)}</dd>
       <dt>Type</dt><dd>${esc(typeLabel(j.type))}</dd>
       <dt>Created</dt><dd>${fmtDate(j.createdAt)}</dd>
       <dt>Updated</dt><dd>${fmtDate(j.updatedAt)}</dd>
-    </dl></details>`;
-
-  const rawJson = `<details><summary>Raw output JSON</summary><div class="pre" style="margin-top:16px">${esc(
-    JSON.stringify(j.pkg ?? j.brief ?? {}, null, 2)
-  )}</div></details>`;
+      ${
+        grounding
+          ? `<dt>Grounding</dt><dd>${esc(grounding.source)} · ${esc(grounding.topic)}</dd>`
+          : ""
+      }
+      ${qualityRows}
+    </dl>
+    <h3>Raw output JSON</h3>
+    <div class="pre" style="margin-top:8px">${esc(
+      JSON.stringify(j.pkg ?? j.brief ?? {}, null, 2)
+    )}</div>
+  </details>`;
 
   return layout(
     "Job",
-    `${pageHead(
-      esc(shortTitle),
-      esc(TYPE_PURPOSE[j.type] ?? "Pipeline job run by the agent."),
-      meta
-    )}
+    `${pageHead(esc(shortTitle), typeLabel(j.type), meta)}
      ${errBox}
-     ${request}
+     ${groundingWarning}
      ${images}
      ${channelBlocks}
      ${scoresBlock}
      ${researchLink}
-     ${qualityBlock}
      ${webBlock}
      ${aeoBlock}
      ${commBlock}
      ${history}
-     ${identifiers}
-     ${rawJson}`,
-    "/jobs",
-    false,
-    "detail"
-  );
+     ${technicalDetails}`,
+    "/jobs");
 }
 
-// ── Library (presenter's studio) ─────────────────────────────────────────
-export type LibraryKind = "dossier" | "scout" | "episode";
+// ── Library (presenter's studio — includes Research briefs) ──────────────
+export type LibraryKind = "dossier" | "scout" | "episode" | "research";
 
 export interface LibraryItem {
   id: string;
@@ -1102,405 +824,110 @@ export interface LibraryItem {
   language: "en" | "my";
   /** Narrator-review flag (Phase A3): null = still a draft. */
   reviewedAt?: number | null;
-  /** Optional copyable next Telegram command (Phase E, channel workspace). */
-  nextCommand?: string;
+  /** Detail page only: is the PDF (dossier) or cover (episode) on disk? */
+  fileReady?: boolean;
+  /** What it rests on and what it needs next, in label terms. */
+  state?: ItemState;
   createdAt: number;
 }
 
-const KIND_LABEL: Record<LibraryKind, string> = {
+export const KIND_LABEL: Record<LibraryKind, string> = {
   dossier: "Dossier",
   scout: "Book scout",
   episode: "Episode plan",
+  research: "Research",
 };
 
-const KIND_CHIP: Record<LibraryKind, string> = {
-  dossier: "chip-idle",
-  scout: "chip-wait",
-  episode: "chip-ok",
-};
-
-export function libraryPage(items: LibraryItem[], showNext = false): string {
-  const withNext = showNext || items.some((i) => Boolean(i.nextCommand));
-  const byKind = (kind: LibraryKind): LibraryItem[] => items.filter((i) => i.kind === kind);
-  const section = (kind: LibraryKind): string => {
-    const rows = byKind(kind);
-    if (!rows.length) return "";
-    return `<h2>${KIND_LABEL[kind]} <span class="muted">(${rows.length})</span></h2>
-    <table><thead><tr><th>Topic</th><th>Lang</th><th>Built</th>${withNext ? "<th>Next step</th>" : ""}</tr></thead><tbody>
-    ${rows
-      .map(
-        (i) => `<tr>
-        <td data-label="Topic"><a class="rowlink" href="/dossiers/${esc(i.id)}">${esc(i.topic)}</a></td>
-        <td data-label="Lang" class="muted nw">${i.language === "my" ? "မြန်မာ" : "EN"}</td>
-        <td data-label="Built" class="muted nw">${timeTag(i.createdAt)}</td>
-        ${
-          withNext
-            ? `<td data-label="Next step" class="next">${
-                i.nextCommand
-                  ? `<code class="cmd" title="${esc(i.nextCommand)}">${esc(i.nextCommand)}</code>
-                 <button class="copy" type="button"
-                   onclick="navigator.clipboard.writeText(this.previousElementSibling.textContent);this.textContent='copied'">copy</button>`
-                  : `<span class="t-dim">—</span>`
-              }</td>`
-            : ""
-        }
-      </tr>`
-      )
-      .join("")}
-    </tbody></table>`;
-  };
-  const researchLink = `<p class="muted sm">Research briefs live in <a href="/research">Research →</a>.</p>`;
-
-  return layout(
-    "Library",
-    `${pageHead(
-      "Library",
-      `${items.length} built artefact${items.length === 1 ? "" : "s"} — every one traceable to the job that made it.`
-    )}
-     ${items.length ? `${section("dossier")}${section("scout")}${section("episode")}` : `<div class="empty">Nothing built yet — start with <span class="mono">/dossier …</span>, <span class="mono">/scout …</span> in Telegram.</div>`}
-     ${researchLink}`,
-    "/library",
-    false,
-    "detail"
-  );
+/** One piece of work: its newest version, and the earlier ones behind it. */
+export interface LibraryGroup {
+  latest: LibraryItem;
+  older: LibraryItem[];
 }
 
-// ── Book Shelf (Phase D, channel workspaces only) ────────────────────────
-export interface ShelfItem {
-  id: string;
-  title: string;
-  author: string;
-  stage: string;
-  sourceUrl: string;
-  scoutRank: number;
-  /** Effective rights status (aged to `unknown` when verification is stale). */
-  rightsStatus: string;
-  mode: "full-reading" | "commentary-only";
-  /** One deterministic line from the code gate — the reason, verbatim. */
-  reason: string;
-  next: NextStep;
-  /** Optional link to the dossier/scout/episode detail page for this book. */
-  artefactLink?: { href: string; label: string };
-  /** Optional link to the rendered cover image under /assets/. */
-  coverUrl?: string;
-  updatedAt: number;
+/** Repeats of the same kind and topic collapse under the newest. Input is newest first. */
+export function groupVersions(items: LibraryItem[]): LibraryGroup[] {
+  const groups = new Map<string, LibraryGroup>();
+  for (const i of items) {
+    const key = `${i.kind}|${i.topic.trim().replace(/\s+/g, " ").toLowerCase()}`;
+    const g = groups.get(key);
+    if (g) g.older.push(i);
+    else groups.set(key, { latest: i, older: [] });
+  }
+  return [...groups.values()];
 }
 
-const STAGE_ORDER = [
-  "scouted",
-  "shortlisted",
-  "episode_plan",
-  "script_ready",
-  "recorded",
-  "published",
-] as const;
-const STAGE_LABEL: Record<string, string> = {
-  scouted: "Scouted",
-  shortlisted: "Shortlisted",
-  episode_plan: "Episode plan",
-  script_ready: "Script ready",
-  recorded: "Recorded",
-  published: "Published",
-};
+const itemHref = (i: LibraryItem): string => `/${i.kind === "research" ? "research" : "dossiers"}/${esc(i.id)}`;
 
-export function shelfPage(items: ShelfItem[], tenantName: string): string {
-  const groups = STAGE_ORDER.map((stage) => ({
-    stage,
-    rows: items.filter((i) => i.stage === stage),
-  })).filter((g) => g.rows.length > 0);
-
-  const groupHtml = groups
-    .map(({ stage, rows }) => {
-      const rowsHtml = rows
-        .map((i) => {
-          const rightsChip =
-            i.mode === "full-reading"
-              ? `<span class="chip chip-ok">full reading eligible</span>`
-              : `<span class="chip chip-wait">commentary only</span>`;
-          const nextHtml =
-            i.next.kind === "command"
-              ? `<code class="cmd" title="${esc(i.next.command)}">${esc(i.next.command)}</code>
-                 <button class="copy" type="button"
-                   onclick="navigator.clipboard.writeText(this.previousElementSibling.textContent);this.textContent='copied'">copy</button>`
-              : i.next.kind === "blocked"
-                ? `<span class="blocked">⛔ ${esc(i.next.reason)}</span>`
-                : `<span class="t-dim">published — nothing left to do</span>`;
-          const src = i.sourceUrl.replace(/^https?:\/\//, "").replace(/\/$/, "");
-          const rankTag = i.scoutRank > 0 ? `<span class="muted sm">#${i.scoutRank}</span> ` : "";
-          const links: string[] = [
-            `<a href="${esc(i.sourceUrl)}" rel="noreferrer noopener">${esc(src)}</a>`,
-          ];
-          if (i.artefactLink) {
-            links.push(
-              `<a href="${esc(i.artefactLink.href)}">${esc(i.artefactLink.label)}</a>`
-            );
-          }
-          if (i.coverUrl) {
-            links.push(`<a href="${esc(i.coverUrl)}" rel="noreferrer noopener">cover</a>`);
-          }
-          return `<tr>
-            <td data-label="Book">${rankTag}<strong>${esc(i.title)}</strong>
-              <span class="muted"> — ${esc(i.author)}</span></td>
-            <td data-label="Rights">${rightsChip}
-              <span class="muted sm"> ${esc(i.rightsStatus.replace("_", " "))}</span>
-              <div class="reason">${esc(i.reason)}</div></td>
-            <td data-label="Links">${links.join(" · ")}</td>
-            <td data-label="Next step" class="next">${nextHtml}</td>
-          </tr>`;
-        })
-        .join("");
-      return `<h2>${STAGE_LABEL[stage] ?? esc(stage)} <span class="muted">(${rows.length})</span></h2>
-      <table class="shelf"><thead><tr>
-        <th>Book</th><th>Rights</th><th>Links</th><th>Next step</th>
-      </tr></thead><tbody>${rowsHtml}</tbody></table>`;
+export function libraryPage(groups: LibraryGroup[]): string {
+  const rows = groups
+    .map(({ latest: i, older }) => {
+      const kind = KIND_LABEL[i.kind];
+      const st = i.state;
+      const versions = older.length
+        ? `<details class="older"><summary>Latest of ${older.length + 1} versions</summary><ul>${older
+            .map((o) => `<li><a href="${itemHref(o)}">${timeTag(o.createdAt)}</a></li>`)
+            .join("")}</ul></details>`
+        : "";
+      return `<div class="row lib-row" data-kind="${esc(i.kind)}" data-search="${esc(
+        `${i.topic} ${kind} ${st?.text ?? ""}`.toLowerCase()
+      )}"><div>
+        <h3><a href="${itemHref(i)}">${esc(i.topic)}</a></h3>
+        <p>${esc(kind)}, ${i.language === "my" ? "Burmese" : "English"}, ${timeTag(i.createdAt)}${
+          st?.note ? `. ${esc(st.note)}` : ""
+        }</p>${versions}
+      </div><div class="side">${
+        st
+          ? `${proofLabel(st.proof, st.text)}<p>${esc(st.next)}${
+              st.command ? ` <code class="cmd">${esc(st.command)}</code>${copyBtn(st.command)}` : ""
+            }</p>`
+          : ""
+      }</div></div>`;
     })
     .join("");
 
-  const empty = `<div class="empty">No books on the Shelf yet — run
-    <span class="mono">/scout &lt;topic&gt;</span> in Telegram; every book with a
-    verified source lands here as <strong>Scouted</strong>.</div>`;
-
-  const ladder = `<p class="muted sm">Stage ladder
-    <span class="mono">scouted → shortlisted → episode_plan → script_ready → recorded → published</span>
-    — forward only. Books whose rights are unknown or in copyright stay
-    <strong>commentary only</strong> and can never reach
-    <span class="mono">script_ready</span>; a re-scout refreshes rights but
-    never resets a stage.</p>`;
-
-  return layout(
-    "Shelf",
-    `${pageHead(
-      "Book Shelf",
-      `${items.length} book${items.length === 1 ? "" : "s"} on ${esc(
-        tenantName
-      )}'s shelf — read-only. Stage changes happen in Telegram via
-      <span class="mono">/stage</span> and are rights-gated in code.`
-    )}
-     ${items.length ? groupHtml : empty}
-     ${ladder}`,
-    "/shelf",
-    false,
-    "detail"
-  );
-}
-
-/** The present view: one artefact, full width, ready to read from. */
-export function dossierDetailPage(
-  item: LibraryItem,
-  payload: Record<string, unknown>,
-  reliability?: ReliabilityReport
-): string {
-  const list = (v: unknown): string[] => (Array.isArray(v) ? v.map(String) : []);
-  const isBurmese = item.language === "my";
-
-  let body = "";
-
-  if (item.kind === "dossier") {
-    const findings = Array.isArray(payload.findings)
-      ? (payload.findings as Array<{
-          claim: string;
-          evidence: Array<{ url: string; excerpt: string }>;
-          confidence: string;
-          singleSource: boolean;
-        }>)
-      : [];
-    const references = Array.isArray(payload.references)
-      ? (payload.references as Array<{
-          rank: number;
-          url: string;
-          title: string;
-          domain: string;
-          tier: string;
-          authorityScore: number;
-          why: string;
-        }>)
-      : [];
-    const samples = (payload.samples ?? {}) as {
-      kind?: string;
-      items?: Array<{ title: string; body: string }>;
-    };
-    const sect = (title: string, content: string): string =>
-      content ? `<h2>${esc(title)}</h2>${content}` : "";
-    const ul = (items: string[]): string =>
-      items.length ? `<ul>${items.map((i) => `<li>${esc(i)}</li>`).join("")}</ul>` : "";
-
-    body = `
-      <div class="note"><strong>Summary.</strong> ${esc(String(payload.summary ?? ""))}</div>
-      ${sect(
-        `Findings (${findings.length})`,
-        findings.length
-          ? `<ol class="findings">${findings
-              .map(
-                (f) => `<li>
-              <div class="claim">${esc(f.claim)}</div>
-              <div class="muted sm">${esc(f.evidence[0]?.excerpt ?? "")}${
-                  f.evidence[0] ? ` — ${safeLink(f.evidence[0].url, "source")}` : ""
-                }</div>
-              <div class="pill-row">
-                <span class="pill">${esc(f.confidence)} confidence</span>
-                ${f.singleSource ? `<span class="pill">single source</span>` : ""}
-              </div>
-            </li>`
-              )
-              .join("")}</ol>`
-          : ""
-      )}
-      ${sect("Talking points", ul(list(payload.talkingPoints)))}
-      ${sect(
-        `References (${references.length})`,
-        references.length
-          ? `<ol class="refs">${references
-              .map(
-                (r) => `<li>
-              <div><strong>${esc(r.title)}</strong> <span class="muted">(${esc(r.domain)} · ${esc(
-                  r.tier
-                )} · ${r.authorityScore})</span></div>
-              <div class="muted sm">${esc(r.why)} — ${safeLink(r.url, "open")}</div>
-            </li>`
-              )
-              .join("")}</ol>`
-          : ""
-      )}
-      ${sect(
-        "Samples",
-        (samples.items ?? []).length
-          ? (samples.items ?? [])
-              .map(
-                (s) => `<div class="sample"><strong>${esc(s.title)}</strong><p>${esc(s.body)}</p></div>`
-              )
-              .join("")
-          : ""
-      )}
-      ${sect("Do not claim", payload.notes ? `<p>${esc(String(payload.notes))}</p>` : "")}`;
-  } else if (item.kind === "scout") {
-    const books = Array.isArray(payload.books)
-      ? (payload.books as Array<{
-          rank: number;
-          title: string;
-          author: string;
-          summary: string;
-          whyFit: string;
-          compositeScore: number;
-          reading: { mode: string; allowed: boolean; reason: string; status: string };
-          source: { title: string; url: string };
-        }>)
-      : [];
-    body = books.length
-      ? `<ol class="books">${books
-          .map(
-            (b) => `<li>
-          <div class="claim">#${b.rank} · ${esc(b.title)} <span class="muted">— ${esc(b.author)}</span></div>
-          <div class="muted sm">${esc(b.summary)}</div>
-          <div class="pill-row">
-            <span class="pill">score ${b.compositeScore.toFixed(1)}</span>
-            <span class="pill">${b.reading.mode === "full-reading" ? "✅ full reading" : "⚠️ commentary only"}</span>
-            <span class="pill">rights: ${esc(b.reading.status)}</span>
-          </div>
-          <div class="muted sm">${esc(b.reading.reason)} — ${safeLink(b.source.url, "source")}</div>
-        </li>`
-          )
-          .join("")}</ol>`
-      : `<div class="empty">Nothing verified for this scout — no books are shipped without a source.</div>`;
-  } else {
-    const episodes = Array.isArray(payload.episodes)
-      ? (payload.episodes as Array<{ n: number; title: string; summary: string; minutes: number; verbatim: boolean }>)
-      : [];
-    const book = (payload.book ?? {}) as { title?: string; author?: string };
-    const titles = (payload.titles ?? {}) as { my?: string; en?: string };
-    const keywords = (payload.keywords ?? {}) as { my?: string[]; en?: string[] };
-    const mode = String(payload.mode ?? "");
-    body = `
-      <div class="note"><strong>${mode === "full-reading" ? "✅ Full reading" : "⚠️ Commentary only"}.</strong>
-        ${esc(book.title ?? "")} ${book.author ? `— ${esc(book.author)}` : ""}
-        ${payload.needsNarratorReview ? `<br><span class="muted">Draft — needs the narrator's review before recording.</span>` : ""}
-      </div>
-      <h2>Episodes (${episodes.length})</h2>
-      <table><thead><tr><th>#</th><th>Title</th><th>Summary</th><th>Min</th><th>Kind</th></tr></thead><tbody>
-      ${episodes
-        .map(
-          (e) => `<tr>
-        <td data-label="#" class="nw">${e.n}</td>
-        <td data-label="Title">${esc(e.title)}</td>
-        <td data-label="Summary" class="muted">${esc(e.summary)}</td>
-        <td data-label="Min" class="nw">${e.minutes}</td>
-        <td data-label="Kind" class="nw">${e.verbatim ? "verbatim" : "commentary"}</td>
-      </tr>`
-        )
-        .join("")}
-      </tbody></table>
-      ${payload.scriptOpening ? `<h2>Script opening (draft)</h2><p class="script">${esc(String(payload.scriptOpening))}</p>` : ""}
-      ${
-        (keywords.my ?? []).length || (keywords.en ?? []).length
-          ? `<h2>Titles & keywords</h2>
-      <div class="pill-row">${[...list(titles.my), ...list(titles.en)].map((t) => `<span class="pill">${esc(t)}</span>`).join("")}
-      ${[...(keywords.my ?? []), ...(keywords.en ?? [])].map((k) => `<span class="pill">${esc(k)}</span>`).join("")}</div>`
-          : ""
-      }
-      ${payload.notes ? `<h2>Notes</h2><p>${esc(String(payload.notes))}</p>` : ""}`;
-  }
-
-  const pdfLink = `<a class="btn" href="/dossiers/${esc(item.id)}/pdf">Download PDF</a>`;
-  const jobLink = `<a href="/jobs/${esc(item.jobId)}">open the job →</a>`;
-
-  // Phase A3: a Burmese dossier is a draft until the narrator says otherwise.
-  const draftBanner =
-    item.kind === "dossier" && item.language === "my"
-      ? item.reviewedAt
-        ? `<div class="draft reviewed">✅ Reviewed ${timeTag(item.reviewedAt)} — no longer a draft.</div>`
-        : `<div class="draft">⚠️ <strong>Draft: needs narrator review.</strong> Not presentation-ready until the narrator approves it — clear with <span class="mono">/reviewed ${esc(
-            item.id
-          )}</span>.</div>`
-      : "";
-
-  // Phase F: reliability panel + "thin" gate (never presentation-ready when thin).
-  const reliabilityBanner =
-    item.kind === "dossier" && reliability?.thin
-      ? `<div class="draft">⚠️ <strong>Thin — not presentation-ready.</strong> ${esc(
-          reliability.reasons.join("; ")
-        )}.</div>`
-      : "";
-  const reliabilityPanel =
-    item.kind === "dossier" && reliability
-      ? `<section class="note reliability${reliability.thin ? " is-thin" : ""}">
-        <strong>Reliability.</strong>
-        <span class="pill-row">
-          <span class="pill">${reliability.independentDomains} independent domain${reliability.independentDomains === 1 ? "" : "s"}</span>
-          <span class="pill">tiers: ${esc(formatTiers(reliability.sourcesByTier))}</span>
-          <span class="pill">freshness: ${esc(reliability.freshnessRange.label)}</span>
-          <span class="pill">single-source: ${Math.round(reliability.singleSourceShare * 100)}% (${reliability.singleSourceClaims}/${reliability.totalClaims})</span>
-          <span class="pill">${reliability.thin ? "thin" : "meets threshold"}</span>
-        </span>
-      </section>`
+  const kinds = [...new Set(groups.map((g) => g.latest.kind))];
+  const controls =
+    groups.length > 1
+      ? `<div class="lib-controls" role="group" aria-label="Filter the Library">
+          <input id="lib-q" class="lib-search" type="search" placeholder="Filter by title" aria-label="Filter by title">
+          ${
+            kinds.length > 1
+              ? `<button type="button" class="lib-chip on" data-filter-kind="all" aria-pressed="true">All</button>${kinds
+                  .map(
+                    (k) =>
+                      `<button type="button" class="lib-chip" data-filter-kind="${esc(k)}" aria-pressed="false">${esc(KIND_LABEL[k])}</button>`
+                  )
+                  .join("")}`
+              : ""
+          }
+          <span id="lib-count" class="muted" aria-live="polite"></span>
+        </div>`
       : "";
 
   return layout(
-    KIND_LABEL[item.kind],
-    `${pageHead(
-      esc(item.topic),
-      `${KIND_LABEL[item.kind]} · ${item.language === "my" ? "မြန်မာ" : "English"} · built ${timeTag(
-        item.createdAt
-      )} · ${jobLink}`
-    )}
-     ${draftBanner}
-     ${reliabilityBanner}
-     ${reliabilityPanel}
-     <div class="present-actions">${item.kind === "dossier" ? pdfLink : ""}</div>
-     <div class="present${isBurmese ? " burmese" : ""}">${body}</div>`,
-    "/library",
-    false,
-    "detail present-page"
+    "Library",
+    `${pageHead("Library", groups.length ? "Everything dm has built here. Repeats sit under the latest version." : "")}
+     ${controls}
+     ${
+       groups.length
+         ? `<div class="rows">${rows}</div>`
+         : `<div class="empty">Nothing built yet. Send <span class="mono">/dossier</span>, <span class="mono">/scout</span> or <span class="mono">/research</span> in Telegram.</div>`
+     }`,
+    "/library"
   );
 }
 
-// ── Research ─────────────────────────────────────────────────────────────
 export function researchListPage(
-  briefs: Array<{ id: string; jobId: string; topic: string; createdAt: number }>
+  briefs: Array<{ id: string; jobId: string; topic: string; createdAt: number; sourced: boolean }>
 ): string {
   const rows = briefs.length
     ? briefs
         .map(
           (b) => `<tr>
         <td data-label="Topic"><a class="rowlink" href="/research/${esc(b.id)}">${esc(b.topic)}</a></td>
+        <td data-label="State" class="nw">${
+          b.sourced ? proofLabel("quoted") : proofLabel("missing", "Quotes missing")
+        }</td>
         <td data-label="Date" class="muted nw">${timeTag(b.createdAt)}</td>
       </tr>`
         )
@@ -1511,17 +938,14 @@ export function researchListPage(
     "Research",
     `${pageHead(
       "Research",
-      `${briefs.length} brief${briefs.length === 1 ? "" : "s"} — newest first, every claim traceable to a listed source.`
+      `${briefs.length} brief${briefs.length === 1 ? "" : "s"}, newest first.`
     )}
      ${
        briefs.length
-         ? `<table><thead><tr><th>Topic</th><th>Date</th></tr></thead><tbody>${rows}</tbody></table>`
+         ? `<table><thead><tr><th>Topic</th><th>State</th><th>Date</th></tr></thead><tbody>${rows}</tbody></table>`
          : `<div class="empty">No briefs yet — run <span class="mono">/create …</span> in Telegram.</div>`
      }`,
-    "/research",
-    false,
-    "detail"
-  );
+    "/library");
 }
 
 export function researchDetailPage(
@@ -1564,6 +988,7 @@ export function researchDetailPage(
       `Created ${timeTag(createdAt)} · <a href="/jobs/${esc(jobId)}">open the job →</a>`
     )}
 
+     ${sourceWarning(brief)}
      <div class="note"><strong>Objective.</strong> ${esc(String(brief.objective ?? ""))}</div>
 
      ${sect("Pain points", ul(pain))}
@@ -1612,10 +1037,7 @@ export function researchDetailPage(
      <details><summary>Raw brief JSON</summary>
        <p class="mono" style="margin:0 0 8px">Brief ${esc(id)}</p>
        <div class="pre">${esc(JSON.stringify(brief, null, 2))}</div></details>`,
-    "/research",
-    false,
-    "detail"
-  );
+    "/library");
 }
 
 // ── Tier A intelligence ──────────────────────────────────────────────────
@@ -1692,10 +1114,7 @@ export function intelPage(views: IntelView[]): string {
          slug || "this workspace"
        )}</span>.<br>
        Add <span class="mono">tenants/${esc(slug)}/intelligence.yaml</span> to switch monitoring on — other workspaces keep their own file.</div>`,
-      "/intel",
-      false,
-      "detail"
-    );
+      "/intel");
   }
 
   const blocks = views.map((v) => {
@@ -1760,9 +1179,7 @@ export function intelPage(views: IntelView[]): string {
       : `<tr><td colspan="4" class="muted">No runs recorded yet.</td></tr>`;
 
     const head = `${esc(tenantName(v.tenantSlug))} · Visibility`;
-    const line = [v.site ? safeLink(v.site) : "", esc(v.scheduleNote)]
-      .filter(Boolean)
-      .join(" · ");
+    const line = v.site ? safeLink(v.site) : "";
 
     return `${pageHead(head, line)}
       <h2>Rank tracking</h2>
@@ -1786,8 +1203,5 @@ export function intelPage(views: IntelView[]): string {
   return layout(
     "Visibility",
     blocks.join('<hr class="tenant-sep">'),
-    "/intel",
-    false,
-    "detail"
-  );
+    "/intel");
 }

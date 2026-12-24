@@ -42,7 +42,7 @@ export async function markReviewed(id: string): Promise<ReviewResult> {
   // caller reports the stale PDF honestly.
   try {
     const payload = dossierSchema.parse(JSON.parse(row.d.payloadJson));
-    await exportDossier(payload, loadTenant(row.tenantSlug), row.d.jobId);
+    await exportDossier(payload, loadTenant(row.tenantSlug), row.d.jobId, true);
     return { ok: true, id, regenerated: true };
   } catch (err) {
     console.warn(

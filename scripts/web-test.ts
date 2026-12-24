@@ -6,7 +6,7 @@
 import "./web-env.js";
 import { createServer } from "node:http";
 import { eq } from "drizzle-orm";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { AddressInfo } from "node:net";
 import { initDb, db } from "../src/db/client.js";
@@ -84,6 +84,14 @@ const brief = {
     { name: "r/startups", platform: "reddit", why: "Founders scoping work", url: "https://reddit.com/r/startups" },
   ],
   sources: [{ title: "Example source", url: "https://example.com/pricing" }],
+  findings: [
+    {
+      claim: "Buyers want a fixed price.",
+      evidence: [{ url: "https://example.com/pricing", excerpt: "a fixed price for five days" }],
+      confidence: "medium",
+      singleSource: true,
+    },
+  ],
 };
 
 const pkg = {
@@ -379,6 +387,10 @@ const seed = async (): Promise<void> => {
   // The web-test DB persists between runs — every run starts unreviewed,
   // otherwise the Phase A3 banner check would see the previous run's flag.
   await db.update(dossiers).set({ reviewedAt: null }).where(eq(dossiers.id, DOSSIER_ID)).run();
+  // Same reason: an earlier run may have stored an older version of the brief.
+  await db.update(researchBriefs).set({ briefJson: JSON.stringify(brief) }).where(eq(researchBriefs.id, BRIEF_ID)).run();
+  await db.update(jobs).set({ outputJson: JSON.stringify(brief) }).where(eq(jobs.id, RESEARCH_JOB)).run();
+  await db.update(jobs).set({ inputJson: JSON.stringify({ researchJobId: RESEARCH_JOB }) }).where(eq(jobs.id, CREATE_JOB)).run();
 
   await db
     .insert(approvals)
@@ -487,47 +499,67 @@ async function run(): Promise<void> {
     const home = await get("/", cookie);
     const homeBody = await home.text();
     check(
-      "authenticated / → today briefing with approval headline",
-      home.status === 200 && homeBody.includes("waiting for your approval")
+      "authenticated / → Today leads with the waiting draft",
+      home.status === 200 && homeBody.includes("Your next decision, 1 of 1 draft waiting")
     );
-    check("overview shows the seeded failed job", homeBody.includes("Failed job with"));
-
-    // 5b. Phase C: factory strip, library strip, cost + budget lines.
     check(
-      "factory strip lists the standing topic with its cadence",
-      homeBody.includes("Research design sprint pricing") && homeBody.includes("research · weekly"),
+      "Today counts failures but leaves the errors to Activity",
+      homeBody.includes("2 failed jobs are in") && !homeBody.includes("LLM 429")
+    );
+    check(
+      "Today shows quotes behind the research, and the post itself as unverified",
+      homeBody.includes("has 1 claim with a quote, from 1 site") && homeBody.includes("Everything else the post says.")
+    );
+
+    // 5b. Phase 1 product pass: Today keeps Latest; Activity (/jobs) holds
+    // Factory schedule, cost + budget lines, and system health.
+    check(
+      "Today lists the open dossier with its canonical /dossiers link",
+      homeBody.includes("After that") &&
+        homeBody.includes(`/dossiers/${DOSSIER_ID}`) &&
+        !homeBody.includes(`/library/${DOSSIER_ID}`),
+      "After that"
+    );
+    check(
+      "Today omits operator-only Factory/cost/sysline clutter",
+      !homeBody.includes("Factory schedule") && !homeBody.includes("month to date")
+    );
+    const activityBody = await (await get("/jobs", cookie)).text();
+    check(
+      "factory strip lists the standing topic with its cadence on Activity",
+      activityBody.includes("Research design sprint pricing") && activityBody.includes("research · weekly"),
       "topic row"
     );
     check(
-      "factory strip reports the failed run honestly",
-      homeBody.includes("Stale topic that failed") &&
-        /class="st-fail"[^>]*>failed/.test(homeBody),
+      "factory strip reports the failed run honestly on Activity",
+      activityBody.includes("Stale topic that failed") &&
+        /class="st-fail"[^>]*>failed/.test(activityBody),
       "failed status chip"
     );
     check(
-      "factory strip shows the next run window",
-      homeBody.includes("next") && /class="tp-next">next <time[^>]*>in \d+ (minute|hour|day|month)s?/.test(homeBody),
+      "factory strip shows the next run window on Activity",
+      activityBody.includes("next") && /class="tp-next">next <time[^>]*>in \d+ (minute|hour|day|month)s?/.test(activityBody),
       "next-run column uses a future tense, not 'just now'"
     );
     check(
-      "New in your Library lists this workspace's dossier",
-      homeBody.includes("New in your Library") && homeBody.includes(`/library/${DOSSIER_ID}`),
-      "library strip"
-    );
-    check(
-      "cost line reports priced month-to-date spend",
-      homeBody.includes("$400.00") && homeBody.includes("month to date"),
+      "cost line reports priced month-to-date spend on Activity",
+      activityBody.includes("$400.00") && activityBody.includes("month to date"),
       "cost line"
     );
     check(
-      "budget line shows the cap and the share used",
-      homeBody.includes("Budget $1000.00/month") && homeBody.includes("40% used"),
+      "budget line shows the cap and the share used on Activity",
+      activityBody.includes("Budget $1000.00/month") && activityBody.includes("40% used"),
       "budget line"
+    );
+    const libRedir = await get(`/library/${DOSSIER_ID}`, cookie);
+    check(
+      "/library/:id redirects 302 to canonical /dossiers/:id",
+      libRedir.status === 302 && libRedir.headers.get("location") === `/dossiers/${DOSSIER_ID}`,
+      `status ${libRedir.status} loc ${libRedir.headers.get("location")}`
     );
     check(
       "needs-you includes the unreviewed Burmese dossier with its command",
-      homeBody.includes(`/reviewed ${DOSSIER_ID}`) &&
-        homeBody.includes("Draft: needs narrator review"),
+      homeBody.includes(`/reviewed ${DOSSIER_ID}`) && homeBody.includes("Waiting for your review"),
       "review item"
     );
 
@@ -594,7 +626,11 @@ async function run(): Promise<void> {
       library.status === 200 &&
         libraryBody.includes("/dossiers/") &&
         libraryBody.includes("Dossier") &&
-        libraryBody.includes("Episode plan"),
+        libraryBody.includes("Episode plan") &&
+        libraryBody.includes('id="lib-q"') &&
+        libraryBody.includes("Waiting for your review") &&
+        libraryBody.includes("Needs your review") &&
+        !/>\s*Ready\s*</.test(libraryBody),
       `status ${library.status}`
     );
     check("library nav is in the header", libraryBody.includes('href="/library"'));
@@ -614,10 +650,10 @@ async function run(): Promise<void> {
     );
     check("present view lists references", presentBody.includes("example.com") && presentBody.includes("tier-2"));
     check(
-      "dossier detail shows reliability panel and thin warning for 1-domain fixture",
+      "dossier detail shows reliability panel and warning for 1-domain fixture",
       presentBody.includes("Reliability.") &&
         presentBody.includes("1 independent domain") &&
-        presentBody.includes("Thin — not presentation-ready")
+        presentBody.includes("<strong>Not cross-checked.</strong>")
     );
     check("present view links the source job", presentBody.includes(`/jobs/${RESEARCH_JOB}`));
 
@@ -658,6 +694,28 @@ async function run(): Promise<void> {
     const noPdf = await get(`/dossiers/${DOSSIER_ID}/pdf`, cookie);
     check("dossier PDF without a file → 404", noPdf.status === 404, `status ${noPdf.status}`);
 
+    // The page never offers a file that is not there, and says what is missing.
+    const detail = async (id: string): Promise<string> => (await get(`/dossiers/${id}`, cookie)).text();
+    const pdfLinkHref = `href="/dossiers/${DOSSIER_ID}/pdf"`;
+    const [withoutPdf, withoutCover] = [await detail(DOSSIER_ID), await detail(EPISODE_ID)];
+    check(
+      "missing PDF or cover is stated, with no dead download link",
+      withoutPdf.includes("<strong>No PDF.</strong>") &&
+        !withoutPdf.includes(pdfLinkHref) &&
+        withoutCover.includes("<strong>No cover.</strong>")
+    );
+    const pdfDir = resolve(process.env.OUTPUT_DIR ?? "output", TENANT, RESEARCH_JOB);
+    mkdirSync(pdfDir, { recursive: true });
+    writeFileSync(join(pdfDir, "dossier.pdf"), "%PDF-1.4 test");
+    const withPdf = await detail(DOSSIER_ID);
+    const pdfOk = await get(`/dossiers/${DOSSIER_ID}/pdf`, cookie);
+    rmSync(pdfDir, { recursive: true, force: true });
+    check(
+      "existing PDF is offered and downloads",
+      withPdf.includes(pdfLinkHref) && !withPdf.includes("No PDF.") && pdfOk.status === 200,
+      `status ${pdfOk.status}`
+    );
+
     // Workspace switcher: valid slug sets the cookie, unknown slug 404s.
     const switchOk = await get("/workspace/co-define", cookie);
     const switchCookie = switchOk.headers.get("set-cookie") ?? "";
@@ -695,18 +753,17 @@ async function run(): Promise<void> {
     );
     const homeOther = await get("/", other);
     check(
-      "Today's counts are scoped — no needs-you items from the other workspace",
-      !(await homeOther.text()).includes("waiting for your approval")
+      "Today is scoped: no draft from the other workspace",
+      (await homeOther.text()).includes("Nothing is waiting for your decision.")
     );
     const libOther = await get("/library", other);
     check("/library scoped to the workspace", !(await libOther.text()).includes("မြန်မာစာအုပ်"));
     const libChannel = await (await get("/library", channelWs)).text();
     check(
-      "channel /library shows copyable next commands",
-      libChannel.includes("Next step") &&
-        libChannel.includes("/reviewed ch-dos-wt-01") &&
-        libChannel.includes("/episode wt-ch-scout-01 #1") &&
-        libChannel.includes("navigator.clipboard.writeText")
+      "channel /library shows the copyable review command",
+      libChannel.includes("/reviewed ch-dos-wt-01") &&
+        libChannel.includes('data-copy="/reviewed ch-dos-wt-01"') &&
+        libChannel.includes('src="/static/app.js"')
     );
     const resOther = await get("/research", other);
     check("/research scoped to the workspace", !(await resOther.text()).includes("design sprint pricing"));
@@ -737,42 +794,362 @@ async function run(): Promise<void> {
       !intelChannelBody.includes("co-define.vercel.app") && intelChannelBody.includes("Tier A intelligence")
     );
 
-    // 8b. Phase D: Book Shelf auth, workspace gate, scoping, escaping.
-    const anonShelf = await get("/shelf");
+    // 8b. Books: auth, workspace gate, scoping, escaping, and no invented clearance.
+    const anonBooks = await get("/books");
+    check("/books without a session → login", anonBooks.status === 302, `status ${anonBooks.status}`);
+    const oldShelf = await get("/shelf", channelWs);
+    const oldGuide = await get("/guide", channelWs);
     check(
-      "/shelf without session → redirected to login",
-      anonShelf.status === 302 && (anonShelf.headers.get("location") ?? "").startsWith("/"),
-      `status ${anonShelf.status}`
+      "old addresses redirect",
+      oldShelf.headers.get("location") === "/books" && oldGuide.headers.get("location") === "/help"
     );
-
-    const coShelf = await get("/shelf", other);
-    check("/shelf in company workspace → 404", coShelf.status === 404, `status ${coShelf.status}`);
+    const coBooks = await get("/books", other);
     const coNav = await (await get("/", other)).text();
-    check("company workspace nav omits Shelf link", !coNav.includes('href="/shelf"'));
+    check("Books is channel-only: 404 and no nav link elsewhere", coBooks.status === 404 && !coNav.includes('href="/books"'));
 
-    const chShelf = await get("/shelf", channelWs);
-    const chShelfBody = await chShelf.text();
-    check("/shelf in channel workspace → 200", chShelf.status === 200, `status ${chShelf.status}`);
-    check("channel workspace nav shows Shelf link", chShelfBody.includes('href="/shelf"'));
+    const booksRes = await get("/books", channelWs);
+    const booksBody = await booksRes.text();
     check(
-      "/shelf groups by stage and shows rights badges",
-      chShelfBody.includes("Shortlisted") &&
-        chShelfBody.includes("Episode plan") &&
-        chShelfBody.includes("full reading eligible") &&
-        chShelfBody.includes("commentary only")
+      "/books escapes HTML, renders Burmese, and scopes by workspace",
+      booksRes.status === 200 &&
+        booksBody.includes("Old Burmese Classic") &&
+        !booksBody.includes("<script>alert(1)</script>") &&
+        booksBody.includes("မြန်မာဝတ္ထု") &&
+        !booksBody.includes("Company-Only Book")
+    );
+    const pdHref = booksBody.match(/href="(\/books\/[a-f0-9]+)"><div><h3>Old Burmese Classic/)?.[1] ?? "";
+    const pdBook = await (await get(pdHref, channelWs)).text();
+    // This fixture is the strongest rights note dm can write: public domain,
+    // Myanmar, dated today. It still must not read as cleared.
+    check(
+      "a public-domain note never reads as cleared",
+      pdBook.includes("Do not record yet.") &&
+        pdBook.includes("0 of 6 rights checks are done") &&
+        pdBook.includes("That is not a check by you.") &&
+        !/eligible|cleared for|>\s*Ready\s*</i.test(pdBook)
+    );
+    const main = pdBook.slice(pdBook.indexOf("<main"), pdBook.indexOf("</main>"));
+    check(
+      "book page lists six proofs: noted ones unverified, the rest missing",
+      (main.match(/<li><span class="proof proof-unverified"/g) ?? []).length === 4 &&
+        (main.match(/<li><span class="proof proof-missing"/g) ?? []).length === 2 &&
+        !main.includes("proof-you")
+    );
+    // The operator's own checks replace dm's notes, escaped, and only theirs say verified.
+    const { recordCheck, currentChecks } = await import("../src/checks/checks.js");
+    const { operatorChecks } = await import("../src/db/schema.js");
+    const pdKey = pdHref.split("/").pop()!;
+    const book = { kind: "book" as const, id: pdKey };
+    const by = { checkedBy: "1" };
+    const main2 = async (): Promise<string> => {
+      const b = await (await get(pdHref, channelWs)).text();
+      return b.slice(b.indexOf("<main"), b.indexOf("</main>"));
+    };
+    check("book page says how to record a check", main.includes(`data-copy="/check ${pdKey}"`));
+    recordCheck("web-test", book, { item: "edition", result: "ok", note: "other workspace", ...by });
+    check("another workspace's check does not count", !(await main2()).includes("proof-you"));
+    recordCheck("audiobooks", book, { item: "edition", result: "ok", note: "1951 <b>copy</b>", sourceUrl: "https://example.org/scan", ...by });
+    const one = await main2();
+    check(
+      "one check shows its note, link and count, escaped",
+      one.includes("Verified by you") && one.includes("1951 &lt;b&gt;copy&lt;/b&gt;") && one.includes("https://example.org/scan") &&
+        one.includes("1 of 6 rights checks are done") && one.includes("Do not record yet.")
+    );
+    recordCheck("audiobooks", book, { item: "translator", result: "problem", note: "in copyright", ...by });
+    const flagged = await main2();
+    check("a problem says do not record", flagged.includes("You found a problem.") && flagged.includes("Problem found by you") && flagged.includes("No link given."));
+    for (const item of ["author_death", "translator", "myanmar", "listeners", "burmese_edition"]) {
+      recordCheck("audiobooks", book, { item, result: "ok", note: "looked it up", ...by });
+    }
+    const all = await main2();
+    check(
+      "six checks are the operator's judgement, not legal clearance",
+      all.includes("You have checked all six.") && all.includes("not legal clearance") && currentChecks("audiobooks", "book", pdKey).size === 6
+    );
+    await db.delete(operatorChecks).where(eq(operatorChecks.subjectId, pdKey));
+    check("book page offers the next safe command", main.includes('data-copy="/stage bk-wt-pd episode_plan"'));
+    check("unknown book → 404", (await get("/books/abcdef012345", channelWs)).status === 404);
+
+    // Repeat scouts of one book collapse; the newest record wins; disagreement is stated.
+    const scouted = (title: string, rank: number, status: string, allowed: boolean) => ({
+      rank, title, author: "Test Author", summary: "s", whyFit: "w", compositeScore: 7,
+      rights: { status, textProvenance: { kind: "translation", detail: "such as someone's" } },
+      reading: { mode: "x", allowed, reason: "public-domain translation text (verified)", status },
+      source: { title: "t", url: "https://example.org/t" },
+    });
+    const scoutRow = (id: string, books: unknown[], offset: number) => ({
+      id, jobId: "wt-ch-scout-01", kind: "scout" as const, topic: "Repeat scout", language: "my" as const,
+      payloadJson: JSON.stringify({ books }), createdAt: new Date(NOW + offset),
+    });
+    await db.insert(dossiers).values([
+      scoutRow("wt-rep-1", [scouted("Repeat Me", 1, "public_domain", true)], 5000),
+      scoutRow("wt-rep-2", [scouted("repeat  me", 1, "unknown", false)], 6000),
+    ]);
+    const [repBooks, repLib, repScout, repToday] = await Promise.all(
+      ["/books", "/library", "/dossiers/wt-rep-1", "/"].map(async (p) => (await get(p, channelWs)).text())
+    );
+    for (const id of ["wt-rep-1", "wt-rep-2"]) await db.delete(dossiers).where(eq(dossiers.id, id));
+    check(
+      "repeat scouts show one book, and say they disagreed",
+      (repBooks!.match(/<h3>repeat {2}me<\/h3>/gi) ?? []).length === 1 &&
+        repBooks!.includes("Found by 2 scouts") &&
+        repBooks!.includes("Scouts disagreed on its rights: unknown, public domain.")
+    );
+    check("repeats collapse in the Library", repLib!.includes("Latest of 2 versions"));
+    check("channel Today leads with the top scouted book", repToday!.includes("Can you narrate repeat  me? Not proven yet."));
+    check(
+      "a scout page never repeats the AI's own \"verified\"",
+      repScout!.includes("(AI note, unverified)") && !repScout!.includes("(verified)")
+    );
+
+    // 8c. Phase 1 link-crawl test: every internal href on seeded pages returns 200.
+    const crawl = async (wsCookie: string, startPaths: string[], label: string): Promise<void> => {
+      const seen = new Set<string>();
+      const broken: string[] = [];
+      for (const p of startPaths) {
+        const resp = await get(p, wsCookie);
+        if (resp.status !== 200) {
+          broken.push(`${p}→${resp.status}`);
+          continue;
+        }
+        const body = await resp.text();
+        for (const m of body.matchAll(/href="(\/[^"#]*)"/g)) {
+          const href = m[1]!;
+          if (
+            seen.has(href) ||
+            href === "/logout" ||
+            href.startsWith("/workspace/") ||
+            href.endsWith("/pdf")
+          ) {
+            continue;
+          }
+          seen.add(href);
+          const r = await get(href, wsCookie);
+          if (r.status !== 200) broken.push(`${href}→${r.status}`);
+        }
+      }
+      check(
+        `link crawl (${label}): ${seen.size} internal links all 200`,
+        broken.length === 0,
+        broken.join(", ")
+      );
+    };
+    await crawl(cookie, ["/", "/library", "/jobs", "/intel", "/help"], "web-test");
+    await crawl(channelWs, ["/", "/library", "/books", "/jobs", "/intel", "/help"], "audiobooks");
+
+    // 8d. Client script + the two endpoints it calls.
+    const appJs = await get("/static/app.js", cookie);
+    check(
+      "app.js is served as JavaScript to a session",
+      appJs.status === 200 &&
+        (appJs.headers.get("content-type") ?? "").startsWith("text/javascript") &&
+        (await appJs.text()).includes("/api/pulse"),
+      `status ${appJs.status}`
+    );
+    const anonApi = await Promise.all(["/api/pulse", "/api/search"].map((p) => get(p)));
+    check("api without a session → 401", anonApi.every((r) => r.status === 401));
+
+    const sigOf = async (): Promise<string> =>
+      ((await (await get("/api/pulse", cookie)).json()) as { sig: string }).sig;
+    const sig = await sigOf();
+    const todayNow = await (await get("/", cookie)).text();
+    check("Today embeds the same signature /api/pulse returns", todayNow.includes(`data-sig="${sig}"`), sig);
+    // Flip the review flag from whatever earlier checks left, then restore it.
+    const [before] = await db
+      .select({ reviewedAt: dossiers.reviewedAt })
+      .from(dossiers)
+      .where(eq(dossiers.id, DOSSIER_ID));
+    const setReviewed = (at: Date | null) =>
+      db.update(dossiers).set({ reviewedAt: at }).where(eq(dossiers.id, DOSSIER_ID));
+    await setReviewed(before?.reviewedAt ? null : new Date());
+    const sigFlipped = await sigOf();
+    await setReviewed(before?.reviewedAt ?? null);
+    check("pulse changes when a review flag changes", sigFlipped !== sig && (await sigOf()) === sig);
+
+    type Hit = { t: string; k: string; h: string };
+    const searchFor = async (c: string): Promise<Hit[]> =>
+      ((await (await get("/api/search", c)).json()) as { items: Hit[] }).items;
+    const ownHits = await searchFor(cookie);
+    const channelHits = await searchFor(channelWs);
+    check(
+      "search covers library, research and jobs",
+      [`/dossiers/${DOSSIER_ID}`, `/research/${BRIEF_ID}`, `/jobs/${CREATE_JOB}`].every((h) =>
+        ownHits.some((i) => i.h === h)
+      )
     );
     check(
-      "/shelf shows scout rank and copyable command",
-      chShelfBody.includes("#1") &&
-        chShelfBody.includes("/stage bk-wt-pd episode_plan") &&
-        chShelfBody.includes("navigator.clipboard.writeText")
+      "search never crosses workspaces; books only in a channel",
+      channelHits.some((i) => i.k === "Book") &&
+        !ownHits.some((i) => i.k === "Book") &&
+        !channelHits.some((i) => ownHits.some((o) => o.h === i.h))
+    );
+    const badHits: string[] = [];
+    for (const [hits, c] of [[ownHits, cookie], [channelHits, channelWs]] as const) {
+      for (const h of new Set(hits.map((i) => i.h))) {
+        const r = await get(h, c);
+        if (r.status !== 200) badHits.push(`${h}→${r.status}`);
+      }
+    }
+    check("every search result opens", badHits.length === 0, badHits.join(", "));
+    check(
+      "detail page has Present mode, slides and Markdown copy",
+      presentBody.includes("data-present") &&
+        presentBody.includes("data-slide") &&
+        presentBody.includes('data-copy-from="#md-src"')
+    );
+
+    // 8e. Help: written sections, cited files exist, runtime state is live.
+    const guideHtml = async (c: string): Promise<string> => (await get("/help", c)).text();
+    const guideAnon = await get("/help");
+    check("/help without a session → login", guideAnon.status === 302, `status ${guideAnon.status}`);
+    const guide = await guideHtml(cookie);
+    check(
+      "Help has its four sections",
+      ['id="use"', 'id="labels"', 'id="limits"', 'id="now"'].every((h) => guide.includes(h))
     );
     check(
-      "/shelf escapes HTML, renders Burmese, and scopes by workspace",
-      !chShelfBody.includes("<script>alert(1)</script>") &&
-        chShelfBody.includes("မြန်မာဝတ္ထု") &&
-        !chShelfBody.includes("Company-Only Book")
+      "Help is in the nav, active on its own page only",
+      guide.includes('<a href="/help" class="on">Help</a>') &&
+        todayNow.includes('<a href="/help">Help</a>')
     );
+    check("Help is read-only", !/<form|method="post"/i.test(guide));
+    const cited = [...guide.matchAll(/<code class="mono">([^<]+)<\/code>/g)].map((m) => m[1]!);
+    const gone = cited.filter((f) => !existsSync(f));
+    check("every file Help cites exists", cited.length >= 15 && gone.length === 0, gone.join(", "));
+
+    const saved = { mode: env.PUBLISHER, page: env.META_PAGE_ID, token: env.META_ACCESS_TOKEN };
+    Object.assign(env, { PUBLISHER: "dryrun", META_PAGE_ID: "p", META_ACCESS_TOKEN: "guide-secret-token" });
+    const dryGuide = await guideHtml(cookie);
+    env.PUBLISHER = "live";
+    const liveGuide = await guideHtml(cookie);
+    Object.assign(env, { PUBLISHER: saved.mode, META_PAGE_ID: saved.page, META_ACCESS_TOKEN: saved.token });
+    check(
+      "Help follows the real PUBLISHER mode and connected channels",
+      dryGuide.includes("<strong>dryrun</strong>") &&
+        dryGuide.includes("Connected, off in dryrun mode") &&
+        !dryGuide.includes("Will post") &&
+        liveGuide.includes("<strong>live</strong>") &&
+        liveGuide.includes("Will post")
+    );
+    check("Help never prints a token", !(dryGuide + liveGuide).includes("guide-secret-token"));
+
+    const countOf = (body: string, key: string): number =>
+      Number(body.match(new RegExp(`data-count="${key}"><span[^>]*>(\\d+)<`))?.[1] ?? NaN);
+    const channelBefore = await guideHtml(channelWs);
+    const extra = (id: string, status: "failed" | "running", updatedAt: Date) => ({
+      id, tenantSlug: TENANT, type: "research" as const, prompt: id, status, createdAt: updatedAt, updatedAt,
+    });
+    await db.insert(jobs).values([
+      extra("wt-guide-failed", "failed", new Date()),
+      extra("wt-guide-cut", "running", new Date(0)), // left over from an earlier run
+      extra("wt-guide-now", "running", new Date()), // genuinely in progress
+    ]);
+    const after = await guideHtml(cookie);
+    const channelAfter = await guideHtml(channelWs);
+    for (const id of ["wt-guide-failed", "wt-guide-cut", "wt-guide-now"]) {
+      await db.delete(jobs).where(eq(jobs.id, id));
+    }
+    check(
+      "Help counts failed and interrupted jobs, not ones in progress",
+      countOf(after, "failed") === countOf(guide, "failed") + 1 &&
+        countOf(after, "interrupted") === countOf(guide, "interrupted") + 1,
+      `${countOf(guide, "failed")}→${countOf(after, "failed")}, ${countOf(guide, "interrupted")}→${countOf(after, "interrupted")}`
+    );
+    check(
+      "Help job counts stay in their workspace",
+      ["failed", "interrupted"].every((k) => countOf(channelBefore, k) === countOf(channelAfter, k))
+    );
+
+    // 8f. Only a quoted passage counts. A list of pages does not, even when an
+    // older post was stored as grounded on nothing more than that.
+    const at = new Date();
+    const bare = { ...brief, topic: "Unsourced topic", sources: [], findings: [], sourceNote: "4 web searches failed (Tavily 401)." };
+    const pagesOnly = { ...brief, topic: "Pages only", findings: [] };
+    const job = (id: string, type: "research" | "create", output: unknown, input: unknown = null) => ({
+      id, tenantSlug: TENANT, type, prompt: id, status: "completed" as const, inputJson: JSON.stringify(input),
+      outputJson: JSON.stringify(output), createdAt: at, updatedAt: at,
+    });
+    await db.insert(jobs).values([
+      job("wt-bare-res", "research", bare),
+      job("wt-pages-res", "research", pagesOnly),
+      job("wt-bare-post", "create", pkg, { researchJobId: "wt-bare-res" }),
+      job("wt-pages-post", "create", pkg, { researchJobId: "wt-pages-res" }),
+      job("wt-good-post", "create", pkg, { researchJobId: RESEARCH_JOB }),
+      {
+        ...job(
+          "wt-claims-post",
+          "create",
+          { ...pkg, channels: [{ channel: "x", caption: "We built Golden Duck <b>fast</b>. It saves 62%." }] },
+          { researchJobId: RESEARCH_JOB }
+        ),
+        status: "awaiting_approval" as const,
+        createdAt: new Date(at.getTime() + 60_000),
+      },
+    ]);
+    await db.insert(researchBriefs).values([
+      { id: "wt-bare-brief", jobId: "wt-bare-res", topic: bare.topic, briefJson: JSON.stringify(bare), createdAt: at },
+      { id: "wt-pages-brief", jobId: "wt-pages-res", topic: pagesOnly.topic, briefJson: JSON.stringify(pagesOnly), createdAt: at },
+    ]);
+    const page = async (p: string): Promise<string> => (await get(p, cookie)).text();
+    const [bareBrief, bareResJob, pagesBrief, barePost, pagesPost, goodPost, briefList, lib, goodBrief] = await Promise.all(
+      ["/research/wt-bare-brief", "/jobs/wt-bare-res", "/research/wt-pages-brief", "/jobs/wt-bare-post", "/jobs/wt-pages-post", "/jobs/wt-good-post", "/research", "/library", `/research/${BRIEF_ID}`].map(page)
+    );
+    const [claimsPost, claimsToday] = await Promise.all(["/jobs/wt-claims-post", "/"].map(page));
+    const { recordCheck: recordPost } = await import("../src/checks/checks.js");
+    const { operatorChecks: checkRows } = await import("../src/db/schema.js");
+    recordPost(TENANT, { kind: "post", id: "wt-claims-post" }, { item: "number:62%", result: "ok", note: "Client report", checkedBy: "1" });
+    const [checkedPost, checkedToday] = await Promise.all(["/jobs/wt-claims-post", "/"].map(page));
+    await db.delete(checkRows).where(eq(checkRows.subjectId, "wt-claims-post"));
+    await db.delete(jobs).where(eq(jobs.id, "wt-claims-post"));
+    check(
+      "a checked claim shows as verified by the operator, the other stays open",
+      /Verified by you<\/span><div><p><strong>\d\. 62%<\/strong>: Client report/.test(checkedPost!) &&
+        checkedPost!.includes('data-copy="/check wt-claims-post"') &&
+        checkedToday!.includes("Checked by you: “62%”.") &&
+        checkedToday!.includes("Golden Duck</strong>. It reads like a client")
+    );
+    check(
+      "post page checks each number and client name, escaped",
+      /<strong>\d\. 62%<\/strong>\. It is in no quote/.test(claimsPost!) &&
+        /<strong>\d\. Golden Duck<\/strong>\. It reads like a client/.test(claimsPost!) &&
+        claimsPost!.includes("&lt;b&gt;fast&lt;/b&gt;") &&
+        !claimsPost!.includes("<b>fast</b>")
+    );
+    check(
+      "a matched number shows its quote and is not called verified",
+      claimsPost!.includes("<strong>five days</strong>. The same number is in a saved quote. “a fixed price for five days”") &&
+        claimsPost!.includes("Only the number was matched.") &&
+        !claimsPost!.slice(claimsPost!.indexOf("<main"), claimsPost!.indexOf("</main>")).includes("proof-you")
+    );
+    check(
+      "Today names what has no source, and what dm did not check",
+      claimsToday!.includes(" 62%</strong>") &&
+        claimsToday!.includes(" Golden Duck</strong>") &&
+        claimsToday!.includes("dm compares only numbers and client names.")
+    );
+    for (const id of ["wt-bare-brief", "wt-pages-brief"]) await db.delete(researchBriefs).where(eq(researchBriefs.id, id));
+    for (const id of ["wt-bare-res", "wt-pages-res", "wt-bare-post", "wt-pages-post", "wt-good-post"]) {
+      await db.delete(jobs).where(eq(jobs.id, id));
+    }
+    check(
+      "brief without sources warns, with the reason",
+      [bareBrief!, bareResJob!].every((b) => b.includes("<strong>No quoted sources.</strong>") && b.includes("Tavily 401"))
+    );
+    check(
+      "a bare list of pages is not a quoted source",
+      pagesBrief!.includes("<strong>No quoted sources.</strong>") && pagesBrief!.includes("lists 1 web page, but quotes none")
+    );
+    check("post on unsourced research says so, with the reason", barePost!.includes("has no sources.") && barePost!.includes("Tavily 401"));
+    check(
+      "a stored grounded flag cannot override missing quotes",
+      pagesPost!.includes("lists 1 web page but quotes none of them") && !pagesPost!.includes("<dt>grounded</dt>")
+    );
+    check("post on quoted research says what was quoted", goodPost!.includes("has 1 claim with a quote, from 1 site"));
+    check(
+      "lists mark briefs without quotes",
+      briefList!.includes("Quotes missing") && briefList!.includes("Quoted from source") && lib!.includes("Quotes missing")
+    );
+    check("sourced brief carries no warning", !goodBrief!.includes("No quoted sources."));
 
     // 9. Assets: served inside OUTPUT_ROOT, blocked outside it.
     const png = await get(`/assets/${assetRel.split("\\").join("/")}`, cookie);

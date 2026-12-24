@@ -79,7 +79,9 @@ export class LinkedInPublisher implements PublisherAdapter {
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(30_000),
       });
-      const data = (await res.json()) as {
+      // A created post answers 201 with its URN in the x-restli-id header and
+      // may send no body at all, so the body must never decide success.
+      const data = (await res.json().catch(() => ({}))) as {
         id?: string;
         status?: number;
         message?: string;
@@ -87,7 +89,7 @@ export class LinkedInPublisher implements PublisherAdapter {
         detail?: string;
       };
 
-      if (!res.ok || data.id === undefined) {
+      if (!res.ok) {
         const msg = data.message ?? data.detail ?? `HTTP ${res.status}`;
         return {
           ok: false,
@@ -96,13 +98,16 @@ export class LinkedInPublisher implements PublisherAdapter {
         };
       }
 
-      const permalink = `https://www.linkedin.com/feed/update/${data.id}`;
+      const postId = res.headers.get("x-restli-id") ?? data.id;
+      const link = postId
+        ? `https://www.linkedin.com/feed/update/${postId}`
+        : "published (post id unavailable)";
       return {
         ok: true,
         adapter: this.name,
-        externalId: data.id,
+        externalId: postId,
         channels: ["linkedin"],
-        detail: `${mediaNote} → ${permalink}`,
+        detail: `${mediaNote} → ${link}`,
       };
     } catch (err) {
       return {

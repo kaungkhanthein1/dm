@@ -1,5 +1,5 @@
 import { chromium, type Browser } from "playwright";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Tenant } from "../tenants/loader.js";
 import type { Slide } from "./design.js";
@@ -18,6 +18,17 @@ import type { Slide } from "./design.js";
  * /var/app/current (which is replaced on every deploy).
  */
 export const OUTPUT_ROOT = resolve(process.env.OUTPUT_DIR ?? "output");
+
+/** True only for a real file: a folder or a missing path is not a deliverable. */
+export function isFile(path: string): boolean {
+  return statSync(path, { throwIfNoEntry: false })?.isFile() ?? false;
+}
+
+/** First line of an error, short enough for a chat message. */
+export function shortReason(err: unknown): string {
+  const line = (err instanceof Error ? err.message : String(err)).split("\n")[0]!.trim();
+  return line.length > 200 ? `${line.slice(0, 199)}…` : line || "unknown error";
+}
 
 export function jobOutputDir(tenantSlug: string, jobId: string): string {
   return resolve(OUTPUT_ROOT, tenantSlug, jobId);

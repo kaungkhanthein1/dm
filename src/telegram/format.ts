@@ -1,5 +1,7 @@
 import type { ResearchBrief } from "../research/pipeline.js";
+import { hasQuotedEvidence } from "../research/evidence.js";
 import type { ContentPackage, ChannelVariant } from "../content/copywriter.js";
+import { isOpen, type CheckedClaim } from "../checks/checks.js";
 import type { Dossier } from "../dossier/pipeline.js";
 import { computeReliability, formatTiers } from "../dossier/reliability.js";
 import type { ScoutReport } from "../channel/scout.js";
@@ -67,7 +69,7 @@ export function formatScout(report: ScoutReport, jobId: string): string {
   return lines.join("\n").trimEnd();
 }
 
-export function formatEpisode(plan: EpisodePlan, jobId: string): string {
+export function formatEpisode(plan: EpisodePlan, jobId: string, fileError?: string): string {
   const lines: string[] = [];
   lines.push(
     `🎧 EPISODE PLAN  ·  job ${jobId}  ·  ${plan.language === "my" ? "Burmese (my)" : "English (en)"}`
@@ -98,11 +100,15 @@ export function formatEpisode(plan: EpisodePlan, jobId: string): string {
   lines.push("");
   lines.push(`📝 NOTES\n${plan.notes || "—"}`);
   lines.push("");
-  lines.push("Cover + thumbnail saved with the job's outputs.");
+  lines.push(
+    fileError
+      ? `⚠️ COVER NOT CREATED: ${fileError}\nThe plan above is saved on the dashboard. Run /episode again to retry the cover.`
+      : "Cover + thumbnail saved with the job's outputs."
+  );
   return lines.join("\n");
 }
 
-export function formatDossier(d: Dossier, jobId: string): string {
+export function formatDossier(d: Dossier, jobId: string, fileError?: string): string {
   const lines: string[] = [];
   const rel = computeReliability(d);
   lines.push(
@@ -139,13 +145,23 @@ export function formatDossier(d: Dossier, jobId: string): string {
   lines.push("");
   lines.push(`⚠️ NOTES\n${d.notes || "—"}`);
   lines.push("");
-  lines.push("PDF + Markdown saved with the job's outputs.");
+  lines.push(
+    fileError
+      ? `⚠️ PDF NOT CREATED: ${fileError}\nThe dossier above is saved on the dashboard. Run /dossier again to retry the PDF.`
+      : "PDF + Markdown saved with the job's outputs."
+  );
   return lines.join("\n");
 }
 
 export function formatResearch(brief: ResearchBrief, jobId: string): string {  const lines: string[] = [];
   lines.push(`🔬 RESEARCH BRIEF  ·  job ${jobId}`);
   lines.push(`📌 ${brief.topic}`);
+  if (!hasQuotedEvidence(brief)) {
+    lines.push(`⚠️ NO QUOTED SOURCES: ${brief.sourceNote ?? "No claim in this brief has a quoted passage behind it."}`);
+    lines.push("Treat everything below as the AI's general knowledge. Do not quote it as fact.");
+  } else if (brief.sourceNote) {
+    lines.push(`⚠️ ${brief.sourceNote}`);
+  }
   lines.push("");
   lines.push(`🎯 ${brief.objective}`);
   lines.push("");
@@ -213,6 +229,8 @@ export function formatContent(pkg: ContentPackage, jobId: string, brief: string)
   const grounding =
     groundingInfo.source === "none"
       ? "⚠️ no research brief"
+      : !q.grounded
+        ? `⚠️ NOT GROUNDED: no quoted sources. ${groundingInfo.note ?? ""}`.trim()
       : `🔎 grounded: ${groundingInfo.source === "auto" ? "auto-research" : "linked brief"}${groundingInfo.topic ? ` (${groundingInfo.topic})` : ""}`;
   const passes = [
     q.repaired ? "🔧 spec-repair" : null,
@@ -296,7 +314,24 @@ export function qualityLine(pkg: ContentPackage): string {
   }
   return q.grounded
     ? `🔎 grounded · ${q.repaired ? "🔧 repaired" : "specs met"}${q.editorApplied ? " · 🩺 edited" : ""}`
-    : "⚠️ ungrounded (no research brief)";
+    : `⚠️ NOT GROUNDED: no quoted sources behind this post. Check every claim before approving.${
+        pkg.grounding?.note ? ` ${pkg.grounding.note}` : ""
+      }`;
+}
+
+/** Numbers and client names with nothing behind them, for the approval message. */
+export function claimLines(claims: CheckedClaim[], jobId: string): string[] {
+  const missing = claims.filter(isOpen);
+  const rest = "Only numbers and client names are checked. Read everything else yourself.";
+  if (!missing.length) return [`🔢 No number or client name without a source. ${rest}`];
+  const clip = (s: string): string => (s.length > 140 ? `${s.slice(0, 139)}…` : s);
+  return [
+    `⚠️ ${missing.length} WITHOUT A SOURCE. Fix or cut before approving:`,
+    ...missing.slice(0, 6).map((c) => `${c.n ?? "•"}. ${c.text} (${c.where.join(", ")}): “${clip(c.sentences[0] ?? "")}”`),
+    ...(missing.length > 6 ? [`• and ${missing.length - 6} more: ${clip(missing.slice(6).map((c) => c.text).join(", "))}`] : []),
+    `Checked one? /check ${jobId} <number> <what you found> <link>`,
+    rest,
+  ];
 }
 
 export function formatJsonLd(pkg: ContentPackage): string {

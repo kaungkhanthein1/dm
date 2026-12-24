@@ -230,6 +230,26 @@ export const books = sqliteTable("books", {
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
 });
 
+/**
+ * The operator's own checks (/check, /uncheck). Rows are only ever added:
+ * the newest row per item counts, and "undone" takes a check back.
+ */
+export const operatorChecks = sqliteTable("operator_checks", {
+  id: text("id").primaryKey(),
+  tenantSlug: text("tenant_slug")
+    .notNull()
+    .references(() => tenants.slug),
+  subjectKind: text("subject_kind", { enum: ["book", "post"] }).notNull(),
+  /** Book key (title + author) or create-job id. */
+  subjectId: text("subject_id").notNull(),
+  item: text("item").notNull(),
+  result: text("result", { enum: ["ok", "problem", "undone"] }).notNull(),
+  note: text("note").notNull(),
+  sourceUrl: text("source_url"),
+  checkedBy: text("checked_by").notNull(),
+  checkedAt: integer("checked_at", { mode: "timestamp_ms" }).notNull(),
+});
+
 export type BookRow = typeof books.$inferSelect;
 
 export type IntelRun = typeof intelRuns.$inferSelect;

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { db, initDb } from "../db/client.js";
 import { jobs, researchBriefs, dossiers, tenants, type JobStatus, type JobType } from "../db/schema.js";
-import { eq, desc, and, or } from "drizzle-orm";
+import { eq, desc, and, or, inArray } from "drizzle-orm";
 import { loadTenant, listTenants, type Tenant } from "../tenants/loader.js";
 import { runResearch, type ResearchBrief } from "../research/pipeline.js";
 import { runCreate, type ContentPackage } from "../content/copywriter.js";
@@ -10,13 +10,22 @@ import { exportDossier } from "../dossier/export.js";
 import { runScout, type ScoutReport, type ScoutBook } from "../channel/scout.js";
 import { runEpisode, type EpisodePlan } from "../channel/episode.js";
 import { renderCover } from "../channel/cover.js";
+import { shortReason } from "../render/renderer.js";
 import { shelveReport, findByTitle, setStage, stageIndex } from "../channel/shelf.js";
 
 export type JobOutput = ResearchBrief | ContentPackage | Dossier | ScoutReport | EpisodePlan;
 
 export interface JobHandlers {
-  /** Called when a job finishes (status + output already persisted). */
-  onCompleted: (jobId: string, type: JobType, output: JobOutput) => void | Promise<void>;
+  /**
+   * Called when a job finishes (status + output already persisted).
+   * `fileError` is why its PDF or cover could not be built; the text is fine.
+   */
+  onCompleted: (
+    jobId: string,
+    type: JobType,
+    output: JobOutput,
+    fileError?: string
+  ) => void | Promise<void>;
   onFailed: (jobId: string, error: string) => void | Promise<void>;
 }
 
@@ -190,16 +199,18 @@ export async function runJob(id: string): Promise<void> {
         })
         .run();
       // Markdown + PDF next to the job's other outputs.
+      let fileError: string | undefined;
       try {
         await exportDossier(dossier, tenant, job.id);
       } catch (err) {
+        fileError = shortReason(err);
         console.warn(
           `[jobs] ${id} dossier export failed:`,
           err instanceof Error ? err.message : err
         );
       }
       updateJob(id, { status: "completed", outputJson: JSON.stringify(dossier) });
-      await handlers?.onCompleted(id, "dossier", dossier);
+      await handlers?.onCompleted(id, "dossier", dossier, fileError);
       return;
     }
 
@@ -280,9 +291,11 @@ export async function runJob(id: string): Promise<void> {
         })
         .run();
       // Cover + thumbnail through the existing render pipeline.
+      let fileError: string | undefined;
       try {
         await renderCover(tenant, job.id, plan);
       } catch (err) {
+        fileError = shortReason(err);
         console.warn(
           `[jobs] ${id} cover render failed:`,
           err instanceof Error ? err.message : err
@@ -298,7 +311,7 @@ export async function runJob(id: string): Promise<void> {
         }
       }
       updateJob(id, { status: "completed", outputJson: JSON.stringify(plan) });
-      await handlers?.onCompleted(id, "episode", plan);
+      await handlers?.onCompleted(id, "episode", plan, fileError);
       return;
     }
 
@@ -384,6 +397,70 @@ export async function enqueue(
   const id = createJob(tenantSlug, type, prompt, input);
   void runJob(id); // fire and forget — handler delivers to Telegram
   return id;
+}
+
+/**
+ * Startup only: jobs run inside this process, so anything still `queued` or
+ * `running` in the database was cut off by the last shutdown. Left alone it
+ * never finishes, and a standing topic with such a job is never due again.
+ *
+ * Each job is rerun ONCE. If it is interrupted a second time it fails
+ * instead, so a job that crashes the process cannot loop forever.
+ */
+export async function recoverInterruptedJobs(
+  run: (id: string) => Promise<void> = runJob
+): Promise<{ rerun: string[]; failed: string[] }> {
+  const stranded = db
+    .select()
+    .from(jobs)
+    .where(inArray(jobs.status, ["queued", "running"]))
+    .orderBy(jobs.createdAt)
+    .all();
+  const rerun: string[] = [];
+  const failed: string[] = [];
+  const error = "Interrupted by a restart twice, so it was not run again. Send the command again to retry.";
+
+  // All rows are settled before the first await: jobs created after startup
+  // are never mistaken for stranded ones.
+  for (const job of stranded) {
+    let input: Record<string, unknown> | null;
+    try {
+      input = job.inputJson ? (JSON.parse(job.inputJson) as Record<string, unknown>) : {};
+    } catch {
+      input = null; // unreadable input cannot be rerun
+    }
+    if (!input || input.recovered) {
+      updateJob(job.id, { status: "failed", error });
+      failed.push(job.id);
+      continue;
+    }
+    db.update(jobs)
+      .set({
+        status: "queued",
+        inputJson: JSON.stringify({ ...input, recovered: true }),
+        updatedAt: new Date(),
+      })
+      .where(eq(jobs.id, job.id))
+      .run();
+    rerun.push(job.id);
+  }
+
+  // One at a time: the box is small and these all restart together.
+  for (const id of failed) {
+    try {
+      await handlers?.onFailed(id, error);
+    } catch (err) {
+      console.error(`[jobs] ${id} failure notice not delivered:`, err);
+    }
+  }
+  for (const id of rerun) {
+    try {
+      await run(id);
+    } catch (err) {
+      console.error(`[jobs] ${id} recovery failed:`, err);
+    }
+  }
+  return { rerun, failed };
 }
 
 /** Save a research brief row for a finished research job (used by /create linking). */

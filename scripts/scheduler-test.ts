@@ -22,6 +22,7 @@ import {
   topicIsActive,
   type TopicEntry,
 } from "../src/jobs/scheduler.js";
+import { recoverInterruptedJobs } from "../src/jobs/runner.js";
 import type { JobType } from "../src/db/schema.js";
 
 initDb();
@@ -222,6 +223,57 @@ async function run(): Promise<void> {
   const badWorkspace = collectTopics(["no-such-tenant"]);
   console.warn = warn;
   check("collectTopics skips a workspace whose YAML is invalid", badWorkspace.length === 0);
+
+  // ── restart recovery: a cut-off topic never stays stuck ───────────────
+  await db.delete(jobs); // isolated test database: only the rows below matter
+  const topic = entriesNow.find((e) => e.kind === "scout")!;
+  const stranded = (id: string, status: "queued" | "running" | "completed", inputJson: string | null) =>
+    db
+      .insert(jobs)
+      .values({
+        id,
+        tenantSlug: SLUG,
+        type: "scout",
+        prompt: id === "rec-run" ? topic.topic : id,
+        status,
+        inputJson,
+        createdAt: new Date(now - 60 * DAY),
+        updatedAt: new Date(now - 60 * DAY),
+      })
+      .run();
+  const row = (id: string) => db.select().from(jobs).where(eq(jobs.id, id)).get()!;
+  stranded("rec-run", "running", JSON.stringify({ source: "schedule", cadence: "weekly" }));
+  stranded("rec-queue", "queued", null);
+  stranded("rec-bad", "queued", "{not json");
+  stranded("rec-done", "completed", null);
+  check("a stranded topic blocks its schedule", topicIsActive(SLUG, "scout", topic.topic));
+
+  const ran: string[] = [];
+  const recovery = await recoverInterruptedJobs(async (id) => {
+    ran.push(id);
+    if (id === "rec-queue") throw new Error("boom"); // must not stop the others
+  });
+  check(
+    "restart reruns queued and running jobs, and only those",
+    [...ran].sort().join() === "rec-queue,rec-run" && row("rec-done").status === "completed",
+    JSON.stringify(recovery)
+  );
+  check(
+    "unreadable input fails with a reason",
+    recovery.failed.join() === "rec-bad" && row("rec-bad").status === "failed" && Boolean(row("rec-bad").error)
+  );
+  check(
+    "recovery keeps the job's original input",
+    (JSON.parse(row("rec-run").inputJson!) as Record<string, unknown>).source === "schedule"
+  );
+
+  ran.length = 0; // both jobs were cut off again before finishing
+  const again = await recoverInterruptedJobs(async (id) => void ran.push(id));
+  check(
+    "a second interruption fails the job instead of looping",
+    ran.length === 0 && again.failed.length === 2 && row("rec-run").status === "failed"
+  );
+  check("the topic is free to run again", !topicIsActive(SLUG, "scout", topic.topic));
 
   // ── the loop itself: single start, clean stop (Phase A4) ──────────────
   // Regression: stop used to leave the pending 90 s first tick armed, so a

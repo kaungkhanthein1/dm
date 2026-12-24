@@ -70,14 +70,20 @@ export class MetaPublisher implements PublisherAdapter {
       const target = data.post_id ?? data.id;
       let permalink: string | undefined;
       if (target) {
-        const permRes = await fetch(
-          `${base}/${target}?fields=permalink_url&access_token=${encodeURIComponent(
-            env.META_ACCESS_TOKEN
-          )}`,
-          { signal: AbortSignal.timeout(15_000) }
-        );
-        const perm = (await permRes.json()) as { permalink_url?: string };
-        permalink = perm.permalink_url;
+        // The post is live from here on: a failed lookup only loses the link.
+        // Reporting it as a failure would make a retry post it twice.
+        try {
+          const permRes = await fetch(
+            `${base}/${target}?fields=permalink_url&access_token=${encodeURIComponent(
+              env.META_ACCESS_TOKEN
+            )}`,
+            { signal: AbortSignal.timeout(15_000) }
+          );
+          const perm = (await permRes.json()) as { permalink_url?: string };
+          permalink = perm.permalink_url;
+        } catch {
+          /* permalink stays unset and is reported as unavailable */
+        }
       }
 
       return {

@@ -14,12 +14,13 @@ export interface SearchHit {
  * Network errors are retried once before giving up: four queries go out in
  * parallel from gatherSearchResults, and one of them reliably comes back
  * ECONNRESET under that load (~1 in 5 rounds) even though the same call
- * succeeds alone. Losing a search silently drops grounding, so it is worth
+ * succeeds alone. A search that still fails is reported through `onFailure`. Losing a search silently drops grounding, so it is worth
  * one second to keep it.
  */
 export async function webSearch(
   query: string,
-  count = 6
+  count = 6,
+  onFailure?: (reason: string) => void
 ): Promise<SearchHit[]> {
   if (!env.SEARCH_PROVIDER || !env.SEARCH_API_KEY) return [];
   for (let attempt = 1; attempt <= 2; attempt += 1) {
@@ -43,6 +44,7 @@ export async function webSearch(
         continue;
       }
       console.warn(`[search] ${env.SEARCH_PROVIDER} failed for "${query}":`, err);
+      onFailure?.(err instanceof Error ? err.message : String(err));
       return [];
     }
   }

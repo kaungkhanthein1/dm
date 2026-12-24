@@ -546,6 +546,38 @@ try {
   assert.equal(brief.sources.length, 0, "offline run strips unverifiable sources");
   assert.equal(brief.findings.length, 0, "offline run ships no findings");
   assert.equal(brief.references.length, 0, "offline run ships no references");
+  assert.equal(brief.sourceNote, "Web search is not set up.", "the brief says why it has no sources");
+
+  // Every way of ending up without sources is named, and a failed search
+  // (bad key, provider down) reaches the operator instead of only the log.
+  const { env } = await import("../src/config.js");
+  const { formatResearch, formatContent, qualityLine } = await import("../src/telegram/format.js");
+  const noteFor = async (deps: NonNullable<Parameters<typeof runResearch>[2]>) =>
+    (await runResearch("custom POS for cafes", tenant, deps)).sourceNote ?? "";
+  assert.match(await noteFor({ search: async () => [] }), /returned no results/);
+  assert.match(
+    await noteFor({ search: async () => [{ title: "x", url: `http://127.0.0.1:${port}/dead`, snippet: "" }] }),
+    /None of the 1 pages/
+  );
+  const realFetch = globalThis.fetch;
+  const savedSearch = { SEARCH_PROVIDER: env.SEARCH_PROVIDER, SEARCH_API_KEY: env.SEARCH_API_KEY };
+  Object.assign(env, { SEARCH_PROVIDER: "tavily", SEARCH_API_KEY: "test-search-key" });
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) =>
+    String(input).includes("api.tavily.com")
+      ? new Response("{}", { status: 401 })
+      : realFetch(input, init)) as typeof fetch;
+  let failedSearch;
+  try {
+    failedSearch = await runResearch("custom POS for cafes", tenant);
+  } finally {
+    globalThis.fetch = realFetch;
+    Object.assign(env, savedSearch);
+  }
+  assert.match(failedSearch.sourceNote ?? "", /^\d+ web searches failed \(Tavily 401\)\.$/);
+  const failedText = formatResearch(failedSearch, "job-x");
+  assert.ok(failedText.includes("NO QUOTED SOURCES") && failedText.includes("Tavily 401"), "Telegram shows the reason");
+  assert.ok(!failedText.includes("test-search-key"), "the search key never reaches a message");
+  ok("research without sources", "search off, failed, empty and unreadable pages are each reported");
   ok("research pipeline (mock LLM)", `${llmCalls} LLM call(s), ${brief.communities.length} communities`);
 
   // ── Phase 2: fetch stage → passages → verification gates → registry ──
@@ -627,6 +659,15 @@ try {
     "every evidence excerpt is <25 words"
   );
   assert.equal(brief2.references.length, 2, "ranked references for every cited URL");
+  assert.equal(brief2.sourceNote, undefined, "a sourced brief carries no warning");
+  assert.ok(!formatResearch(brief2, "job-y").includes("NO QUOTED SOURCES"));
+  const partial = await runResearch("custom POS for cafes", tenant, {
+    search: async (_t, _tenant, failures) => {
+      failures?.push("Tavily 500");
+      return searchHits;
+    },
+  });
+  assert.match(partial.sourceNote ?? "", /1 web search failed \(Tavily 500\), so some sources may be missing/);
   assert.deepEqual(brief2.references.map((r) => r.rank), [1, 2], "ranks are 1-based, ordered");
   assert.ok(
     brief2.references.every((r) => r.why.length > 10 && r.domain.length > 0),
@@ -1074,8 +1115,71 @@ try {
     "auto",
     `expected auto-research grounding, got ${JSON.stringify(out.grounding)}`
   );
-  assert.equal(out.quality?.grounded, true);
+  // Search is off in this test, so the brief has no sources: never "grounded".
+  assert.equal(out.quality?.grounded, false, "a brief without sources does not ground a post");
+  for (const text of [qualityLine(out), formatContent(out, cJob, "x")]) {
+    assert.ok(text.includes("NOT GROUNDED") && text.includes("Web search is not set up."), text.slice(0, 300));
+  }
+  const { runCreate: createWith } = await import("../src/content/copywriter.js");
+  const sourcedPkg = await createWith("LinkedIn post about POS for cafes", tenant, brief2, { source: "linked" });
+  assert.equal(sourcedPkg.quality.grounded, true, "a sourced brief still grounds a post");
+  assert.ok(qualityLine(sourcedPkg).includes("🔎 grounded"));
+  // Pages listed without a quoted passage do not ground anything.
+  const pagesOnly = { ...brief2, findings: [] };
+  const pagesPkg = await createWith("LinkedIn post about POS for cafes", tenant, pagesOnly, { source: "linked" });
+  assert.equal(pagesPkg.quality.grounded, false, "a bare list of pages does not ground a post");
+  assert.ok(formatResearch(pagesOnly, "job-z").includes("NO QUOTED SOURCES"), "Telegram says the brief has no quotes");
   assert.ok(runner.researchForJob(cJob), "auto-research brief must be persisted for the job");
+
+  // Claim checks: numbers and client names, against quotes, the brief and the workspace files.
+  const { checkClaims, numbersIn } = await import("../src/content/claims.js");
+  const { claimLines } = await import("../src/telegram/format.js");
+  const coDefine = loadTenant("co-define");
+  const research = {
+    painPoints: ["Teams lose 45% of orders"],
+    findings: [{ claim: "Fees reach $90", evidence: [{ url: "https://example.com/a", excerpt: "rework fell by 30 percent in 1,200 shops" }] }],
+  };
+  const post = (caption: string) => ({ channels: [{ channel: "linkedin", caption }] });
+  const check = (caption: string, prompt = "") =>
+    Object.fromEntries(checkClaims(post(caption), coDefine, [research], prompt).map((c) => [c.text, c]));
+
+  const nums = check("Rework fell 30%. We save 45% and 62%. Fees hit $90. Seen in 1200 shops. Doesn't break at 2am. Ships in 7 days.", "ship in 7 days");
+  assert.equal(nums["30%"]?.status, "quoted", "30% matches '30 percent' in the quote");
+  assert.equal(nums["30%"]?.quote?.url, "https://example.com/a");
+  assert.equal(nums["1200"]?.status, "quoted", "1200 matches 1,200");
+  assert.equal(nums["45%"]?.status, "missing", "dm's own notes are not a source");
+  assert.ok(nums["45%"]?.found.includes("AI-written"));
+  assert.equal(nums["$90"]?.status, "missing", "a finding's AI wording is not its quote");
+  assert.equal(nums["62%"]?.status, "missing");
+  assert.equal(nums["2am"]?.status, "record", "the workspace files say 2am");
+  assert.equal(nums["7"]?.status, "record", "the operator typed 7 in the brief");
+  assert.equal(check("Costs $30.")["$30"]?.status, "missing", "$30 is not 30 percent");
+  assert.equal(check("Only 3% left.")["3%"]?.status, "missing", "3% is not part of 30%");
+  assert.deepEqual(
+    numbersIn("thirty percent, ten times, ၅၀%, doubled").map((n) => n.key).sort(),
+    ["10x", "30%", "50%", "doub"],
+    "spelled-out and Burmese numbers are read"
+  );
+  assert.deepEqual(
+    check("[Visual: 3 phones]\nBeat 1: Scan. Maps 1:1, open 24/7, see https://a.co/99"),
+    {},
+    "directions, numbering, set phrases and links are not claims"
+  );
+
+  const names = check("We built Mingalar Menu in Figma. We also built Golden Duck. Case study: Lotus Tea House. We built QR POS tools with React.");
+  assert.equal(names["Mingalar Menu"]?.status, "record");
+  assert.equal(names["Mingalar Menu and Figma"]?.status, "missing", "the case study does not mention Figma");
+  assert.equal(names["Golden Duck"]?.status, "missing", "an unknown client is reported");
+  assert.equal(names["Lotus Tea House"]?.status, "missing");
+  assert.equal(Object.keys(names).length, 4, `no false client names: ${Object.keys(names).join(", ")}`);
+
+  const twice = checkClaims(post("Save 62% on rent. Lose 62% of staff."), coDefine, []);
+  assert.equal(twice.length, 1);
+  assert.equal(twice[0]?.sentences.length, 2, "every sentence with the number is kept");
+  const alert = claimLines(twice, "job-x").join("\n");
+  assert.ok(alert.includes("1 WITHOUT A SOURCE") && alert.includes("62% (LinkedIn)"), alert);
+  assert.ok(claimLines([], "job-x").join().includes("Read everything else yourself"), "a clean result still states its limit");
+  ok("claim checks", "numbers and client names against quotes, brief and files");
   assert.deepEqual(out.quality?.specFailures ?? ["missing"], [], "create job must ship spec-clean");
   ok(
     "job state machine + auto-research grounding",
@@ -1208,6 +1312,11 @@ try {
   assert.ok(rev.ok && rev.regenerated, `flag set + PDF rebuilt: ${JSON.stringify(rev)}`);
   const revRow = db.select().from(dossiers).all().find((r) => r.id === "rev-my-01");
   assert.ok(revRow?.reviewedAt, "reviewed_at persisted");
+  // The rebuilt FILE must lose the draft mark too, not just the database row.
+  // Its title carries the mark, and a PDF stores the title uncompressed.
+  const { readFileSync } = await import("node:fs");
+  const pdfTitle = () => readFileSync(pdfPath, "latin1").match(/\/Title \((.*)\)/)?.[1] ?? "";
+  assert.match(pdfTitle(), /dossier$/, `reviewed PDF is not a draft: ${pdfTitle()}`);
   const revEpisode = await markReviewed(eRow.id);
   assert.ok(!revEpisode.ok && /only Burmese dossiers/.test(revEpisode.reason), "episode can't be flagged");
   const revMissing = await markReviewed("no-such-id");
@@ -1279,7 +1388,7 @@ try {
     const { db } = await import("../src/db/client.js");
     const { dossiers } = await import("../src/db/schema.js");
     const { eq } = await import("drizzle-orm");
-    const dRow = db.select().from(dossiers).all().find((r) => r.kind === "dossier" && r.language === "en");
+    const dRow = db.select().from(dossiers).all().find((r) => r.jobId === dJob && r.language === "en"); // this run's own: the test database persists
     assert.ok(dRow, "expected an English company dossier from the runner test above");
 
     // 1. Missing / wrong-workspace dossierId fails cleanly instead of falling back.
@@ -1291,7 +1400,17 @@ try {
       `expected readable missing-dossier error, got: ${getJob(badJob)?.error}`
     );
 
-    // 2. Valid dossierId grounds the create job with the dossier's topic + id.
+    // 2. This dossier was built with search off: linked, but not grounding.
+    const bareJob = createJob("co-define", "create", "LinkedIn post from a bare dossier", { dossierId: dRow.id });
+    await runJob(bareJob);
+    const bareOut = JSON.parse(getJob(bareJob)?.outputJson ?? "{}") as { quality?: { grounded?: boolean } };
+    assert.equal(bareOut.quality?.grounded, false, "a dossier without evidence does not ground a post");
+
+    // 3. With verified findings it grounds the job with its topic + id.
+    db.update(dossiers)
+      .set({ payloadJson: JSON.stringify({ ...dEn, topic: dRow.topic }) })
+      .where(eq(dossiers.id, dRow.id))
+      .run();
     const dgJob = createJob("co-define", "create", "LinkedIn post grounded in dossier", {
       dossierId: dRow.id,
     });
@@ -1307,6 +1426,166 @@ try {
     assert.equal(out.grounding?.dossierId, dRow.id);
     assert.equal(out.grounding?.topic, dRow.topic);
     ok("dossier-grounded /create", `dossierId=${dRow.id} attached, missing dossier fails cleanly`);
+  }
+
+  // ── The operator's own checks, through the real bot commands ─────────
+  {
+    const { parseCheck, currentChecks, bookKey, openRights, postClaims, RIGHTS_ITEMS } = await import("../src/checks/checks.js");
+    const p = (arg: string) => parseCheck(arg) as Record<string, unknown>;
+    assert.equal(p("AB12").kind, "list");
+    assert.deepEqual(p("ab12 2 Penguin 1951, my copy https://example.org/x."), {
+      kind: "save", id: "ab12", n: 2, result: "ok", note: "Penguin 1951, my copy", sourceUrl: "https://example.org/x",
+    });
+    assert.equal(p("ab12 3 problem: still in copyright").result, "problem");
+    assert.equal(p("ab12 3 ok No Burmese edition found").note, "No Burmese edition found");
+    for (const bad of ["ab12 6 No Burmese edition found", "ab12 3 no, in copyright", "ab12 3", "ab12 3 ok", "ab12 3 https://example.org", "ab12 two fine", `ab12 1 ${"x".repeat(1001)}`]) {
+      assert.equal(p(bad).kind, "error", `must not save: ${bad.slice(0, 40)}`);
+    }
+
+    const { db } = await import("../src/db/client.js");
+    const { books, jobs, operatorChecks } = await import("../src/db/schema.js");
+    const { eq } = await import("drizzle-orm");
+    const { createBot } = await import("../src/telegram/bot.js");
+    const { ADMIN_CHAT_ID } = await import("../src/config.js");
+    const bot = createBot();
+    bot.botInfo = { id: 1, is_bot: true, first_name: "dm", username: "dm_bot" } as typeof bot.botInfo;
+    const replies: string[] = [];
+    bot.api.config.use((async (_prev: unknown, _method: string, payload: Record<string, unknown>) => {
+      replies.push(String(payload.text ?? ""));
+      return { ok: true, result: { message_id: replies.length } };
+    }) as never);
+    let update = 0;
+    const say = async (text: string, chat = Number(ADMIN_CHAT_ID)): Promise<string> => {
+      replies.length = 0;
+      await bot.handleUpdate({
+        update_id: ++update,
+        message: {
+          message_id: update, date: 0, text, chat: { id: chat, type: "private", first_name: "t" },
+          from: { id: chat, is_bot: false, first_name: "t" },
+          entities: [{ type: "bot_command", offset: 0, length: text.split(" ")[0]!.length }],
+        },
+      } as never);
+      return replies.join("\n");
+    };
+
+    const run = Date.now().toString(36);
+    const title = `Checked Book ${run}`;
+    const key = bookKey(title, "A. Writer");
+    const shelfId = `ck${run}`;
+    const now = new Date();
+    db.insert(books).values({
+      id: shelfId, tenantSlug: "audiobooks", title, author: "A. Writer", stage: "episode_plan", sourceUrl: "https://example.org",
+      rightsJson: JSON.stringify({ status: "public_domain", jurisdiction: "Myanmar", translationStatus: "public_domain", verifiedAt: now.toISOString(), sourceUrl: "https://example.org", textProvenance: { kind: "original", detail: "1901 edition" } }),
+      createdAt: now, updatedAt: now,
+    }).run();
+    const rows = () => db.select().from(operatorChecks).where(eq(operatorChecks.subjectId, key)).all();
+    const open = () => openRights(currentChecks("audiobooks", "book", key)).length;
+
+    await say("/tenant co-define");
+    assert.ok((await say(`/check ${key}`)).includes("No book or post"), "a book is invisible from another workspace");
+    await say("/tenant audiobooks");
+    assert.equal(await say(`/check ${key} 1 Died 1910`, 999), "", "strangers get no answer");
+    assert.equal(rows().length, 0, "and record nothing");
+    assert.ok((await say(`/check ${key}`)).includes("6. ▫️ No existing Burmese edition"));
+    assert.ok((await say(`/stage ${shelfId} script_ready`)).includes("not checked by you yet"), "the AI note alone does not unlock recording");
+    assert.ok((await say(`/check ${key} 6 No Burmese edition found`)).includes("can mean either"));
+    assert.ok((await say(`/check ${key} 9 fine`)).includes("there is no item 9"));
+    assert.equal(rows().length, 0, "refused checks save nothing");
+
+    const saved = await say(`/check ${shelfId} 2 1901 first edition https://example.org/scan`);
+    assert.ok(saved.includes("2. Exact edition") && saved.includes("5 of 6 still open"), saved);
+    for (const n of [1, 3, 4, 5, 6]) await say(`/check ${key} ${n} looked it up`);
+    assert.equal(open(), 0);
+    const again = await say(`/check ${key} 2 I will read the 1925 printing`);
+    assert.ok(again.includes("Check again, because the edition changed") && again.includes("3 of 6 still open"), again);
+    for (const n of [3, 4, 5]) await say(`/check ${key} ${n} looked it up again`);
+    await say(`/check ${key} 3 problem translator still in copyright`);
+    assert.ok((await say(`/stage ${shelfId} script_ready`)).includes("Translator’s rights"), "a problem blocks too");
+    assert.ok((await say(`/uncheck ${key} 3`)).includes("1 of 6 still open"));
+    assert.equal(open(), 1, "taking a problem back does not pass the item");
+    await say(`/check ${key} 3 original text, no translator`);
+    assert.ok((await say(`/stage ${shelfId} script_ready`)).includes("→ script_ready"), "all six open the stage");
+    assert.equal(rows().length, 13, "every change stays on record");
+    assert.ok(rows().every((r) => r.checkedBy === String(ADMIN_CHAT_ID)));
+    assert.equal(RIGHTS_ITEMS.length, 6);
+
+    // Posts: a check passes one claim of one job.
+    const jobId = `ck${run}p`;
+    const body = post("Save 62% on rent. We built Golden Duck.");
+    db.insert(jobs).values({ id: jobId, tenantSlug: "co-define", type: "create", prompt: "x", status: "awaiting_approval", outputJson: JSON.stringify(body), createdAt: now, updatedAt: now }).run();
+    assert.ok((await say(`/check ${jobId}`)).includes("No book or post"), "a post is invisible from another workspace");
+    await say("/tenant co-define");
+    assert.ok((await say(`/check ${jobId} 1 Client report, page 4`)).includes("1 of 2 still open"));
+    const row = db.select().from(jobs).where(eq(jobs.id, jobId)).get()!;
+    const lines = claimLines(postClaims(row, body), jobId).join("\n");
+    assert.ok(lines.includes("1 WITHOUT A SOURCE") && lines.includes("2. Golden Duck") && !lines.includes("62%"), lines);
+    assert.ok(postClaims({ ...row, id: `${jobId}2` }, body).every((c) => !c.check), "regenerated copy starts with no checks");
+    db.delete(jobs).where(eq(jobs.id, jobId)).run();
+    db.delete(books).where(eq(books.id, shelfId)).run();
+    ok("operator checks", "/check, /uncheck and the script_ready rule, per workspace, admin only");
+  }
+
+  // ── Files that fail to build or send are reported in the chat ────────
+  {
+    const { mkdirSync } = await import("node:fs");
+    const { createBot } = await import("../src/telegram/bot.js");
+    const bot = createBot(); // registers the real delivery handlers
+    const sent: Array<{ method: string; text: string; buttons: boolean }> = [];
+    let refuse = "";
+    bot.api.config.use((async (_prev: unknown, method: string, payload: Record<string, unknown>) => {
+      if (refuse.split(",").includes(method)) throw new Error("upload refused\nstack detail");
+      sent.push({ method, text: String(payload.text ?? ""), buttons: Boolean(payload.reply_markup) });
+      return { ok: true, result: { message_id: 1 } };
+    }) as never);
+    const chatOf = async (id: string): Promise<string> => {
+      sent.length = 0;
+      await runner.runJob(id);
+      assert.equal(
+        ["completed", "awaiting_approval"].includes(runner.getJob(id)?.status ?? ""),
+        true,
+        `job still succeeds: ${runner.getJob(id)?.error}`
+      );
+      return sent.map((m) => m.text).join("\n");
+    };
+    const dossierJob = () => runner.createJob("co-define", "dossier", "custom POS for cafes", { researchJobId: rJob });
+    const episodeJob = () => runner.createJob("audiobooks", "episode", "episode plan", { book: fixtureBook });
+    // A folder where the file belongs makes the real writer fail.
+    const block = (tenantSlug: string, id: string, file: string) =>
+      mkdirSync(resolve("output", tenantSlug, id, file), { recursive: true });
+
+    const okText = await chatOf(dossierJob());
+    assert.ok(okText.includes("PDF + Markdown saved") && !okText.includes("NOT CREATED"));
+    assert.ok(sent.some((m) => m.method === "sendDocument"), "a good PDF is sent");
+
+    const noPdf = dossierJob();
+    block("co-define", noPdf, "dossier.pdf");
+    const noPdfText = await chatOf(noPdf);
+    assert.match(noPdfText, /PDF NOT CREATED: \S+/);
+    assert.ok(!noPdfText.includes("PDF + Markdown saved"), "never claims a PDF that does not exist");
+    assert.ok(!sent.some((m) => m.method === "sendDocument"));
+
+    const noCover = episodeJob();
+    block("audiobooks", noCover, "cover.png");
+    const noCoverText = await chatOf(noCover);
+    assert.match(noCoverText, /COVER NOT CREATED: \S+/);
+    assert.ok(!noCoverText.includes("Cover + thumbnail saved"));
+
+    refuse = "sendDocument,sendPhoto";
+    const unsentPdf = await chatOf(dossierJob());
+    assert.match(unsentPdf, /dossier\.pdf for job \w+ was created but could not be sent: upload refused/);
+    assert.ok(!unsentPdf.includes("stack detail"), "only the first line of an error is shown");
+    assert.match(await chatOf(episodeJob()), /cover\.png for job \w+ was created but could not be sent/);
+
+    // Losing the preview images must not lose the approval buttons.
+    refuse = "sendMediaGroup,sendPhoto";
+    const postText = await chatOf(runner.createJob("co-define", "create", "LinkedIn post about POS for cafes"));
+    assert.match(postText, /Images could not be sent: upload refused/);
+    assert.ok(sent.some((m) => m.buttons && m.text.includes("DESIGN PREVIEW")), "approval buttons still arrive");
+    assert.ok(
+      sent.some((m) => m.buttons && m.text.includes("Only numbers and client names are checked")),
+      "the approval message carries the claim checks"
+    );
+    ok("file problems reach the chat", "PDF and cover: build + send failures reported; approval buttons survive lost images");
   }
 
   console.log("\n" + results.join("\n"));

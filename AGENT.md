@@ -35,7 +35,8 @@ controls it through a Telegram bot. Tenant brand knowledge lives in
    (`publish(assets) → PublishResult`) from `src/publishers/types.ts`;
    `DryRunPublisher` is the reference implementation. New channels
    register in `src/publishers/index.ts` and MUST activate from env
-   config only (no code change to turn one on) — dry-run always runs
+   config only (no code change to turn one on), and never while
+   `PUBLISHER=dryrun` — dry-run always runs
    first so a live failure never loses the local bundle.
 10. **Slide copy stays deterministic.** `src/render/design.ts` extracts
     slide text from the content package + tenant YAML only — never add an
@@ -43,7 +44,7 @@ controls it through a Telegram bot. Tenant brand knowledge lives in
 11. **One design set per job.** Re-rendering clears previous PNGs in
     `output/<tenant>/<jobId>/` so approval/publish can't pick up stale art.
 12. **Approval transitions are centralized.** All button outcomes go through
-    `src/approvals/queue.ts` (`approveAndPublish`, `saveDraft`,
+    `src/approvals/queue.ts` (`approveAndPublish`, `retryPublish`, `saveDraft`,
     `regenerateCopy`, design-version helpers) — callback handlers in
     `src/telegram/bot.ts` must not update job status directly.
 13. **Substance is scored, not asserted.** `src/content/substance.ts` and
@@ -123,7 +124,21 @@ controls it through a Telegram bot. Tenant brand knowledge lives in
       domains, tier counts, `source_registry` freshness range, and
       single-source claim share; below `DOSSIER_MIN_*` /
       `DOSSIER_MAX_SINGLE_SOURCE_SHARE`, mark **Thin — not
-      presentation-ready** everywhere (dashboard, MD/PDF, Telegram).
+      presentation-ready** in MD/PDF and Telegram, and "Quoted, not
+      cross-checked" on the dashboard.
+    - **Proof labels** (`src/web/labels.ts`): the dashboard may only say
+      Verified by you / Quoted from source / On record / Unverified / Missing.
+      Never "ready", "cleared" or "verified" about dm's own output. "Quoted"
+      needs a stored passage (`hasQuotedEvidence`); a list of pages is not one.
+    - **Operator checks** (`src/checks/checks.ts`, table `operator_checks`):
+      written only by `/check` and `/uncheck`, rows are added and never
+      changed. A new edition reopens translator, Myanmar and listener checks.
+      `script_ready` and beyond need all six rights checks as well as the
+      rights rule. Post claims warn but never block approval.
+    - **Claim checks** (`src/content/claims.ts`): plain text matching of a
+      post's numbers and client names against quotes, the operator's brief
+      and the workspace files. Computed when shown, never stored. A match is
+      not "verified", and dm's own AI notes never count as a source.
     - **SQLite backups** (`src/db/backup.ts`): always use online
       `db.backup()` (safe under WAL), never raw `cp` of a live DB.
 
@@ -145,7 +160,7 @@ npm test                # typecheck + smoke + pipeline + render + web + intel + 
 npm run smoke           # offline: tenants, DB, scorers, cost/budget, HELP drift, shelf, reliability, backup
 npm run test:pipeline   # full pipeline vs mock LLM: research, create, dossier grounding, scout, episode
 npm run test:render     # PNG dimensions, Burmese font, dossier PDF, cover/thumb, cleanup, publishers
-npm run test:web        # dashboard auth gate, scoping, /shelf, /library next commands, reliability panel
+npm run test:web        # dashboard auth gate, scoping, /books rights proofs, proof labels, reliability panel
 npm run test:intel      # Tier A: page diffing, rank maths (EN + MY), scheduler sweep
 npm run test:scheduler  # standing topic cadence, due logic, timer lifecycle
 npm run backup          # manual online SQLite snapshot + prune
@@ -207,9 +222,9 @@ LLM so the whole draft → repair → editor chain is asserted offline.
   - **Core & channels**: workspace kinds (`company` / `channel`), `sources.yaml`, `topics.yaml`, `channel.yaml`, fetch → passages → verification gates → `source_registry`, dossier Markdown/PDF export, rights-gated Book Scout & Episode Plan + cover/thumbnail + bilingual metadata, Burmese font bundling (`Noto Sans Myanmar`).
   - **A (trust & correctness)**: workspace-scoped dashboard reads & 403 ownership pages, Burmese script guard, narrator review banner + `/reviewed <id>`, HELP ↔ command drift guard, `stopTopicScheduler()` cleanup.
   - **B (live proof)**: [docs/PROOF.md](docs/PROOF.md) recorded against Tavily + `gemini-2.5-flash`.
-  - **C (daily practice)**: Today Factory strip, New in your Library, Needs you, `llm_usage` cost ledger, once-per-month `budget_alerts`.
-  - **D (Book Shelf)**: `books` table, forward-only stages, rights gate on `script_ready+`, `/shortlist`, `/stage`, channel-only `/shelf`.
-  - **E (cross-pipeline links)**: `/create --dossier <id>` grounding, channel `/library` copyable next commands, clean bilingual `formatEpisode`.
+  - **C (daily practice)**: Today leads with one decision and its evidence, schedule and cost in Activity, `llm_usage` cost ledger, once-per-month `budget_alerts`.
+  - **D (Book Shelf)**: `books` table, forward-only stages, rights gate on `script_ready+`, `/shortlist`, `/stage`, channel-only `/books` (one entry per book, six rights proofs).
+  - **E (cross-pipeline links)**: `/create --dossier <id>` grounding, `/library` with repeats grouped under the latest version, clean bilingual `formatEpisode`.
   - **F (reliability panel)**: deterministic `src/dossier/reliability.ts` + configurable env thresholds + **Thin — not presentation-ready** across dashboard, MD/PDF, and Telegram.
   - **G (operations)**: runbook in `README.md`, complete `.env.example`, updated `AGENT.md`, trimmed `docs/FACTORY.md`, daily online SQLite backup (`src/db/backup.ts` + `npm run backup`).
 - **Next**: publish scheduling, off-host S3 backup sync on EB, more channel APIs (X/Threads).

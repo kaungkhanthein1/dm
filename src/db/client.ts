@@ -145,6 +145,21 @@ const OTHER_DDL = `
     );
     CREATE INDEX IF NOT EXISTS idx_books_tenant_stage ON books(tenant_slug, stage);
 
+    CREATE TABLE IF NOT EXISTS operator_checks (
+      id            TEXT PRIMARY KEY,
+      tenant_slug   TEXT NOT NULL REFERENCES tenants(slug),
+      subject_kind  TEXT NOT NULL CHECK (subject_kind IN ('book','post')),
+      subject_id    TEXT NOT NULL,
+      item          TEXT NOT NULL,
+      result        TEXT NOT NULL CHECK (result IN ('ok','problem','undone')),
+      note          TEXT NOT NULL,
+      source_url    TEXT,
+      checked_by    TEXT NOT NULL,
+      checked_at    INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_checks_subject
+      ON operator_checks(tenant_slug, subject_kind, subject_id, checked_at);
+
     CREATE TABLE IF NOT EXISTS source_registry (
       tenant_slug     TEXT NOT NULL REFERENCES tenants(slug),
       domain          TEXT NOT NULL,

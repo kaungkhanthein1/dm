@@ -8,10 +8,12 @@ import { dossiers, jobs } from "../db/schema.js";
 import { enqueue, getJob, recentJobs, researchForJob, runJob, setJobHandlers } from "../jobs/runner.js";
 import { loadTenant, listTenants, defaultTenantSlug, type Tenant } from "../tenants/loader.js";
 import type { ContentPackage } from "../content/copywriter.js";
+import { bookKey, currentChecks, openRights, postClaims, runCheck, runUncheck } from "../checks/checks.js";
 import { renderDesign, type DesignBatch } from "../render/pipeline.js";
-import { jobOutputDir } from "../render/renderer.js";
+import { isFile, jobOutputDir, shortReason } from "../render/renderer.js";
 import {
   approveAndPublish,
+  retryPublish,
   saveDraft,
   regenerateCopy,
   loadPackage,
@@ -30,6 +32,7 @@ import {
   formatStatus,
   scoreLine,
   qualityLine,
+  claimLines,
 } from "./format.js";
 import type { Dossier } from "../dossier/pipeline.js";
 import { markReviewed } from "../dossier/review.js";
@@ -59,9 +62,13 @@ export const HELP = `🤖 DM Agent — commands
 /episode <scoutJobId> [#n]  Episode plan + Burmese script draft + cover PNG
 /shortlist <n>        Shortlist book #n from the newest scout report (channel Shelf)
 /stage <book> <stage> Advance a shelf book: scouted → shortlisted → episode_plan → script_ready → recorded → published (rights-gated)
+/check <id>            List what a book or post still needs from you
+/check <id> <n> <note> [link]   Record your own check (put problem before the note if it fails)
+/uncheck <id> <n>      Take a check back
 /create <brief>        Generate social copy + SEO/AEO/GEO package + design PNGs
 /create <brief> --research <jobId>   Reuse a research brief's context
 /create <brief> --dossier <id>       Ground copy in a dossier's verified findings & talking points
+/retry <jobId>         Retry a failed publish (channels that already posted are skipped)
 /status                Recent jobs and their states
 /reviewed <dossierId>  Narrator approved a Burmese dossier — drops its draft banner
 /tenants               List configured tenant brands
@@ -96,25 +103,38 @@ function renderedImages(tenantSlug: string, jobId: string): string[] {
 }
 
 function summaryText(
-  jobId: string,
+  job: NonNullable<ReturnType<typeof getJob>>,
   pkg: ContentPackage,
   batch: DesignBatch | null,
-  prompt: string
+  /** Why the images could not be rendered or sent, when they could not. */
+  imageProblem?: string
 ): string {
+  const { id: jobId, prompt } = job;
+  const claims = postClaims(job, pkg);
   const lines = [
     `🎨 DESIGN PREVIEW · job ${jobId}`,
     batch
       ? `set "${batch.setName}" · ${batch.paths.length} PNG · 1080px wide`
-      : `⚠️ render unavailable (text-only delivery)`,
+      : `⚠️ no new images (text-only delivery)`,
+    ...(imageProblem ? [`⚠️ ${imageProblem}`] : []),
     `🧩 ${pkg.serviceSlug} · ${prompt.slice(0, 60)}${prompt.length > 60 ? "…" : ""}`,
     scoreLine(pkg),
     qualityLine(pkg),
+    ``,
+    ...claimLines(claims, jobId),
     ``,
     `Full copy + checklists below. Choose an action:`,
     `🧾 JSON-LD on demand: /jsonld ${jobId}`,
   ];
   return lines.join("\n");
 }
+
+/** Rights items this shelf book still needs from the operator. */
+const rightsOpen = (b: ShelfBook): string[] =>
+  openRights(currentChecks(b.tenantSlug, "book", bookKey(b.title, b.author)));
+
+const retryHint = (jobId: string): string =>
+  `Retry only what failed: /retry ${jobId}\nIf the error was a timeout, check the page first: the post may already be live.`;
 
 const approvalKeyboard = (jobId: string): InlineKeyboard =>
   new InlineKeyboard()
@@ -194,24 +214,32 @@ export function createBot(): Bot {
 
     // 1. Render design (on-demand Chromium, closed in finally).
     let batch: DesignBatch | null = null;
+    let imageProblem: string | undefined;
     try {
       batch = await renderDesign(tenant, jobId, pkg, getDesignVersion(job));
     } catch (err) {
       console.error(`[render] job ${jobId} design failed:`, err);
+      imageProblem = `Images could not be rendered: ${shortReason(err)}`;
     }
 
     // 2. Media + summary with approval keyboard.
     const paths = batch?.paths ?? renderedImages(tenant.slug, jobId);
     try {
       if (paths.length) await sendDesignMedia(chatId, paths);
-      const text = summaryText(jobId, pkg, batch, job.prompt);
+    } catch (err) {
+      // Keep going: the approval buttons must arrive even without the images.
+      console.error(`[telegram] job ${jobId} image delivery failed:`, err);
+      imageProblem = `Images could not be sent: ${shortReason(err)}. See them on the dashboard.`;
+    }
+    const text = summaryText(job, pkg, batch, imageProblem);
+    try {
       const msg = await bot.api.sendMessage(chatId, text, {
         reply_markup: approvalKeyboard(jobId),
       });
       summaries.set(jobId, { chatId, messageId: msg.message_id, text });
     } catch (err) {
       console.error(`[telegram] job ${jobId} preview delivery failed:`, err);
-      await deliver(chatId, summaryText(jobId, pkg, null, job.prompt));
+      await deliver(chatId, text);
     }
 
     // 3. Full copy + checklists. JSON-LD is fetched on demand with
@@ -219,40 +247,45 @@ export function createBot(): Bot {
     await deliver(chatId, formatContent(pkg, jobId, job.prompt));
   };
 
+  /** Send a built file, or say in the chat why it did not arrive. */
+  const sendFile = async (
+    chatId: number,
+    jobId: string,
+    name: string,
+    send: (file: InputFile) => Promise<unknown>
+  ): Promise<void> => {
+    const job = getJob(jobId);
+    const path = job ? resolve(jobOutputDir(job.tenantSlug, jobId), name) : "";
+    if (!path || !isFile(path)) return; // not built: the message above says why
+    try {
+      await send(new InputFile(path));
+    } catch (err) {
+      console.error(`[telegram] job ${jobId} ${name} delivery failed:`, err);
+      await deliver(
+        chatId,
+        `⚠️ ${name} for job ${jobId} was created but could not be sent: ${shortReason(err)}\nIt is saved with the job on the server.`
+      );
+    }
+  };
+
   setJobHandlers({
-    onCompleted: async (jobId, type, output) => {
+    onCompleted: async (jobId, type, output, fileError) => {
       const chatId = pendingChats.get(jobId) ?? Number(ADMIN_CHAT_ID);
       pendingChats.delete(jobId);
       if (type === "research") {
         await deliver(chatId, formatResearch(output as never, jobId));
       } else if (type === "dossier") {
-        await deliver(chatId, formatDossier(output as Dossier, jobId));
-        const job = getJob(jobId);
-        const pdf = job
-          ? resolve(jobOutputDir(job.tenantSlug, jobId), "dossier.pdf")
-          : "";
-        if (pdf && existsSync(pdf)) {
-          await bot.api
-            .sendDocument(chatId, new InputFile(pdf), { caption: "dossier.pdf" })
-            .catch((err) =>
-              console.error(`[telegram] job ${jobId} pdf delivery failed:`, err)
-            );
-        }
+        await deliver(chatId, formatDossier(output as Dossier, jobId, fileError));
+        await sendFile(chatId, jobId, "dossier.pdf", (file) =>
+          bot.api.sendDocument(chatId, file, { caption: "dossier.pdf" })
+        );
       } else if (type === "scout") {
         await deliver(chatId, formatScout(output as ScoutReport, jobId));
       } else if (type === "episode") {
-        await deliver(chatId, formatEpisode(output as EpisodePlan, jobId));
-        const job = getJob(jobId);
-        const cover = job
-          ? resolve(jobOutputDir(job.tenantSlug, jobId), "cover.png")
-          : "";
-        if (cover && existsSync(cover)) {
-          await bot.api
-            .sendPhoto(chatId, new InputFile(cover), { caption: "cover.png" })
-            .catch((err) =>
-              console.error(`[telegram] job ${jobId} cover delivery failed:`, err)
-            );
-        }
+        await deliver(chatId, formatEpisode(output as EpisodePlan, jobId, fileError));
+        await sendFile(chatId, jobId, "cover.png", (file) =>
+          bot.api.sendPhoto(chatId, file, { caption: "cover.png" })
+        );
       } else {
         await deliverContent(jobId, output as ContentPackage);
       }
@@ -441,7 +474,7 @@ export function createBot(): Bot {
       const res = shortlistFromReport(report, activeTenant, n, row.jobId);
       if ("error" in res) return ctx.reply(`⚠️ ${res.error}`);
       const b = res.book;
-      const step = nextStep(b, tenant.channel ?? null);
+      const step = nextStep(b, tenant.channel ?? null, rightsOpen(b));
       const stepLine =
         step.kind === "command"
           ? `Next: ${step.command}`
@@ -509,11 +542,11 @@ export function createBot(): Bot {
       if (!book) {
         return ctx.reply(`No shelf book matches "${m[1]!.trim()}" — see the Shelf on the dashboard.`);
       }
-      const res = advanceStage(book, m[2]!, tenant.channel ?? null);
-      if (!res.ok) return ctx.reply(`❌ ${book.title}: ${res.reason}`);
+      const res = advanceStage(book, m[2]!, tenant.channel ?? null, rightsOpen(book));
+      if (!res.ok) return ctx.reply(`❌ ${book.title}: ${res.reason}${rightsOpen(book).length ? `\nSee the list: /check ${book.id}` : ""}`);
       setStage(book.id, res.stage); // jobId kept — only the stage changes
       const moved: ShelfBook = { ...book, stage: res.stage };
-      const step = nextStep(moved, tenant.channel ?? null);
+      const step = nextStep(moved, tenant.channel ?? null, rightsOpen(book));
       const stepLine =
         step.kind === "command"
           ? `Next: ${step.command}`
@@ -521,6 +554,46 @@ export function createBot(): Bot {
             ? `Next: blocked — ${step.reason}`
             : "Next: nothing — this book is published.";
       await ctx.reply(`✅ ${book.title} → ${res.stage}\n${stepLine}`);
+    } catch (err) {
+      await ctx.reply(`⚠️ ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
+  // ── /check, /uncheck: the operator's own checks ─────────────────────
+  for (const [name, run] of [["check", runCheck], ["uncheck", runUncheck]] as const) {
+    cmd(name, async (ctx) => {
+      const arg = (ctx.match ?? "").toString();
+      let reply: string;
+      try {
+        reply = arg.trim()
+          ? run(activeTenant, arg, String(ctx.chat.id))
+          : "Usage: /check <id> to list, /check <id> <number> <what you found> <link> to record, /uncheck <id> <number> to take back.\nThe ID is on the book’s or post’s dashboard page.";
+      } catch (err) {
+        console.error(`[checks] /${name} failed:`, err);
+        reply = `⚠️ Not saved: ${shortReason(err)}`;
+      }
+      for (const chunk of splitMessage(reply)) await ctx.reply(chunk, { link_preview_options: { is_disabled: true } });
+    });
+  }
+
+  // ── /retry <jobId>: rerun only the publishers that failed ───────────
+  cmd("retry", async (ctx) => {
+    const jobId = (ctx.match ?? "").toString().trim();
+    if (!jobId) return ctx.reply("Usage: /retry <jobId>");
+    try {
+      const job = getJob(jobId);
+      const pkg = job?.type === "create" ? loadPackage(job) : null;
+      if (!job || !pkg) return ctx.reply(`No content job "${jobId}".`);
+      const outcome = await retryPublish(job.id, pkg, renderedImages(job.tenantSlug, job.id));
+      const details = outcome.results
+        .map((r) => `${r.ok ? "✅" : "❌"} ${r.adapter}: ${r.detail}`)
+        .join("\n");
+      await deliver(
+        ctx.chat.id,
+        outcome.published
+          ? `🚀 Job ${job.id} published.\n${details}`
+          : `⚠️ Job ${job.id} still not fully published:\n${details}\n\n${retryHint(job.id)}`
+      );
     } catch (err) {
       await ctx.reply(`⚠️ ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -648,7 +721,7 @@ export function createBot(): Bot {
           );
           await deliver(chatId, outcome.published
             ? `🚀 Job ${job.id} published via ${outcome.results.map((r) => r.adapter).join(", ")}.\n${details}`
-            : `⚠️ Job ${job.id} approved but not fully published:\n${details}`);
+            : `⚠️ Job ${job.id} approved but not fully published:\n${details}\n\n${retryHint(job.id)}`);
           break;
         }
 
@@ -673,10 +746,10 @@ export function createBot(): Bot {
           await sendDesignMedia(chatId, batch.paths);
           const msg = await bot.api.sendMessage(
             chatId,
-            summaryText(job.id, pkg, batch, job.prompt),
+            summaryText(job, pkg, batch),
             { reply_markup: approvalKeyboard(job.id) }
           );
-          summaries.set(job.id, { chatId, messageId: msg.message_id, text: summaryText(job.id, pkg, batch, job.prompt) });
+          summaries.set(job.id, { chatId, messageId: msg.message_id, text: summaryText(job, pkg, batch) });
           break;
         }
 

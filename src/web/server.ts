@@ -14,15 +14,18 @@ import {
   researchBriefs,
   sourceRegistry,
 } from "../db/schema.js";
-import { OUTPUT_ROOT } from "../render/renderer.js";
+import { OUTPUT_ROOT, isFile } from "../render/renderer.js";
 import { defaultTenantSlug, listTenants, loadTenant } from "../tenants/loader.js";
 import { collectTopics } from "../jobs/scheduler.js";
 import { budgetState, monthToDate, type BudgetState, type MonthSpend } from "../cost/usage.js";
-import { shelfBooks, nextStep } from "../channel/shelf.js";
-import { readingDecision } from "../channel/rights.js";
+import { shelfBooks } from "../channel/shelf.js";
 import { computeReliability, type DomainDates, type ReliabilityReport } from "../dossier/reliability.js";
 import type { Dossier } from "../dossier/pipeline.js";
 import { loadIntelligence } from "../intel/config.js";
+import { currentChecks, isOpen, postClaims } from "../checks/checks.js";
+import type { PostText } from "../content/claims.js";
+import { postSources, type PostSource } from "../content/post-sources.js";
+import { hasQuotedEvidence, quotedEvidence } from "../research/evidence.js";
 import {
   checkPassword,
   clearCookie,
@@ -32,25 +35,243 @@ import {
   verifySession,
 } from "./auth.js";
 import {
-  dossierDetailPage,
+  KIND_LABEL,
   esc,
   errorPage,
+  humanJobTitle,
   intelPage,
   jobPage,
   jobsPage,
+  groupVersions,
   libraryPage,
   loginPage,
-  overviewPage,
   researchDetailPage,
   researchListPage,
   setActiveTenant,
-  shelfPage,
   type IntelView,
   type LibraryItem,
   type LibraryKind,
-  type ShelfItem,
-  type TodayItem,
 } from "./html.js";
+import { bookDecision, bookPage, bookRow, booksPage, collectBooks, hasProblem, stillToDecide, type BookView } from "./books.js";
+import { helpPage } from "./guide.js";
+import type { ItemState } from "./labels.js";
+import { dossierDetailPage } from "./present.js";
+import {
+  draftDecision,
+  claimProofs,
+  draftEvidence,
+  draftRow,
+  todayPage,
+  type Draft,
+  type DraftEvidence,
+  type TodayData,
+  type TodayRow,
+} from "./today.js";
+
+/** Client script, read once at boot like styles.css. Served behind the session. */
+const APP_JS = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+
+/**
+ * Signature of everything Today shows from this workspace. The page embeds
+ * it and app.js polls /api/pulse: a different value means "refresh".
+ */
+function pulseSig(ws: string): string {
+  const row = db.get<Record<string, number | null>>(sql`select
+    (select count(*) from jobs where tenant_slug = ${ws}) as jobs,
+    (select max(updated_at) from jobs where tenant_slug = ${ws}) as touched,
+    (select count(*) from publications p join jobs j on j.id = p.job_id where j.tenant_slug = ${ws}) as pubs,
+    (select count(*) from dossiers d join jobs j on j.id = d.job_id where j.tenant_slug = ${ws}) as built,
+    (select count(*) from dossiers d join jobs j on j.id = d.job_id where j.tenant_slug = ${ws} and d.reviewed_at is not null) as reviewed,
+    (select count(*) from research_briefs b join jobs j on j.id = b.job_id where j.tenant_slug = ${ws}) as briefs,
+    (select count(*) from rank_checks where tenant_slug = ${ws}) as ranks,
+    (select max(updated_at) from books where tenant_slug = ${ws}) as books`);
+  return [ws, ...Object.values(row ?? {}).map((v) => v ?? 0)].join("-");
+}
+
+/** One palette row: title, kind, href, extra searchable text. */
+interface SearchItem {
+  t: string;
+  k: string;
+  h: string;
+  s?: string;
+}
+
+/** Palette index for ONE workspace: library, research, books, then jobs. */
+async function searchIndex(ws: string): Promise<SearchItem[]> {
+  const [artefacts, briefs, jobRows] = await Promise.all([
+    db
+      .select({ id: dossiers.id, kind: dossiers.kind, topic: dossiers.topic, at: dossiers.createdAt })
+      .from(dossiers)
+      .innerJoin(jobs, eq(jobs.id, dossiers.jobId))
+      .where(eq(jobs.tenantSlug, ws))
+      .orderBy(desc(dossiers.createdAt))
+      .limit(300),
+    db
+      .select({ id: researchBriefs.id, topic: researchBriefs.topic, at: researchBriefs.createdAt })
+      .from(researchBriefs)
+      .innerJoin(jobs, eq(jobs.id, researchBriefs.jobId))
+      .where(eq(jobs.tenantSlug, ws))
+      .orderBy(desc(researchBriefs.createdAt))
+      .limit(300),
+    db
+      .select({ id: jobs.id, type: jobs.type, prompt: jobs.prompt, status: jobs.status, at: jobs.createdAt })
+      .from(jobs)
+      .where(eq(jobs.tenantSlug, ws))
+      .orderBy(desc(jobs.createdAt))
+      .limit(300),
+  ]);
+  // Standing topics repeat the same title every cadence: the date tells them apart.
+  const dated = (kind: string, at: Date): string =>
+    `${kind} · ${at.toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" })}`;
+  const isChannel = listTenants().includes(ws) && loadTenant(ws).kind === "channel";
+  return [
+    ...artefacts.map((a) => ({
+      t: a.topic,
+      k: dated(KIND_LABEL[a.kind as LibraryKind] ?? a.kind, a.at),
+      h: `/dossiers/${a.id}`,
+      s: a.id,
+    })),
+    ...briefs.map((b) => ({ t: b.topic, k: dated(KIND_LABEL.research, b.at), h: `/research/${b.id}`, s: b.id })),
+    ...(isChannel
+      ? (await booksOf(ws)).map((b) => ({ t: b.title, k: "Book", h: `/books/${b.key}`, s: b.author }))
+      : []),
+    ...jobRows.map((j) => ({
+      t: humanJobTitle(j.prompt),
+      k: dated("Job", j.at),
+      h: `/jobs/${j.id}`,
+      s: `${j.id} ${j.type} ${j.status.replace("_", " ")}`,
+    })),
+  ];
+}
+
+/** Compute recorded source_registry freshness dates for one workspace. */
+async function domainDatesFor(ws: string): Promise<Record<string, DomainDates>> {
+  const regRows = await db
+    .select({
+      domain: sourceRegistry.domain,
+      firstSeen: sourceRegistry.firstSeen,
+      lastSeen: sourceRegistry.lastSeen,
+    })
+    .from(sourceRegistry)
+    .where(eq(sourceRegistry.tenantSlug, ws));
+  const out: Record<string, DomainDates> = {};
+  for (const r of regRows) {
+    out[r.domain.trim().toLowerCase().replace(/^www\./, "")] = {
+      firstSeen: r.firstSeen,
+      lastSeen: r.lastSeen,
+    };
+  }
+  return out;
+}
+
+/** Letters from a script that belongs in neither Burmese nor English text. */
+function strayScript(p: Record<string, unknown>): string {
+  const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+  const text = [
+    p.summary,
+    ...list(p.findings).map((f) => (f as { claim?: unknown }).claim),
+    ...list(p.talkingPoints),
+    ...list((p.samples as { items?: unknown } | undefined)?.items).map((x) => (x as { body?: unknown }).body),
+  ].join(" ");
+  return text.match(/[^\p{Script=Latin}\p{Script=Myanmar}\p{Script=Common}\p{Script=Inherited}]+/u)?.[0] ?? "";
+}
+
+/** What one saved artefact rests on and needs next. Never "ready": dm cannot know that. */
+function stateOf(
+  d: { id: string; kind: string; language: string; reviewedAt: Date | null; payloadJson: string },
+  domainDates: Record<string, DomainDates>
+): ItemState {
+  if (d.kind === "scout") {
+    return { proof: "unverified", text: "Rights unverified", next: "See each book under Books" };
+  }
+  if (d.kind === "episode") {
+    return { proof: "unverified", text: "Needs your review", next: "Read the script draft and check the rights" };
+  }
+  const payload = parseJson<Record<string, unknown>>(d.payloadJson) ?? {};
+  const rel = computeReliability(
+    {
+      findings: Array.isArray(payload.findings) ? (payload.findings as Dossier["findings"]) : [],
+      references: Array.isArray(payload.references) ? (payload.references as Dossier["references"]) : [],
+    },
+    undefined,
+    domainDates
+  );
+  const single = rel.singleSourceClaims
+    ? `${rel.singleSourceClaims} of ${rel.totalClaims} claims rest on a single source.`
+    : "";
+  if (!hasQuotedEvidence(payload)) {
+    return { proof: "missing", text: "Quotes missing", next: "Run the dossier again" };
+  }
+  if (d.language === "my" && !d.reviewedAt) {
+    const stray = strayScript(payload);
+    const note = [stray ? `Contains a word in another script: “${stray}”.` : "", single].filter(Boolean).join(" ");
+    return {
+      proof: "unverified",
+      text: "Waiting for your review",
+      next: "When you have read it, send",
+      command: `/reviewed ${d.id}`,
+      ...(note ? { note } : {}),
+    };
+  }
+  if (rel.thin) {
+    return {
+      proof: "quoted",
+      text: "Quoted, not cross-checked",
+      next: single ? "Needs a second source" : "Needs more sources",
+      note: single || `${rel.reasons.join("; ")}.`,
+    };
+  }
+  return { proof: "quoted", text: "Quoted from source", next: "", ...(single ? { note: single } : {}) };
+}
+
+function briefState(briefJson: string): ItemState {
+  return hasQuotedEvidence(parseJson(briefJson))
+    ? { proof: "quoted", text: "Quoted from source", next: "" }
+    : { proof: "missing", text: "Quotes missing", next: "Run the research again" };
+}
+
+/** This workspace's scouted books, one entry per title and author. */
+async function booksOf(ws: string): Promise<BookView[]> {
+  const rows = await db
+    .select({ d: dossiers })
+    .from(dossiers)
+    .innerJoin(jobs, eq(jobs.id, dossiers.jobId))
+    .where(and(eq(jobs.tenantSlug, ws), inArray(dossiers.kind, ["scout", "episode"])))
+    .orderBy(desc(dossiers.createdAt), sql`dossiers.rowid DESC`);
+  const saved = (kind: string) =>
+    rows
+      .filter((r) => r.d.kind === kind)
+      .map((r) => ({
+        id: r.d.id,
+        jobId: r.d.jobId,
+        createdAt: r.d.createdAt.getTime(),
+        payload: parseJson<Record<string, unknown>>(r.d.payloadJson) ?? {},
+      }));
+  return collectBooks(
+    saved("scout"),
+    saved("episode"),
+    shelfBooks(ws),
+    loadTenant(ws).channel ?? null,
+    (jobId) => jobImages(ws, jobId).find((i) => /cover/i.test(i.name))?.url ?? null,
+    (key) => currentChecks(ws, "book", key)
+  );
+}
+
+/** The research a post was written from, looked up the same way the job runner did. */
+function evidenceFor(sources: PostSource[]): DraftEvidence | null {
+  const found = sources.map((s): DraftEvidence => {
+    const pages = s.kind === "brief" ? s.payload.sources : s.payload.references;
+    return {
+      kind: s.kind,
+      href: `/${s.kind === "brief" ? "research" : "dossiers"}/${s.id}`,
+      topic: s.topic,
+      ...quotedEvidence(s.payload),
+      pages: Array.isArray(pages) ? pages.length : 0,
+      note: typeof s.payload.sourceNote === "string" ? s.payload.sourceNote : "",
+    };
+  });
+  return found.find((e) => e.claims > 0) ?? found[0] ?? null;
+}
 
 const MIME: Record<string, string> = {
   ".png": "image/png",
@@ -82,7 +303,10 @@ function html(res: ServerResponse, code: number, body: string): void {
 }
 
 function json(res: ServerResponse, code: number, body: unknown): void {
-  res.writeHead(code, { "content-type": "application/json; charset=utf-8" });
+  res.writeHead(code, {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+  });
   res.end(JSON.stringify(body));
 }
 
@@ -174,12 +398,17 @@ function parseJson<T>(raw: string | null): T | null {
   }
 }
 
-async function overview(ws: string, system: Record<string, unknown>): Promise<string> {
+/** Today: the one next decision, then what waits after it. */
+async function today(ws: string): Promise<string> {
+  // Taken before the reads: a change mid-render then triggers one extra
+  // refresh instead of being missed.
+  const sig = pulseSig(ws);
+  const isChannel = listTenants().includes(ws) && loadTenant(ws).kind === "channel";
   const counts = (await db
     .select({
+      total: sql<number>`(select count(*) from jobs where tenant_slug = ${ws})`,
       awaiting: sql<number>`(select count(*) from jobs where status = 'awaiting_approval' and tenant_slug = ${ws})`,
       failed: sql<number>`(select count(*) from jobs where status = 'failed' and tenant_slug = ${ws})`,
-      briefs: sql<number>`(select count(*) from research_briefs rb join jobs j on j.id = rb.job_id where j.tenant_slug = ${ws})`,
       approved: sql<number>`(select count(*) from jobs where status = 'approved' and tenant_slug = ${ws})`,
       // Truth rule: a job counts as live only if a real, error-free attempt
       // exists; it counts as a dry run only when every attempt was a dry run.
@@ -191,158 +420,153 @@ async function overview(ws: string, system: Record<string, unknown>): Promise<st
         join jobs j on j.id = p.job_id
         where j.tenant_slug = ${ws} and p.adapter <> 'dryrun' and p.error is null)`,
     })
-    .from(jobs))[0]!;
+    .from(sql`(select 1)`))[0]!;
 
-  const awaitingRows = await db
+  const draftJobs = await db
     .select()
     .from(jobs)
     .where(and(eq(jobs.tenantSlug, ws), eq(jobs.status, "awaiting_approval")))
     .orderBy(desc(jobs.createdAt))
-    .limit(4);
+    .limit(5);
+  const drafts: Draft[] = draftJobs.map((j) => {
+      const pkg = parseJson<PostText & { quality?: { specFailures?: string[] } }>(j.outputJson);
+      const sources = postSources(j);
+      return {
+        id: j.id,
+        prompt: j.prompt,
+        createdAt: j.createdAt.getTime(),
+        captions: pkg?.channels ?? [],
+        specFailures: pkg?.quality?.specFailures ?? [],
+        images: jobImages(j.tenantSlug, j.id),
+        evidence: evidenceFor(sources),
+        claims: postClaims(j, pkg ?? {}),
+      };
+    });
+  const books = isChannel ? (await booksOf(ws)).filter(stillToDecide).sort((a, b) => Number(hasProblem(a)) - Number(hasProblem(b))) : [];
 
-  const failedRows = await db
-    .select()
-    .from(jobs)
-    .where(and(eq(jobs.tenantSlug, ws), eq(jobs.status, "failed")))
-    .orderBy(desc(jobs.createdAt))
-    .limit(3);
-
-  type JobRow = (typeof awaitingRows)[number];
-  const toItem = (j: JobRow): TodayItem => ({
-    id: j.id,
-    tenantSlug: j.tenantSlug,
-    type: j.type,
-    prompt: j.prompt,
-    error: j.error,
-    createdAt: j.createdAt.getTime(),
-    thumb: jobImages(j.tenantSlug, j.id)[0] ?? null,
+  // Only the newest version of a dossier can need anything.
+  const domainDates = await domainDatesFor(ws);
+  const dossierRows = await db
+    .select({ d: dossiers })
+    .from(dossiers)
+    .innerJoin(jobs, eq(jobs.id, dossiers.jobId))
+    .where(and(eq(jobs.tenantSlug, ws), eq(dossiers.kind, "dossier")))
+    .orderBy(desc(dossiers.createdAt), sql`dossiers.rowid DESC`);
+  const openDossiers: TodayRow[] = groupVersions(
+    dossierRows.map(({ d }) => ({
+      id: d.id,
+      jobId: d.jobId,
+      kind: "dossier" as const,
+      topic: d.topic,
+      language: d.language,
+      state: stateOf(d, domainDates),
+      createdAt: d.createdAt.getTime(),
+    }))
+  ).flatMap(({ latest, older }) => {
+    const st = latest.state;
+    if (!st?.next) return [];
+    return [
+      {
+        href: `/dossiers/${latest.id}`,
+        title: `${latest.topic}, dossier`,
+        note: [older.length ? `Latest of ${older.length + 1} versions.` : "", st.note ?? ""].filter(Boolean).join(" "),
+        state: { ...st, next: st.command ? `Read it, then send ${st.command}` : st.next },
+      },
+    ];
   });
 
-  // Latest position per keyword in THIS workspace — newest check wins.
+  const awaiting = Number(counts.awaiting);
+  const [book, ...otherBooks] = books;
+  const leadDraft = book ? undefined : drafts[0];
+  const waitingDrafts = drafts.filter((d) => d !== leadDraft);
+  const SHOWN = 5;
+
+  const sections: TodayData["sections"] = [
+    {
+      title: "After that",
+      rows: [...waitingDrafts.map(draftRow), ...openDossiers.slice(0, SHOWN)],
+      ...(awaiting > drafts.length
+        ? { more: { href: "/jobs?status=awaiting_approval", text: `See all ${awaiting} drafts waiting` } }
+        : openDossiers.length > SHOWN
+          ? { more: { href: "/library", text: `${openDossiers.length - SHOWN} more in the Library` } }
+          : {}),
+    },
+    {
+      title: "Other scouted books",
+      rows: otherBooks.slice(0, SHOWN).map(bookRow),
+      ...(otherBooks.length > SHOWN ? { more: { href: "/books", text: `See all ${books.length} books` } } : {}),
+    },
+    ...(isChannel ? [] : [{ title: "Search visibility", rows: await visibilityRow(ws) }]),
+  ];
+
+  const s = (n: number, one: string, many: string): string => (n === 1 ? one : many.replace("#", String(n)));
+  const [live, dry, failed, approved] = [counts.live, counts.dry, counts.failed, counts.approved].map(Number) as [
+    number, number, number, number,
+  ];
+  const foot = [
+    `${live ? s(live, "One post is live.", "# posts are live.") : "Nothing has been published live."}${
+      dry ? ` ${s(dry, "One post ran as a dry run.", "# posts ran as dry runs.")}` : ""
+    }`,
+    isChannel
+      ? "No channel income is shown because no income source is connected."
+      : "Client leads are not shown because no source for them is connected.",
+    ...(approved
+      ? [
+          `${s(approved, "One approved post was", "# approved posts were")} not fully published. Find the ID in <a href="/jobs?status=approved">Activity</a>, then send /retry in Telegram.`,
+        ]
+      : []),
+    ...(failed ? [`${s(failed, "One failed job is", "# failed jobs are")} in <a href="/jobs?status=failed">Activity</a>.`] : []),
+  ];
+
+  return todayPage({
+    decision: book
+      ? bookDecision(book, `1 of ${books.length} book${books.length === 1 ? "" : "s"} scouted`)
+      : leadDraft
+        ? draftDecision(leadDraft, `1 of ${awaiting} draft${awaiting === 1 ? "" : "s"} waiting`)
+        : null,
+    quiet: Number(counts.total)
+      ? "New drafts appear here as soon as a job finishes."
+      : `No jobs have run yet. ${isChannel ? "Send /scout and a topic" : "Send a brief"} in Telegram to start.`,
+    sections,
+    foot,
+    sig,
+  });
+}
+
+/** One line on where this workspace's site ranks, from the newest check of each search. */
+async function visibilityRow(ws: string): Promise<TodayRow[]> {
   const checks = await db
-    .select({
-      keyword: rankChecks.keyword,
-      position: rankChecks.position,
-      createdAt: rankChecks.createdAt,
-    })
+    .select({ keyword: rankChecks.keyword, position: rankChecks.position, createdAt: rankChecks.createdAt })
     .from(rankChecks)
     .where(eq(rankChecks.tenantSlug, ws))
     .orderBy(desc(rankChecks.createdAt), sql`rowid DESC`)
     .limit(300);
-  const latestByKeyword = new Map<string, { keyword: string; position: number | null }>();
-  for (const c of checks) {
-    if (!latestByKeyword.has(c.keyword)) {
-      latestByKeyword.set(c.keyword, { keyword: c.keyword, position: c.position });
-    }
-  }
-  const ranks = [...latestByKeyword.values()]
-    .sort((a, b) => {
-      if (a.position === null) return b.position === null ? 0 : 1;
-      if (b.position === null) return -1;
-      return a.position - b.position;
-    })
-    .slice(0, 5);
-
-  const sentRows = await db
-    .select({
-      jobId: publications.jobId,
-      channel: publications.channel,
-      adapter: publications.adapter,
-      error: publications.error,
-      publishedAt: publications.publishedAt,
-      prompt: jobs.prompt,
-    })
-    .from(publications)
-    .leftJoin(jobs, eq(jobs.id, publications.jobId))
-    .where(eq(jobs.tenantSlug, ws))
-    .orderBy(desc(publications.publishedAt), sql`publications.rowid DESC`)
-    .limit(5);
-
-  // ── Phase C: the factory strip ──────────────────────────────────────
-  // Every standing topic of THIS workspace: last result + next run.
-  const topics = collectTopics([ws]).map((t) => ({
-    topic: t.topic,
-    kind: t.kind,
-    cadence: t.cadence,
-    lastRunAt: t.lastRunAt,
-    lastStatus: t.lastStatus,
-    lastJobId: t.lastJobId,
-    nextRunAt: t.nextRunAt,
-    active: t.active,
-  }));
-
-  // New in your Library — the five newest artefacts, newest first.
-  const libRows = await db
-    .select({ d: dossiers })
-    .from(dossiers)
-    .innerJoin(jobs, eq(jobs.id, dossiers.jobId))
-    .where(eq(jobs.tenantSlug, ws))
-    .orderBy(desc(dossiers.createdAt))
-    .limit(5);
-
-  // Burmese dossiers still waiting for the narrator (Phase A3) — a real
-  // "needs you" item, because /reviewed is the only way to clear it.
-  const reviewRows = await db
-    .select({ d: dossiers })
-    .from(dossiers)
-    .innerJoin(jobs, eq(jobs.id, dossiers.jobId))
-    .where(
-      and(
-        eq(jobs.tenantSlug, ws),
-        eq(dossiers.kind, "dossier"),
-        eq(dossiers.language, "my"),
-        sql`${dossiers.reviewedAt} IS NULL`
-      )
-    )
-    .orderBy(desc(dossiers.createdAt))
-    .limit(4);
-
-  // Month-to-date spend (global — the LLM bill is not per-workspace).
-  const spend = monthToDate();
-  const budget = budgetState();
-
-  return overviewPage({
-    awaiting: awaitingRows.map(toItem),
-    awaitingTotal: Number(counts.awaiting),
-    failed: failedRows.map(toItem),
-    failedTotal: Number(counts.failed),
-    briefs: Number(counts.briefs),
-    approved: Number(counts.approved),
-    live: Number(counts.live),
-    dry: Number(counts.dry),
-    ranks,
-    sent: sentRows.map((p) => ({
-      jobId: p.jobId,
-      prompt: p.prompt ?? "(job no longer in the database)",
-      channels: p.channel
-        .split(",")
-        .map((c) => c.trim())
-        .filter(Boolean),
-      adapter: p.adapter,
-      error: p.error,
-      publishedAt: p.publishedAt?.getTime() ?? null,
-    })),
-    topics,
-    newInLibrary: libRows.map((r) => ({
-      id: r.d.id,
-      kind: r.d.kind as LibraryKind,
-      topic: r.d.topic,
-      language: r.d.language,
-      reviewedAt: r.d.reviewedAt?.getTime() ?? null,
-      createdAt: r.d.createdAt.getTime(),
-    })),
-    needsReview: reviewRows.map((r) => ({
-      id: r.d.id,
-      topic: r.d.topic,
-      createdAt: r.d.createdAt.getTime(),
-    })),
-    spend,
-    budget,
-    system,
-  });
+  const latest = new Map<string, (typeof checks)[number]>();
+  for (const c of checks) if (!latest.has(c.keyword)) latest.set(c.keyword, c);
+  const all = [...latest.values()];
+  if (!all.length) return [];
+  const ranked = all.filter((c) => c.position !== null).sort((a, b) => a.position! - b.position!);
+  const absent = all.filter((c) => c.position === null).map((c) => c.keyword);
+  const n = all.length;
+  const day = checks[0]!.createdAt.toLocaleDateString("en-GB", { day: "numeric", month: "long", timeZone: "UTC" });
+  return [
+    {
+      href: "/intel",
+      title: ranked.length
+        ? `In the top 10 for ${ranked.length} of ${n} tracked search${n === 1 ? "" : "es"}`
+        : n === 1
+          ? "Not in the top 10 for your tracked search"
+          : `Not in the top 10 for any of your ${n} tracked searches`,
+      note: `${[
+        ...ranked.map((c) => `${c.keyword} (#${c.position})`),
+        ...(ranked.length && absent.length ? [`not ranked: ${absent.join(", ")}`] : absent),
+      ].join(", ")}.`,
+      state: { proof: "record", text: "On record", next: `Checked ${day}` },
+    },
+  ];
 }
 
-async function jobsList(ws: string, filter: string): Promise<string> {
+async function jobsList(ws: string, filter: string, system: Record<string, unknown>): Promise<string> {
   // Order: needs you first, then failures, then the rest — newest first.
   const queue = sql<number>`case ${jobs.status} when 'awaiting_approval' then 0 when 'failed' then 1 else 2 end`;
 
@@ -382,6 +606,19 @@ async function jobsList(ws: string, filter: string): Promise<string> {
     pubsByJob.set(p.jobId, arr);
   }
 
+  const topics = collectTopics([ws]).map((t) => ({
+    topic: t.topic,
+    kind: t.kind,
+    cadence: t.cadence,
+    lastRunAt: t.lastRunAt,
+    lastStatus: t.lastStatus,
+    lastJobId: t.lastJobId,
+    nextRunAt: t.nextRunAt,
+    active: t.active,
+  }));
+  const spend = monthToDate();
+  const budget = budgetState();
+
   return jobsPage(
     rows.map((j) => ({
       id: j.id,
@@ -394,7 +631,8 @@ async function jobsList(ws: string, filter: string): Promise<string> {
       error: j.error,
       pubs: pubsByJob.get(j.id) ?? [],
     })),
-    filter
+    filter,
+    { topics, spend, budget, system }
   );
 }
 
@@ -434,6 +672,11 @@ async function jobDetail(ws: string, id: string): Promise<Detail> {
       updatedAt: row.updatedAt.getTime(),
       error: row.error,
       brief,
+      ...(row.type === "create" && pkg ? {
+            evidence: draftEvidence(evidenceFor(postSources(row))),
+            claims: claimProofs(postClaims(row, pkg as PostText)),
+            canCheck: postClaims(row, pkg as PostText).some(isOpen),
+          } : {}),
       pkg: row.type === "create" ? pkg : null,
       images: jobImages(row.tenantSlug, row.id),
       approvals: approvalRows.map((a) => ({
@@ -468,6 +711,7 @@ async function researchList(ws: string): Promise<string> {
       jobId: b.brief.jobId,
       topic: b.brief.topic,
       createdAt: b.brief.createdAt.getTime(),
+      sourced: hasQuotedEvidence(parseJson(b.brief.briefJson)),
     }))
   );
 }
@@ -492,103 +736,55 @@ async function researchDetail(ws: string, id: string): Promise<Detail> {
   };
 }
 
-/** Library: this workspace's artefacts (dossier | scout | episode), newest first. */
+/** Library: this workspace's artefacts (dossier | scout | episode | research), newest first. */
 async function libraryList(ws: string): Promise<string> {
-  const tenant = loadTenant(ws);
-  const isChannel = tenant.brand.kind === "channel";
-  const channel = tenant.channel ?? null;
-  const now = new Date();
-  const rows = await db
-    .select({ d: dossiers })
-    .from(dossiers)
-    .innerJoin(jobs, eq(jobs.id, dossiers.jobId))
-    .where(eq(jobs.tenantSlug, ws))
-    .orderBy(desc(dossiers.createdAt))
-    .limit(300);
-
-  const bookByJob = new Map<string, ReturnType<typeof shelfBooks>[number]>();
-  if (isChannel) {
-    for (const b of shelfBooks(ws)) {
-      if (b.jobId && !bookByJob.has(b.jobId)) bookByJob.set(b.jobId, b);
-    }
-  }
-
-  const items: LibraryItem[] = rows.map((r) => {
-    let nextCommand: string | undefined;
-    if (isChannel) {
-      if (r.d.kind === "dossier" && r.d.language === "my" && !r.d.reviewedAt) {
-        nextCommand = `/reviewed ${r.d.id}`;
-      } else if (r.d.kind === "scout") {
-        nextCommand = `/episode ${r.d.jobId} #1`;
-      } else if (r.d.kind === "episode") {
-        const book = bookByJob.get(r.d.jobId);
-        if (book) {
-          const step = nextStep(book, channel, now);
-          if (step.kind === "command") nextCommand = step.command;
-        }
-      }
-    }
-    return {
+  const [rows, briefRows, domainDates] = await Promise.all([
+    db
+      .select({ d: dossiers })
+      .from(dossiers)
+      .innerJoin(jobs, eq(jobs.id, dossiers.jobId))
+      .where(eq(jobs.tenantSlug, ws))
+      .orderBy(desc(dossiers.createdAt), sql`dossiers.rowid DESC`)
+      .limit(300),
+    db
+      .select({ b: researchBriefs })
+      .from(researchBriefs)
+      .innerJoin(jobs, eq(jobs.id, researchBriefs.jobId))
+      .where(eq(jobs.tenantSlug, ws))
+      .orderBy(desc(researchBriefs.createdAt), sql`research_briefs.rowid DESC`)
+      .limit(300),
+    domainDatesFor(ws),
+  ]);
+  const items: LibraryItem[] = [
+    ...rows.map((r) => ({
       id: r.d.id,
       jobId: r.d.jobId,
       kind: r.d.kind as LibraryKind,
       topic: r.d.topic,
       language: r.d.language,
-      reviewedAt: r.d.reviewedAt?.getTime() ?? null,
-      ...(nextCommand ? { nextCommand } : {}),
+      state: stateOf(r.d, domainDates),
       createdAt: r.d.createdAt.getTime(),
-    };
-  });
-  return libraryPage(items, isChannel);
+    })),
+    ...briefRows.map((r) => ({
+      id: r.b.id,
+      jobId: r.b.jobId,
+      kind: "research" as LibraryKind,
+      topic: r.b.topic,
+      language: "en" as const,
+      state: briefState(r.b.briefJson),
+      createdAt: r.b.createdAt.getTime(),
+    })),
+  ].sort((a, b) => b.createdAt - a.createdAt);
+  return libraryPage(groupVersions(items));
 }
 
-/** Phase D: the Book Shelf — channel workspaces only, read-only. */
-async function shelfList(ws: string): Promise<string> {
-  const tenant = loadTenant(ws);
-  const channel = tenant.channel ?? null;
-  const now = new Date();
-  const rows = shelfBooks(ws);
-
-  // Scoped artefact lookup (dossier/scout/episode) for links on the shelf.
-  const artefactRows = await db
-    .select({ id: dossiers.id, jobId: dossiers.jobId, kind: dossiers.kind })
-    .from(dossiers)
-    .innerJoin(jobs, eq(jobs.id, dossiers.jobId))
-    .where(eq(jobs.tenantSlug, ws))
-    .orderBy(desc(dossiers.createdAt));
-  const artefactByJob = new Map<string, { id: string; kind: string }>();
-  for (const r of artefactRows) {
-    if (!artefactByJob.has(r.jobId)) {
-      artefactByJob.set(r.jobId, { id: r.id, kind: r.kind });
-    }
-  }
-
-  const items: ShelfItem[] = rows.map((b) => {
-    // Recomputed here, not read from a stored flag: stale verification
-    // ages the book back to `unknown` between visits (amendment 2).
-    const decision = readingDecision(b.rights, channel, now);
-    const artefact = b.jobId ? artefactByJob.get(b.jobId) : undefined;
-    const assets = b.jobId ? jobImages(ws, b.jobId) : [];
-    const cover = assets.find((a) => /cover/i.test(a.name)) ?? assets[0];
-    return {
-      id: b.id,
-      title: b.title,
-      author: b.author,
-      stage: b.stage,
-      sourceUrl: b.sourceUrl,
-      scoutRank: b.scoutRank,
-      rightsStatus: decision.status,
-      mode: decision.mode,
-      reason: decision.reason,
-      next: nextStep(b, channel, now),
-      ...(artefact
-        ? { artefactLink: { href: `/dossiers/${artefact.id}`, label: artefact.kind } }
-        : {}),
-      ...(cover ? { coverUrl: cover.url } : {}),
-      updatedAt: b.updatedAt.getTime(),
-    };
-  });
-  return shelfPage(items, tenant.brand.name);
+/** Books: channel workspaces only. No key = the list. */
+async function booksHtml(ws: string, key?: string): Promise<string | null> {
+  if (loadTenant(ws).kind !== "channel") return null;
+  const books = await booksOf(ws);
+  if (!key) return booksPage(books);
+  const book = books.find((b) => b.key === key);
+  return book ? bookPage(book, loadTenant(ws).channel ?? null) : null;
 }
 
 /** One artefact's present view — payload straight from the dossiers row. */
@@ -610,22 +806,8 @@ async function libraryDetail(ws: string, id: string): Promise<Detail> {
     payload = {};
   }
   let reliability: ReliabilityReport | undefined;
+  const domainDates = await domainDatesFor(ws);
   if (row.d.kind === "dossier") {
-    const regRows = await db
-      .select({
-        domain: sourceRegistry.domain,
-        firstSeen: sourceRegistry.firstSeen,
-        lastSeen: sourceRegistry.lastSeen,
-      })
-      .from(sourceRegistry)
-      .where(eq(sourceRegistry.tenantSlug, ws));
-    const domainDates: Record<string, DomainDates> = {};
-    for (const r of regRows) {
-      domainDates[r.domain.trim().toLowerCase().replace(/^www\./, "")] = {
-        firstSeen: r.firstSeen,
-        lastSeen: r.lastSeen,
-      };
-    }
     reliability = computeReliability(
       {
         findings: Array.isArray(payload.findings)
@@ -649,6 +831,10 @@ async function libraryDetail(ws: string, id: string): Promise<Detail> {
         topic: row.d.topic,
         language: row.d.language,
         reviewedAt: row.d.reviewedAt?.getTime() ?? null,
+        state: stateOf(row.d, domainDates),
+        fileReady: isFile(
+          resolve(OUTPUT_ROOT, ws, row.d.jobId, row.d.kind === "episode" ? "cover.png" : "dossier.pdf")
+        ),
         createdAt: row.d.createdAt.getTime(),
       },
       payload,
@@ -758,9 +944,7 @@ async function intelPageHtml(ws: string): Promise<string> {
     views.push({
       tenantSlug: slug,
       site: cfg?.site ?? "",
-      scheduleNote: cfg
-        ? `competitors every ${cfg.schedule.competitorsHours}h · ranks every ${cfg.schedule.ranksHours}h · digest every ${cfg.schedule.digestHours}h`
-        : "intelligence.yaml missing — showing recorded data only",
+      scheduleNote: "",
       ranks,
       competitors: [...latestByUrl.values()].map((s) => ({
         name: s.name,
@@ -905,48 +1089,58 @@ export function createHandler(getSystem: SystemInfo) {
 
       if (!authed) {
         if (path === "/") return html(res, 200, loginPage());
+        if (path.startsWith("/api/")) return json(res, 401, { error: "unauthorized" });
         return redirect(res, "/");
+      }
+
+      if (path === "/static/app.js" && req.method === "GET") {
+        // no-cache: a redeploy must never pair new markup with an old script.
+        res.writeHead(200, {
+          "content-type": "text/javascript; charset=utf-8",
+          "cache-control": "private, no-cache",
+          "x-content-type-options": "nosniff",
+        });
+        res.end(APP_JS);
+        return;
       }
 
       // Every page renders against the workspace this session switched to.
       const ws = activeWorkspace(req.headers.cookie);
+
+      // JSON for app.js: same session, same workspace scope as the pages.
+      if (path === "/api/pulse" && req.method === "GET") {
+        return json(res, 200, { sig: pulseSig(ws) });
+      }
+      if (path === "/api/search" && req.method === "GET") {
+        return json(res, 200, { items: await searchIndex(ws) });
+      }
+
       setActiveTenant(ws);
 
       if (path === "/" && req.method === "GET") {
-        return html(res, 200, await overview(ws, getSystem()));
+        return html(res, 200, await today(ws));
       }
 
       if (path === "/library" && req.method === "GET") {
         return html(res, 200, await libraryList(ws));
       }
 
-      // Phase D: the Book Shelf — channel workspaces only (404 elsewhere).
-      if (path === "/shelf" && req.method === "GET") {
-        try {
-          const tenant = loadTenant(ws);
-          if (tenant.brand.kind !== "channel") {
-            return html(
+      const bookMatch = path.match(/^\/books(?:\/([a-f0-9]+))?$/);
+      if (bookMatch && req.method === "GET") {
+        const page = await booksHtml(ws, bookMatch[1]);
+        return page
+          ? html(res, 200, page)
+          : html(
               res,
               404,
-              errorPage(
-                404,
-                "No Shelf here",
-                "The Book Shelf belongs to a channel workspace (brand kind: channel).",
-                "/",
-                "Back to Today"
-              )
+              bookMatch[1]
+                ? errorPage(404, "Book not found", "No scouted book at this address in this workspace.", "/books", "Back to Books")
+                : errorPage(404, "No books here", "Books belong to a channel workspace.")
             );
-          }
-          return html(res, 200, await shelfList(ws));
-        } catch (err) {
-          console.error(`[web] /shelf failed:`, err);
-          return html(
-            res,
-            500,
-            errorPage(500, "Shelf unavailable", "The shelf could not be read — see the server log.", "/", "Back to Today")
-          );
-        }
       }
+      // Old addresses, still in bookmarks and earlier Telegram messages.
+      if (path === "/shelf") return redirect(res, "/books");
+      if (path === "/guide") return redirect(res, "/help");
 
       // Session-scoped workspace switch: read-only, just re-scopes the views.
       const wsMatch = path.match(/^\/workspace\/([A-Za-z0-9_-]+)$/);
@@ -983,14 +1177,20 @@ export function createHandler(getSystem: SystemInfo) {
         return dossierPdf(res, row);
       }
 
+      // Canonical library artefact route is /dossiers/:id — redirect /library/:id.
+      const libRedirect = path.match(/^\/library\/([A-Za-z0-9_-]+)$/);
+      if (libRedirect && req.method === "GET") {
+        return redirect(res, `/dossiers/${libRedirect[1]!}`);
+      }
+
       if (path === "/jobs" && req.method === "GET") {
         const filter = url.searchParams.get("status") ?? "all";
-        return html(res, 200, await jobsList(ws, filter));
+        return html(res, 200, await jobsList(ws, filter, getSystem()));
       }
 
       const jobMatch = path.match(/^\/jobs\/([A-Za-z0-9_-]+)$/);
       if (jobMatch && req.method === "GET") {
-        return sendDetail(res, await jobDetail(ws, jobMatch[1]!), "Job", "/jobs", "Work");
+        return sendDetail(res, await jobDetail(ws, jobMatch[1]!), "Job", "/jobs", "Activity");
       }
 
       if (path === "/research" && req.method === "GET") {
@@ -1004,6 +1204,10 @@ export function createHandler(getSystem: SystemInfo) {
 
       if (path === "/intel" && req.method === "GET") {
         return html(res, 200, await intelPageHtml(ws));
+      }
+
+      if (path === "/help" && req.method === "GET") {
+        return html(res, 200, helpPage(ws));
       }
 
       html(

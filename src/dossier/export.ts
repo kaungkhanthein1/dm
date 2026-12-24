@@ -21,6 +21,17 @@ function htmlEscape(s: string): string {
     .replace(/"/g, "&quot;");
 }
 
+/** Link web addresses only; anything else is printed as plain text. */
+function link(url: string, label: string): string {
+  const text = htmlEscape(label);
+  return /^https?:\/\//i.test(url) ? `<a href="${htmlEscape(url)}">${text}</a>` : text;
+}
+
+/** Safe inside a quoted CSS string that sits in a <style> element. */
+function cssString(s: string): string {
+  return s.replace(/["\\<>\n\r]/g, " ");
+}
+
 export function dossierToMarkdown(
   d: Dossier,
   tenant: Tenant,
@@ -111,41 +122,60 @@ export function dossierToHtml(
 ): string {
   const c = tenant.brand.visual.colors;
   const font = `${tenant.brand.visual.font}, ${d.language === "my" ? "Noto Sans Myanmar, " : ""}sans-serif`;
-  const reliabilityBanner = reliability.thin
-    ? `  <div class="draft">Thin — not presentation-ready: ${htmlEscape(
-        reliability.reasons.join("; ")
-      )}.</div>\n`
-    : "";
-  const reliabilityPanel = `  <section class="reliability"><strong>Reliability:</strong> ${reliability.independentDomains} independent domain${reliability.independentDomains === 1 ? "" : "s"} · tiers: ${htmlEscape(formatTiers(reliability.sourcesByTier))} · freshness: ${htmlEscape(reliability.freshnessRange.label)} · single-source claims: ${Math.round(reliability.singleSourceShare * 100)}% (${reliability.singleSourceClaims}/${reliability.totalClaims}) · <strong>${reliability.thin ? "thin" : "meets threshold"}</strong></section>\n`;
+  const isDraft = d.language === "my" && !reviewed;
+  const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+  const banners = [
+    reliability.thin
+      ? `<div class="draft">Thin — not presentation-ready: ${htmlEscape(reliability.reasons.join("; "))}.</div>`
+      : "",
+    isDraft
+      ? `<div class="draft">Draft: needs narrator review. Not presentation-ready until the narrator approves it.</div>`
+      : "",
+  ].join("");
+
+  const facts = [
+    ["Independent domains", String(reliability.independentDomains)],
+    ["Single-source claims", `${reliability.singleSourceClaims} of ${reliability.totalClaims}`],
+    ["Sources by tier", formatTiers(reliability.sourcesByTier)],
+    ["Freshness", reliability.freshnessRange.label],
+  ]
+    .map(([k, v]) => `<div><dt>${k}</dt><dd>${htmlEscape(v!)}</dd></div>`)
+    .join("");
+
+  // Evidence points at its numbered source; the full address is printed once,
+  // in Sources. A page that is not in that list keeps its address here.
+  const cite = (url: string): string => {
+    const ref = d.references.find((r) => r.url === url);
+    return ref
+      ? `Source ${ref.rank}: ${link(url, ref.domain)}`
+      : `<span class="url">${link(url, url)}</span>`;
+  };
   const findings = d.findings.length
-    ? d.findings
+    ? `<ol class="findings">${d.findings
         .map(
-          (f, i) => `<li class="finding">
-      <p class="claim"><span class="n">${i + 1}.</span> ${htmlEscape(f.claim)}
-        <span class="tag">${f.confidence}${f.singleSource ? " · single source" : ""}</span></p>
+          (f) => `<li>
+      <p class="claim">${htmlEscape(f.claim)}</p>
+      <p class="tags"><span>${f.confidence} confidence</span>${f.singleSource ? "<span>single source</span>" : ""}</p>
       ${f.evidence
-        .map(
-          (e) =>
-            `<blockquote>“${htmlEscape(e.excerpt)}”<cite>${htmlEscape(e.url)}</cite></blockquote>`
-        )
+        .map((e) => `<blockquote>“${htmlEscape(e.excerpt)}”<cite>${cite(e.url)}</cite></blockquote>`)
         .join("")}
     </li>`
         )
-        .join("\n")
+        .join("\n")}</ol>`
     : `<p class="muted">No verified findings — nothing to claim yet.</p>`;
 
   const refs = d.references.length
-    ? d.references
+    ? `<ol class="refs">${d.references
         .map(
-          (r) => `<li>
-      <strong>${htmlEscape(r.domain)}</strong>
-      <span class="score">${r.authorityScore}/100</span>
+          (r) => `<li value="${r.rank}">
+      <strong>${htmlEscape(r.domain)}</strong> <span class="score">${r.authorityScore}/100</span>
       <span class="why">${htmlEscape(r.why)}</span>
-      <span class="url">${htmlEscape(r.url)}</span>
+      <span class="url">${link(r.url, r.url)}</span>
     </li>`
         )
-        .join("\n")
-    : `<li class="muted">No cited sources.</li>`;
+        .join("\n")}</ol>`
+    : `<p class="muted">No cited sources.</p>`;
 
   const samples = d.samples.items
     .map(
@@ -156,71 +186,88 @@ export function dossierToHtml(
     )
     .join("\n");
 
+  // White paper with dark ink; the brand palette is kept to the title block and
+  // thin accents, because brand accents are too light to read as text on white.
   return `<!doctype html>
 <html lang="${d.language}">
 <head>
 <meta charset="utf-8">
-<title>${htmlEscape(d.topic)} · dossier</title>
+<title>${htmlEscape(d.topic)} - dossier${isDraft ? " - DRAFT" : ""}</title>
 <style>
 ${fontFaceCss(font)}
+  @page {
+    size: A4;
+    margin: 16mm 17mm 19mm;
+    @bottom-left { content: "${cssString(tenant.brand.name)}${isDraft ? " · DRAFT" : ""}"; font-family: ${font}; font-size: 8pt; color: #5b6470; }
+    @bottom-right { content: counter(page) " / " counter(pages); font-family: ${font}; font-size: 8pt; color: #5b6470; }
+  }
   * { margin: 0; padding: 0; box-sizing: border-box; }
   body {
     font-family: ${font};
-    color: ${c.text};
-    background: ${c.bg};
-    line-height: ${d.language === "my" ? 1.9 : 1.6};
-    font-size: 12.5pt;
-    padding: 48px 56px;
+    color: #1b2026;
+    background: #fff;
+    line-height: ${d.language === "my" ? 1.85 : 1.55};
+    font-size: 10.5pt;
+    orphans: 3;
+    widows: 3;
+    overflow-wrap: anywhere;
   }
-  h1 { font-size: 26pt; line-height: 1.25; margin-bottom: 6px; color: ${c.primary}; }
-  .meta { color: ${c.muted}; font-size: 10.5pt; margin-bottom: 28px; }
-  h2 { font-size: 15pt; margin: 26px 0 10px; padding-bottom: 5px; border-bottom: 2px solid ${c.surface}; }
-  h3 { font-size: 12.5pt; margin-bottom: 4px; }
-  p { margin-bottom: 8px; }
-  .summary { font-size: 13pt; }
-  ol, ul { margin: 0 0 0 20px; }
-  li { margin-bottom: 9px; }
-  .finding .claim { font-weight: 600; }
-  .tag { color: ${c.muted}; font-weight: 400; font-size: 10pt; }
-  blockquote { margin: 5px 0 5px 18px; padding-left: 10px; border-left: 3px solid ${c.primary}; color: ${c.muted}; font-size: 11pt; }
-  cite { display: block; font-style: normal; font-size: 9.5pt; word-break: break-all; }
-  .score { color: ${c.primary}; font-weight: 700; margin-left: 8px; }
-  .why { display: block; color: ${c.muted}; font-size: 10.5pt; }
-  .url { display: block; font-size: 9.5pt; word-break: break-all; color: ${c.muted}; }
-  .sample { background: ${c.surface}; border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; }
+  header { background: ${c.bg}; color: ${c.text}; border-left: 5px solid ${c.primary}; border-radius: 6px; padding: 20px 24px; margin-bottom: 16px; }
+  h1 { font-size: 21pt; line-height: ${d.language === "my" ? 1.45 : 1.25}; text-wrap: balance; }
+  .meta { color: ${c.muted}; font-size: 9.5pt; margin-bottom: 4px; }
+  h2 { font-size: 13.5pt; line-height: 1.4; margin: 24px 0 10px; padding-bottom: 4px; border-bottom: 2px solid ${c.primary}; }
+  h3 { font-size: 11pt; margin-bottom: 3px; }
+  /* A heading never sits alone at the foot of a page; one item never splits. */
+  h1, h2, h3, .claim, .tags { break-after: avoid; }
+  header, .draft, .facts, li, blockquote, .sample { break-inside: avoid; }
+  ol, ul { padding-left: 20px; }
+  li { margin-bottom: 7px; }
+  li::marker { font-weight: 700; }
+  .findings li { margin-bottom: 14px; }
+  .claim { font-weight: 650; }
+  .tags { margin: 3px 0 5px; }
+  .tags span { display: inline-block; margin-right: 5px; padding: 0 7px; border: 1px solid #cfd5db; border-radius: 9px; color: #4a535d; font-size: 8.5pt; line-height: 1.7; }
+  blockquote { margin: 6px 0; padding-left: 10px; border-left: 3px solid ${c.primary}; color: #3c444d; font-size: 9.5pt; }
+  cite { display: block; font-style: normal; font-size: 8.5pt; color: #5b6470; }
+  a { color: inherit; }
+  .score, .why, .url { color: #5b6470; font-size: 8.5pt; }
+  .why, .url { display: block; }
+  .refs { columns: 2; column-gap: 26px; line-height: 1.5; }
+  .facts { display: grid; grid-template-columns: repeat(4, auto); gap: 6px 20px; margin: 0 0 4px; padding: 10px 14px; border: 1px solid #dde2e7; border-radius: 6px; line-height: 1.45; }
+  dt { color: #5b6470; font-size: 8.5pt; }
+  dd { font-weight: 600; font-size: 9.5pt; }
+  .sample { background: #f5f6f8; border-radius: 6px; padding: 12px 14px; margin-bottom: 10px; }
   .notes { white-space: pre-wrap; }
-  .muted { color: ${c.muted}; }
-  .draft { margin: 0 0 22px; padding: 12px 16px; border-radius: 10px; border: 2px solid #b45309; background: #fef3c7; color: #7c2d12; font-weight: 700; font-size: 12pt; }
-  footer { margin-top: 30px; padding-top: 12px; border-top: 1px solid ${c.surface}; color: ${c.muted}; font-size: 9.5pt; }
+  .muted { color: #5b6470; }
+  .draft { margin: 0 0 12px; padding: 9px 14px; border-radius: 6px; border: 1.5px solid #b45309; background: #fef3c7; color: #7c2d12; font-weight: 700; font-size: 10pt; }
+  footer { margin-top: 20px; color: #5b6470; font-size: 8.5pt; }
 </style>
 </head>
 <body>
-  <h1>${htmlEscape(d.topic)}</h1>
-  <div class="meta">Dossier · ${d.language === "my" ? "Burmese (my)" : "English (en)"} · ${htmlEscape(tenant.brand.name)}</div>
-${reliabilityBanner}${reliabilityPanel}${
-  d.language === "my" && !reviewed
-    ? `  <div class="draft">Draft: needs narrator review — not presentation-ready until the narrator approves it.</div>\n`
-    : ""
-}
+  <header>
+    <p class="meta">${htmlEscape(tenant.brand.name)} · Research dossier</p>
+    <h1>${htmlEscape(d.topic)}</h1>
+  </header>
+  ${banners}
+  <dl class="facts reliability">${facts}</dl>
+
   <h2>Summary</h2>
-  <p class="summary">${htmlEscape(d.summary)}</p>
-
-  <h2>Key findings</h2>
-  <ol>${findings}</ol>
-
-  <h2>Top references</h2>
-  <ol>${refs}</ol>
+  <p>${htmlEscape(d.summary)}</p>
 
   <h2>Talking points</h2>
   <ul>${d.talkingPoints.map((t) => `<li>${htmlEscape(t)}</li>`).join("")}</ul>
 
-  <h2>Ready-to-use samples (${d.samples.kind})</h2>
-  ${samples}
+  <h2>Key findings</h2>
+  ${findings}
 
-  <h2>Notes</h2>
-  <p class="notes">${htmlEscape(d.notes) || '<span class="muted">—</span>'}</p>
+  ${samples ? `<h2>Ready-to-use samples</h2>\n  ${samples}` : ""}
 
-  <footer>Generated by DM Agent from verified sources · ${d.references.length} references · ${d.findings.length} findings</footer>
+  ${d.notes.trim() ? `<h2>Notes and caveats</h2>\n  <p class="notes">${htmlEscape(d.notes.trim())}</p>` : ""}
+
+  <h2>Sources</h2>
+  ${refs}
+
+  <footer>Generated by DM Agent · ${plural(d.findings.length, "finding")} · ${plural(d.references.length, "source")}</footer>
 </body>
 </html>`;
 }
@@ -234,7 +281,8 @@ export interface DossierExport {
 export async function exportDossier(
   d: Dossier,
   tenant: Tenant,
-  jobId: string
+  jobId: string,
+  reviewed = false
 ): Promise<DossierExport> {
   const outDir = jobOutputDir(tenant.slug, jobId);
   mkdirSync(outDir, { recursive: true });
@@ -243,7 +291,7 @@ export async function exportDossier(
   writeFileSync(mdPath, dossierToMarkdown(d, tenant), "utf8");
 
   const pdfPath = resolve(outDir, "dossier.pdf");
-  const html = dossierToHtml(d, tenant);
+  const html = dossierToHtml(d, tenant, reviewed);
   let browser: Browser | null = null;
   try {
     browser = await chromium.launch({
@@ -255,9 +303,9 @@ export async function exportDossier(
     await page.evaluate("document.fonts.ready.then(() => undefined)");
     await page.pdf({
       path: pdfPath,
-      format: "A4",
+      // Size, margins and page numbers come from the sheet's own @page rule.
+      preferCSSPageSize: true,
       printBackground: true,
-      margin: { top: "0", bottom: "0", left: "0", right: "0" },
     });
   } finally {
     if (browser) {

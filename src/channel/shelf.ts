@@ -15,6 +15,8 @@ import type { ScoutReport, ScoutBook } from "./scout.js";
  *    recomputed from the rights record at decision time — verification
  *    that has gone stale ages to `unknown`, so a book can fall out of
  *    eligibility between two visits;
+ *  - `script_ready` and beyond also need every rights item checked by the
+ *    operator (/check): the rights record above is AI-written;
  *  - a re-scout refreshes rights/source/rank but NEVER resets the stage;
  *  - unknown/in-copyright books stay `commentary only` for ever.
  */
@@ -180,6 +182,8 @@ export function shelveReport(
   return { created, updated };
 }
 
+const notChecked = (open: readonly string[]): string => `not checked by you yet: ${open.join(", ")}`;
+
 export type StageResult =
   | { ok: true; stage: BookStage }
   | { ok: false; reason: string };
@@ -192,6 +196,8 @@ export function advanceStage(
   book: ShelfBook,
   to: string,
   channel: ChannelRights,
+  /** Rights items the operator has not passed, from openRights(). Required, so no caller can skip it. */
+  open: readonly string[],
   now: Date = new Date()
 ): StageResult {
   if (!isStage(to)) {
@@ -219,6 +225,7 @@ export function advanceStage(
         reason: `${decision.mode.replace("-", " ")}: ${decision.reason} — "${book.title}" cannot reach "${to}"`,
       };
     }
+    if (open.length) return { ok: false, reason: notChecked(open) };
   }
   return { ok: true, stage: to };
 }
@@ -301,6 +308,7 @@ export type NextStep =
 export function nextStep(
   book: ShelfBook,
   channel: ChannelRights,
+  open: readonly string[],
   now: Date = new Date()
 ): NextStep {
   if (book.stage === "published") return { kind: "done" };
@@ -319,6 +327,7 @@ export function nextStep(
   if (!decision.allowed) {
     return { kind: "blocked", reason: `${decision.mode.replace("-", " ")} — ${decision.reason}` };
   }
+  if (open.length) return { kind: "blocked", reason: notChecked(open) };
   return { kind: "command", command: `/stage ${book.id} ${next}` };
 }
 

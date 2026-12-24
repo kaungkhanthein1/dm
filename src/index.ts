@@ -22,7 +22,7 @@ import { chromium } from "playwright";
  */
 setDefaultAutoSelectFamily(false);
 import { env, ADMIN_CHAT_ID } from "./config.js";
-import { enqueue, syncTenants } from "./jobs/runner.js";
+import { enqueue, recoverInterruptedJobs, syncTenants } from "./jobs/runner.js";
 import { createBot } from "./telegram/bot.js";
 import { splitMessage } from "./telegram/format.js";
 import { setBudgetNotifier } from "./cost/usage.js";
@@ -32,6 +32,7 @@ import { startBackupScheduler, stopBackupScheduler } from "./db/backup.js";
 import { listTenants, loadTenant, defaultTenantSlug } from "./tenants/loader.js";
 import { searchEnabled } from "./research/search.js";
 import { createHandler } from "./web/server.js";
+import { activeAdapters } from "./publishers/index.js";
 
 /**
  * Boot state, reported by the health endpoint.
@@ -365,6 +366,18 @@ async function main(): Promise<void> {
       console.error("   Check TELEGRAM_BOT_TOKEN in .env (get a fresh token from @BotFather).");
       process.exit(1);
     });
+
+  console.log(`📤 publishing (PUBLISHER=${env.PUBLISHER}): ${activeAdapters().join(" → ")}`);
+
+  // Jobs cut off by the last shutdown. After createBot(), which registers
+  // the delivery handlers, and before the schedulers look for due topics.
+  void recoverInterruptedJobs()
+    .then(({ rerun, failed }) => {
+      if (rerun.length + failed.length > 0) {
+        console.log(`[jobs] after restart: ${rerun.length} rerun, ${failed.length} failed`);
+      }
+    })
+    .catch((err) => console.error("[jobs] restart recovery failed:", err));
 
   // Tier A: competitor watch, rank tracking and the daily digest. Alerts go
   // to the same admin chat the bot uses; the digest is queued as a normal

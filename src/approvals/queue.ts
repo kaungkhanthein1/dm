@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { jobs, approvals, publications, type Job } from "../db/schema.js";
-import { publishAssets, type PublishResult } from "../publishers/index.js";
+import { activeAdapters, publishAssets, type PublishResult } from "../publishers/index.js";
 import { loadTenant } from "../tenants/loader.js";
 import type { ContentPackage } from "../content/copywriter.js";
 
@@ -38,9 +38,63 @@ export interface ApproveOutcome {
   published: boolean;
 }
 
+/** Jobs publishing right now, so a retry can never overlap the first attempt. */
+const publishing = new Set<string>();
+
+/**
+ * Run the enabled adapters except `skip`, recording each attempt. The row is
+ * written as failed BEFORE the call and corrected after it: if the process
+ * dies mid-post, the attempt stays visible as "outcome unknown".
+ */
+async function publishJob(
+  job: Job,
+  pkg: ContentPackage,
+  imagePaths: string[],
+  skip: ReadonlySet<string>
+): Promise<{ results: PublishResult[]; ok: boolean }> {
+  publishing.add(job.id);
+  try {
+    let rowId = "";
+    return await publishAssets(
+      { job, tenant: loadTenant(job.tenantSlug), pkg, imagePaths },
+      {
+        skip,
+        onStart: (adapter) => {
+          rowId = randomUUID().slice(0, 8);
+          db.insert(publications)
+            .values({
+              id: rowId,
+              jobId: job.id,
+              channel: pkg.channels.map((c) => c.channel).join(","),
+              adapter,
+              status: "failed",
+              error: "interrupted, outcome unknown: check the page before retrying",
+            })
+            .run();
+        },
+        onResult: (r) => {
+          db.update(publications)
+            .set({
+              status: r.ok ? "published" : "failed",
+              externalId: r.externalId ?? null,
+              payloadJson: JSON.stringify({ detail: r.detail }),
+              error: r.ok ? null : r.detail,
+              publishedAt: r.ok ? new Date() : null,
+            })
+            .where(eq(publications.id, rowId))
+            .run();
+        },
+      }
+    );
+  } finally {
+    publishing.delete(job.id);
+  }
+}
+
 /**
  * ✅ Approve & Publish
- * awaiting_approval → approved → published (or back to approved with errors).
+ * awaiting_approval → approved → published. If any adapter fails the job
+ * stays `approved`, and `retryPublish` picks it up from there.
  */
 export async function approveAndPublish(
   jobId: string,
@@ -54,36 +108,53 @@ export async function approveAndPublish(
       `Job ${jobId} is "${job.status}", expected "awaiting_approval"`
     );
   }
-  const tenant = loadTenant(job.tenantSlug);
 
   recordApproval(jobId, "approve", chatId);
   setStatus(jobId, "approved");
 
-  const { results, ok } = await publishAssets({
-    job,
-    tenant,
-    pkg,
-    imagePaths,
-  });
+  const { results, ok } = await publishJob(job, pkg, imagePaths, new Set());
+  if (ok) setStatus(jobId, "published");
+  return { job: requireJob(jobId), results, published: ok };
+}
 
-  for (const r of results) {
-    db.insert(publications)
-      .values({
-        id: randomUUID().slice(0, 8),
-        jobId,
-        channel: pkg.channels.map((c) => c.channel).join(","),
-        adapter: r.adapter,
-        status: r.ok ? "published" : "failed",
-        externalId: r.externalId ?? null,
-        payloadJson: JSON.stringify({ detail: r.detail }),
-        error: r.ok ? null : r.detail,
-        publishedAt: r.ok ? new Date() : null,
-      })
-      .run();
+/**
+ * 🔁 Retry an approved job whose publish failed or was interrupted.
+ * Adapters that already succeeded are never run again, so nothing is posted
+ * twice. The job is `published` only once no failed adapter is left.
+ */
+export async function retryPublish(
+  jobId: string,
+  pkg: ContentPackage,
+  imagePaths: string[]
+): Promise<ApproveOutcome> {
+  const job = requireJob(jobId);
+  if (job.status !== "approved") {
+    throw new ApprovalError(
+      `Job ${jobId} is "${job.status}", only an approved job with a failed publish can be retried`
+    );
+  }
+  if (publishing.has(jobId)) {
+    throw new ApprovalError(`Job ${jobId} is still publishing, wait for its result`);
   }
 
-  setStatus(jobId, ok ? "published" : "approved");
-  return { job: requireJob(jobId), results, published: ok };
+  const rows = db.select().from(publications).where(eq(publications.jobId, jobId)).all();
+  const done = new Set(rows.filter((r) => r.status === "published").map((r) => r.adapter));
+  const enabled = activeAdapters();
+  // Failed earlier but switched off since: cannot be retried, must not be
+  // reported as published either.
+  const blocked = [...new Set(rows.map((r) => r.adapter))].filter(
+    (a) => !done.has(a) && !enabled.includes(a)
+  );
+  if (blocked.length > 0 && enabled.every((a) => done.has(a))) {
+    throw new ApprovalError(
+      `Job ${jobId}: ${blocked.join(", ")} failed earlier and is switched off now. Check PUBLISHER and its tokens, then retry.`
+    );
+  }
+
+  const { results, ok } = await publishJob(job, pkg, imagePaths, done);
+  const published = ok && blocked.length === 0;
+  if (published) setStatus(jobId, "published");
+  return { job: requireJob(jobId), results, published };
 }
 
 /** 💾 Save Draft — archived locally, never published. */
@@ -140,6 +211,7 @@ export function regenerateCopy(jobId: string): string {
     input = {};
   }
   input.regenerateOf = job.id;
+  delete input.recovered; // the child gets its own restart recovery
 
   db.insert(jobs)
     .values({
