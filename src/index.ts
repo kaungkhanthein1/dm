@@ -25,6 +25,7 @@ import { env, ADMIN_CHAT_ID } from "./config.js";
 import { enqueue, syncTenants } from "./jobs/runner.js";
 import { createBot } from "./telegram/bot.js";
 import { splitMessage } from "./telegram/format.js";
+import { setBudgetNotifier } from "./cost/usage.js";
 import { startScheduler } from "./intel/scheduler.js";
 import { startTopicScheduler, stopTopicScheduler } from "./jobs/scheduler.js";
 import { listTenants, loadTenant, defaultTenantSlug } from "./tenants/loader.js";
@@ -334,6 +335,13 @@ async function main(): Promise<void> {
   }, 30_000);
 
   const bot = createBot();
+  // Phase C: the monthly budget cap alerts through the same admin chat.
+  // Registered here (not in the cost module) so cost code never owns a bot.
+  setBudgetNotifier(async (text) => {
+    for (const chunk of splitMessage(text)) {
+      await bot.api.sendMessage(Number(ADMIN_CHAT_ID), chunk);
+    }
+  });
   bot
     .start({
       onStart: (info) => {

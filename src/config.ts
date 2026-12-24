@@ -11,6 +11,14 @@ const envSchema = z.object({
   LLM_API_KEY: z.string().default(""),
   LLM_MODEL: z.string().default("gpt-4o-mini"),
 
+  // Phase C: cost of one LLM call, in USD per 1M tokens. Left at 0 the
+  // dashboard reports raw token counts and says prices are unset — it never
+  // guesses a number. Match these to your provider's price list.
+  LLM_COST_USD_PER_1M_INPUT: z.coerce.number().min(0).default(0),
+  LLM_COST_USD_PER_1M_OUTPUT: z.coerce.number().min(0).default(0),
+  /** Month-to-date spend alerts the admin chat once when this is crossed. 0 = no cap. */
+  MONTHLY_BUDGET_USD: z.coerce.number().min(0).default(0),
+
   SEARCH_PROVIDER: z
     .enum(["", "tavily", "serper", "brave"])
     .default(""),

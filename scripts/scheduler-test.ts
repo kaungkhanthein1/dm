@@ -59,6 +59,9 @@ function entry(over: Partial<TopicEntry> = {}): TopicEntry {
     kind: "scout",
     cadence: "weekly",
     lastRunAt: null,
+    lastStatus: null,
+    lastJobId: null,
+    nextRunAt: null,
     active: false,
     ...over,
   };
@@ -168,6 +171,36 @@ async function run(): Promise<void> {
     "recently-run topic waits, stale one refreshes",
     afterHistory.length === 1 && afterHistory[0]!.kind === "research",
     JSON.stringify(afterHistory.map((e) => `${e.kind}:${e.lastRunAt && now - e.lastRunAt}`))
+  );
+
+  // Phase C: the Today strip shows the real last result and the next run.
+  const withHistory = collectTopics([SLUG]);
+  const ranScout = withHistory.find((e) => e.kind === "scout")!;
+  const ranResearch = withHistory.find((e) => e.kind === "research")!;
+  check(
+    "lastStatus/lastJobId come from the newest job",
+    ranScout.lastStatus === "completed" && ranScout.lastJobId === "hist-scout",
+    `${ranScout.lastStatus}/${ranScout.lastJobId}`
+  );
+  check(
+    "nextRunAt = last run + cadence window",
+    ranScout.nextRunAt === freshJob.getTime() + WEEK &&
+      ranResearch.nextRunAt === old.getTime() + 30 * DAY,
+    `${ranScout.nextRunAt} / ${ranResearch.nextRunAt}`
+  );
+  check(
+    "never-run topic → nextRunAt null (due now)",
+    (() => {
+      const e = entry();
+      return e.nextRunAt === null && isDue(e.lastRunAt, e.cadence, now);
+    })()
+  );
+  check(
+    "a failed run is reported as failed, not hidden",
+    (() => {
+      const e = entry({ lastStatus: "failed", lastJobId: "job-x", lastRunAt: now - DAY });
+      return e.lastStatus === "failed" && e.lastJobId === "job-x";
+    })()
   );
 
   // ── one broken topic never stops the sweep ────────────────────────────

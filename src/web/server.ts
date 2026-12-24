@@ -15,6 +15,8 @@ import {
 } from "../db/schema.js";
 import { OUTPUT_ROOT } from "../render/renderer.js";
 import { defaultTenantSlug, listTenants } from "../tenants/loader.js";
+import { collectTopics } from "../jobs/scheduler.js";
+import { budgetState, monthToDate, type BudgetState, type MonthSpend } from "../cost/usage.js";
 import { loadIntelligence } from "../intel/config.js";
 import {
   checkPassword,
@@ -249,6 +251,49 @@ async function overview(ws: string, system: Record<string, unknown>): Promise<st
     .orderBy(desc(publications.publishedAt), sql`publications.rowid DESC`)
     .limit(5);
 
+  // ── Phase C: the factory strip ──────────────────────────────────────
+  // Every standing topic of THIS workspace: last result + next run.
+  const topics = collectTopics([ws]).map((t) => ({
+    topic: t.topic,
+    kind: t.kind,
+    cadence: t.cadence,
+    lastRunAt: t.lastRunAt,
+    lastStatus: t.lastStatus,
+    lastJobId: t.lastJobId,
+    nextRunAt: t.nextRunAt,
+    active: t.active,
+  }));
+
+  // New in your Library — the five newest artefacts, newest first.
+  const libRows = await db
+    .select({ d: dossiers })
+    .from(dossiers)
+    .innerJoin(jobs, eq(jobs.id, dossiers.jobId))
+    .where(eq(jobs.tenantSlug, ws))
+    .orderBy(desc(dossiers.createdAt))
+    .limit(5);
+
+  // Burmese dossiers still waiting for the narrator (Phase A3) — a real
+  // "needs you" item, because /reviewed is the only way to clear it.
+  const reviewRows = await db
+    .select({ d: dossiers })
+    .from(dossiers)
+    .innerJoin(jobs, eq(jobs.id, dossiers.jobId))
+    .where(
+      and(
+        eq(jobs.tenantSlug, ws),
+        eq(dossiers.kind, "dossier"),
+        eq(dossiers.language, "my"),
+        sql`${dossiers.reviewedAt} IS NULL`
+      )
+    )
+    .orderBy(desc(dossiers.createdAt))
+    .limit(4);
+
+  // Month-to-date spend (global — the LLM bill is not per-workspace).
+  const spend = monthToDate();
+  const budget = budgetState();
+
   return overviewPage({
     awaiting: awaitingRows.map(toItem),
     awaitingTotal: Number(counts.awaiting),
@@ -270,6 +315,22 @@ async function overview(ws: string, system: Record<string, unknown>): Promise<st
       error: p.error,
       publishedAt: p.publishedAt?.getTime() ?? null,
     })),
+    topics,
+    newInLibrary: libRows.map((r) => ({
+      id: r.d.id,
+      kind: r.d.kind as LibraryKind,
+      topic: r.d.topic,
+      language: r.d.language,
+      reviewedAt: r.d.reviewedAt?.getTime() ?? null,
+      createdAt: r.d.createdAt.getTime(),
+    })),
+    needsReview: reviewRows.map((r) => ({
+      id: r.d.id,
+      topic: r.d.topic,
+      createdAt: r.d.createdAt.getTime(),
+    })),
+    spend,
+    budget,
     system,
   });
 }

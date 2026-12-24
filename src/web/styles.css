@@ -743,3 +743,74 @@ body.present-page main { max-width: 1100px; }
 .present.burmese td,
 .present.burmese .claim,
 .present.burmese .script { line-height: 1.9; }
+
+/* ── Phase C: factory strip, library strip, cost line ─────────────────── */
+.factory,
+.newlib {
+  border-top: 1px solid var(--line);
+  margin-top: 40px;
+  padding-top: 24px;
+}
+.factory h2,
+.newlib h2 { font-size: 18px; margin: 0 0 8px; }
+
+.topics { list-style: none; margin: 0; padding: 0; }
+.tp-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 140px 180px 120px;
+  gap: 16px;
+  align-items: baseline;
+  padding: 16px 0;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+}
+.tp-row:first-child { border-top: none; padding-top: 0; }
+.tp-topic {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tp-kind { color: var(--muted); }
+.tp-last { color: var(--muted); }
+.tp-next { text-align: right; color: var(--muted); }
+
+.st-ok { color: var(--green-ink); font-weight: 600; }
+.st-new { color: var(--muted); }
+.st-run { color: var(--amber-ink); font-weight: 600; }
+.st-fail {
+  color: var(--red-ink);
+  font-weight: 600;
+  text-decoration: underline;
+}
+.t-dim { color: var(--muted); }
+.t-due { color: var(--amber-ink); font-weight: 600; }
+
+.qitem.is-review .qerr {
+  color: var(--amber-ink);
+  border-left-color: var(--amber-line);
+}
+.qitem.is-review code {
+  font-family: var(--mono);
+  font-size: 13px;
+  background: var(--amber-bg);
+  border: 1px solid var(--amber-line);
+  border-radius: 5px;
+  padding: 0 8px;
+}
+
+.cost-line {
+  font-size: 13px;
+  color: var(--muted);
+  margin: 8px 0 0;
+}
+.cost-num { font-weight: 600; color: var(--ink); }
+.cost-line.over .cost-num { color: var(--red-ink); }
+.t-more { font-size: 13px; margin: 16px 0 0; }
+
+@media (max-width: 720px) {
+  .tp-row { grid-template-columns: 1fr; gap: 8px; }
+  .tp-next { text-align: left; }
+}

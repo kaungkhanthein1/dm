@@ -38,6 +38,16 @@ the most reliable sources. Two workspaces: **company** (co-define) and
 > stated in both prompts (Burmese guard retries 3 → 0), a corrective retry
 > when the model invents a URL (gate still fails a repeat), and per-call LLM
 > usage + retry logging so cost is visible for every job type.
+>
+> **Phase C (daily practice, 2026-12):** the Today page gained a **Factory**
+> strip (every standing topic of the active workspace: last run, real result
+> incl. failures, next due time), **New in your Library** (five newest
+> artefacts), narrator-review items in **Needs you** with the copyable
+> `/reviewed <id>` command, and a **month-to-date cost** line fed by a new
+> `llm_usage` ledger. `LLM_COST_USD_PER_1M_INPUT/OUTPUT` price the spend —
+> unset means "cost not priced", never a made-up number — and
+> `MONTHLY_BUDGET_USD` alerts the admin chat exactly once per month
+> (`budget_alerts` claim row; a failed send is un-claimed and retried).
 
 ## 1. Gap audit (today → vision)
 

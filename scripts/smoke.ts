@@ -19,6 +19,7 @@ function ok(step: string, detail = ""): void {
 
 // ── 1. Tenants ─────────────────────────────────────────────────────────
 import { listTenants, loadTenant, defaultTenantSlug } from "../src/tenants/loader.js";
+import { env } from "../src/config.js";
 
 const slugs = listTenants();
 assert.deepEqual(slugs, ["audiobooks", "co-define"], "expected both workspaces on disk");
@@ -391,6 +392,79 @@ const statusText = formatStatus(
 );
 assert.ok(statusText.includes(researchJob));
 ok("status formatter");
+
+// ── Phase C: month-to-date cost + the once-a-month budget cap ───────────
+{
+  const cost = await import("../src/cost/usage.js");
+  const { db: cdb } = await import("../src/db/client.js");
+  const { llmUsage, budgetAlerts } = await import("../src/db/schema.js");
+
+  // Pure maths first — no DB, no env.
+  assert.equal(cost.costUsd(1_000_000, 500_000, 10, 20), 20, "1M in at $10 + 0.5M out at $20 = $20");
+  assert.equal(cost.costUsd(1_000_000, 0, 0, 20), 0, "unset prices → 0, never a guess");
+  assert.equal(cost.monthKey(new Date(Date.UTC(2026, 11, 31))), "2026-12", "UTC month key");
+  assert.equal(
+    cost.monthStart(new Date(Date.UTC(2026, 11, 24, 15))).toISOString(),
+    "2026-12-01T00:00:00.000Z",
+    "month start"
+  );
+
+  // The ledger: what a recorded call does to month-to-date.
+  await cdb.delete(llmUsage);
+  await cdb.delete(budgetAlerts);
+  cost.recordUsage({ model: "m", promptTokens: 2_000_000, completionTokens: 1_000_000 });
+  const spend = cost.monthToDate();
+  assert.equal(spend.promptTokens, 2_000_000, "prompt tokens summed");
+  assert.equal(spend.completionTokens, 1_000_000, "completion tokens summed");
+  assert.equal(spend.calls, 1, "one call counted");
+  assert.ok(spend.priced, "smoke-env sets prices, so USD is reported");
+  // smoke-env prices: $100/M in, $200/M out → 2M×$100 + 1M×$200 = $400.
+  assert.equal(Number(spend.usd.toFixed(2)), 400, "$100/M in + $200/M out = $400");
+
+  // The cap: claimed exactly once, released when the send fails.
+  assert.ok(env.MONTHLY_BUDGET_USD > 0, "smoke-env sets a 1-cent cap");
+  const first = cost.claimBudgetAlert();
+  assert.ok(first && first.message.includes("MONTHLY BUDGET REACHED"), "first crossing claims");
+  assert.equal(cost.claimBudgetAlert(), null, "second claim in the same month → null");
+  assert.ok(cost.budgetState().alertedThisMonth, "state reports the alert");
+  cost.releaseBudgetAlert();
+  assert.ok(cost.claimBudgetAlert(), "a released month can claim again");
+
+  // Delivery: no notifier → no claim (or the alert would be marked sent
+  // without reaching anyone); a failing notifier → released for retry.
+  await cdb.delete(budgetAlerts);
+  await cost.maybeAlertBudget();
+  assert.equal(
+    cdb.select().from(budgetAlerts).all().length,
+    0,
+    "no notifier → month not claimed"
+  );
+  let sent = 0;
+  cost.setBudgetNotifier(() => {
+    sent += 1;
+  });
+  await cost.maybeAlertBudget();
+  await cost.maybeAlertBudget();
+  assert.equal(sent, 1, "notifier fires exactly once per month");
+  cost.setBudgetNotifier(() => {
+    throw new Error("telegram down");
+  });
+  cost.releaseBudgetAlert();
+  await cost.maybeAlertBudget();
+  assert.equal(
+    cdb.select().from(budgetAlerts).all().length,
+    0,
+    "a failed send is un-claimed so the next call retries"
+  );
+  cost.setBudgetNotifier(() => {
+    sent += 1;
+  });
+  await cost.maybeAlertBudget();
+  assert.equal(sent, 2, "retried after the failure");
+  await cdb.delete(llmUsage);
+  await cdb.delete(budgetAlerts);
+  ok("cost + budget", "pure maths, month-to-date sum, cap claimed once, failed send retried");
+}
 
 // ── Bot module boot (catches broken imports / handler wiring) ──────────
 const botMod = await import("../src/telegram/bot.js");

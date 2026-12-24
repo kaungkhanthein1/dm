@@ -172,6 +172,29 @@ export const rankChecks = sqliteTable("rank_checks", {
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
 });
 
+/**
+ * Phase C: one row per LLM call that reported token usage — the raw material
+ * for month-to-date cost on the Today page. `jobId` is null for calls made
+ * outside a job (intent routing, intel).
+ */
+export const llmUsage = sqliteTable("llm_usage", {
+  id: text("id").primaryKey(),
+  jobId: text("job_id").references(() => jobs.id),
+  model: text("model").notNull(),
+  promptTokens: integer("prompt_tokens").notNull().default(0),
+  completionTokens: integer("completion_tokens").notNull().default(0),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+/**
+ * Phase C: budget alerts that already went out, keyed by "YYYY-MM" — the
+ * monthly cap alerts exactly once per month, not once per LLM call.
+ */
+export const budgetAlerts = sqliteTable("budget_alerts", {
+  month: text("month").primaryKey(),
+  alertedAt: integer("alerted_at", { mode: "timestamp_ms" }).notNull(),
+});
+
 export type IntelRun = typeof intelRuns.$inferSelect;
 export type CompetitorSnapshot = typeof competitorSnapshots.$inferSelect;
 export type RankCheck = typeof rankChecks.$inferSelect;

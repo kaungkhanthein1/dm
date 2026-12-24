@@ -114,6 +114,21 @@ const OTHER_DDL = `
 
     CREATE INDEX IF NOT EXISTS idx_dossiers_job ON dossiers(job_id);
 
+    CREATE TABLE IF NOT EXISTS llm_usage (
+      id                TEXT PRIMARY KEY,
+      job_id            TEXT REFERENCES jobs(id),
+      model             TEXT NOT NULL,
+      prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+      completion_tokens INTEGER NOT NULL DEFAULT 0,
+      created_at        INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_llm_usage_created ON llm_usage(created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS budget_alerts (
+      month      TEXT PRIMARY KEY,
+      alerted_at INTEGER NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS source_registry (
       tenant_slug     TEXT NOT NULL REFERENCES tenants(slug),
       domain          TEXT NOT NULL,

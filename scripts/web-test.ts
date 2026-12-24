@@ -10,7 +10,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { AddressInfo } from "node:net";
 import { initDb, db } from "../src/db/client.js";
-import { approvals, dossiers, jobs, publications, researchBriefs, tenants } from "../src/db/schema.js";
+import { approvals, budgetAlerts, dossiers, jobs, llmUsage, publications, researchBriefs, tenants } from "../src/db/schema.js";
 import { createHandler } from "../src/web/server.js";
 import { SESSION_COOKIE } from "../src/web/auth.js";
 import { env } from "../src/config.js";
@@ -111,6 +111,48 @@ const pkg = {
 };
 
 const seed = async (): Promise<void> => {
+  // Phase C: the factory strip reads tenants/<slug>/topics.yaml, so the
+  // test workspace needs a real folder. Created here, removed in finally —
+  // never committed, never visible to the running bot.
+  mkdirSync(join("tenants", TENANT), { recursive: true });
+  writeFileSync(
+    join("tenants", TENANT, "brand.yaml"),
+    [
+      `slug: ${TENANT}`,
+      "name: Web Test",
+      "kind: company",
+      "tagline: Web test workspace",
+      "description: Fixture workspace created by scripts/web-test.ts.",
+      "voice:",
+      "  tone:",
+      "    - plain",
+      "visual:",
+      "  colors:",
+      '    bg: "#0E1512"',
+      '    surface: "#16201B"',
+      '    primary: "#4ADE80"',
+      '    text: "#FFFFFF"',
+      '    muted: "#A3B3AC"',
+      "",
+    ].join("\n")
+  );
+  writeFileSync(join("tenants", TENANT, "seo-aeo.yaml"), "primaryKeywords: []\n");
+  writeFileSync(
+    join("tenants", TENANT, "topics.yaml"),
+    [
+      "topics:",
+      // Matches RESEARCH_JOB's prompt exactly → lastStatus completed.
+      "  - topic: Research design sprint pricing",
+      "    cadence: weekly",
+      "    kind: research",
+      // Matches FAILED_TOPIC_JOB below → the strip must show the failure.
+      "  - topic: Stale topic that failed",
+      "    cadence: monthly",
+      "    kind: dossier",
+      "",
+    ].join("\n")
+  );
+
   await db
     .insert(tenants)
     .values({ slug: TENANT, name: "Web Test", configPath: "tenants/web-test.yaml", createdAt: new Date(NOW) })
@@ -149,8 +191,40 @@ const seed = async (): Promise<void> => {
         createdAt: new Date(NOW + 4000),
         updatedAt: new Date(NOW + 5000),
       },
+      {
+        // Phase C: a standing topic whose newest run failed — the Today
+        // strip has to report that honestly instead of "completed".
+        id: "wt-topic-fail-01",
+        tenantSlug: TENANT,
+        type: "dossier",
+        prompt: "Stale topic that failed",
+        status: "failed",
+        error: "Burmese-language guard failed",
+        createdAt: new Date(NOW + 6000),
+        updatedAt: new Date(NOW + 6500),
+      },
     ])
     .onConflictDoNothing();
+
+  // Phase C: a priced month-to-date spend ($400 at $100/$200 per 1M) with a
+  // $1000 cap → the cost line and the 40% budget line both render.
+  await db.delete(llmUsage);
+  await db.delete(budgetAlerts);
+  await db
+    .insert(llmUsage)
+    .values([
+      {
+        id: "wt-use-01",
+        jobId: RESEARCH_JOB,
+        model: "web-test-model",
+        promptTokens: 2_000_000,
+        completionTokens: 1_000_000,
+        // Now, not NOW: month-to-date only counts the current UTC month, and
+        // NOW sits an hour back — on the 1st that would fall outside it.
+        createdAt: new Date(),
+      },
+    ])
+    .run();
 
   await db
     .insert(researchBriefs)
@@ -302,6 +376,45 @@ async function run(): Promise<void> {
       home.status === 200 && homeBody.includes("waiting for your approval")
     );
     check("overview shows the seeded failed job", homeBody.includes("Failed job with"));
+
+    // 5b. Phase C: factory strip, library strip, cost + budget lines.
+    check(
+      "factory strip lists the standing topic with its cadence",
+      homeBody.includes("Research design sprint pricing") && homeBody.includes("research · weekly"),
+      "topic row"
+    );
+    check(
+      "factory strip reports the failed run honestly",
+      homeBody.includes("Stale topic that failed") &&
+        /class="st-fail"[^>]*>failed/.test(homeBody),
+      "failed status chip"
+    );
+    check(
+      "factory strip shows the next run window",
+      homeBody.includes("next") && /class="tp-next">next <time[^>]*>in \d+ (minute|hour|day|month)s?/.test(homeBody),
+      "next-run column uses a future tense, not 'just now'"
+    );
+    check(
+      "New in your Library lists this workspace's dossier",
+      homeBody.includes("New in your Library") && homeBody.includes(`/library/${DOSSIER_ID}`),
+      "library strip"
+    );
+    check(
+      "cost line reports priced month-to-date spend",
+      homeBody.includes("$400.00") && homeBody.includes("month to date"),
+      "cost line"
+    );
+    check(
+      "budget line shows the cap and the share used",
+      homeBody.includes("Budget $1000.00/month") && homeBody.includes("40% used"),
+      "budget line"
+    );
+    check(
+      "needs-you includes the unreviewed Burmese dossier with its command",
+      homeBody.includes(`/reviewed ${DOSSIER_ID}`) &&
+        homeBody.includes("Draft: needs narrator review"),
+      "review item"
+    );
 
     // 6. Jobs list + filter.
     const jobList = await get("/jobs", cookie);
@@ -549,6 +662,8 @@ async function run(): Promise<void> {
       recursive: true,
       force: true,
     });
+    // Phase C fixture: never leave a fake workspace on disk for the bot.
+    rmSync(join("tenants", TENANT), { recursive: true, force: true });
   }
 
   console.log(`\n🌐 WEB TEST ${failed === 0 ? "PASSED" : "FAILED"} — ${passed} passed, ${failed} failed`);

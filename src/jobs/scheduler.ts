@@ -1,6 +1,6 @@
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { db } from "../db/client.js";
-import { jobs, type JobType } from "../db/schema.js";
+import { jobs, type JobStatus, type JobType } from "../db/schema.js";
 import { listTenants, loadTenant } from "../tenants/loader.js";
 import type { StandingTopic } from "../tenants/schemas.js";
 
@@ -39,6 +39,14 @@ export interface TopicEntry {
   cadence: StandingTopic["cadence"];
   /** Newest job of this kind for this topic, whatever triggered it. */
   lastRunAt: number | null;
+  /** Status + id of that newest job — the strip shows the real result. */
+  lastStatus: JobStatus | null;
+  lastJobId: string | null;
+  /**
+   * When the cadence next makes this topic due (Phase C): the last run plus
+   * the cadence window. null when never run — it is due right now.
+   */
+  nextRunAt: number | null;
   /** A job for this topic is still queued or running. */
   active: boolean;
 }
@@ -63,7 +71,7 @@ export function collectTopics(tenantSlugs: string[] = listTenants()): TopicEntry
 
     for (const t of topics) {
       const history = db
-        .select({ createdAt: jobs.createdAt, status: jobs.status })
+        .select({ id: jobs.id, createdAt: jobs.createdAt, status: jobs.status })
         .from(jobs)
         .where(and(eq(jobs.tenantSlug, slug), eq(jobs.type, t.kind), eq(jobs.prompt, t.topic)))
         .orderBy(desc(jobs.createdAt))
@@ -72,13 +80,20 @@ export function collectTopics(tenantSlugs: string[] = listTenants()): TopicEntry
       // "In flight" is any queued/running job, not just the newest one —
       // an older job can still be running while a newer one finished.
       const active = topicIsActive(slug, t.kind, t.topic);
+      const lastRunAt = history[0]?.createdAt.getTime() ?? null;
 
       entries.push({
         tenantSlug: slug,
         topic: t.topic,
         kind: t.kind,
         cadence: t.cadence,
-        lastRunAt: history[0]?.createdAt.getTime() ?? null,
+        lastRunAt,
+        lastStatus: history[0]?.status ?? null,
+        lastJobId: history[0]?.id ?? null,
+        // Never run → due now (isDue treats null as due); otherwise the
+        // cadence window measured from the newest run.
+        nextRunAt:
+          lastRunAt === null ? null : lastRunAt + CADENCE_HOURS[t.cadence] * 3_600_000,
         active,
       });
     }

@@ -116,6 +116,24 @@ function timeTag(ms: number): string {
   )}">${esc(ago(ms))}</time>`;
 }
 
+/**
+ * For times in the FUTURE (the factory strip's "next run"): `ago()` clamps
+ * to "just now", which would read as if the run was overdue when it is a
+ * week away. Phase C.
+ */
+function until(ms: number): string {
+  const s = Math.max(0, Math.floor((ms - Date.now()) / 1000));
+  if (s < 60) return "in under a minute";
+  const m = Math.floor(s / 60);
+  if (m < 60) return `in ${m} minute${m === 1 ? "" : "s"}`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `in ${h} hour${h === 1 ? "" : "s"}`;
+  const d = Math.floor(h / 24);
+  if (d < 30) return `in ${d} day${d === 1 ? "" : "s"}`;
+  const mo = Math.floor(d / 30);
+  return `in ${mo} month${mo === 1 ? "" : "s"}`;
+}
+
 function humanUptime(sec: number): string {
   const d = Math.floor(sec / 86400);
   const h = Math.floor((sec % 86400) / 3600);
@@ -393,6 +411,43 @@ export interface OverviewData {
     error: string | null;
     publishedAt: number | null;
   }>;
+  /** Phase C: every standing topic of this workspace — last result, next run. */
+  topics: Array<{
+    topic: string;
+    kind: string;
+    cadence: string;
+    lastRunAt: number | null;
+    lastStatus: string | null;
+    lastJobId: string | null;
+    nextRunAt: number | null;
+    active: boolean;
+  }>;
+  /** Phase C: the five newest artefacts in this workspace's Library. */
+  newInLibrary: Array<{
+    id: string;
+    kind: string;
+    topic: string;
+    language: string;
+    reviewedAt: number | null;
+    createdAt: number;
+  }>;
+  /** Phase C: Burmese dossiers waiting for /reviewed — a real needs-you item. */
+  needsReview: Array<{ id: string; topic: string; createdAt: number }>;
+  /** Phase C: month-to-date LLM spend (tokens always; USD when priced). */
+  spend: {
+    promptTokens: number;
+    completionTokens: number;
+    calls: number;
+    usd: number;
+    priced: boolean;
+  };
+  /** Phase C: the monthly cap from env — 0 = no cap configured. */
+  budget: {
+    capUsd: number;
+    spentUsd: number;
+    fraction: number | null;
+    alertedThisMonth: boolean;
+  };
   system: Record<string, unknown>;
 }
 
@@ -490,9 +545,25 @@ export function overviewPage(d: OverviewData): string {
     )
     .join("");
 
+  // Phase C: Burmese dossiers that only the narrator can clear — the copy
+  // is the exact Telegram command, so the fix is one tap away.
+  const reviewItems = d.needsReview
+    .map(
+      (r) => `<li class="qitem is-review">
+        <div class="qbody">
+          <a class="qtitle" href="/library/${esc(r.id)}">${esc(r.topic)}</a>
+          <p class="qerr">Draft: needs narrator review</p>
+          <p class="qnext">Next: send <code>/reviewed ${esc(r.id)}</code> in Telegram once the
+          narration is checked — the banner drops from the page and the PDF.</p>
+          <p class="qmeta">${timeTag(r.createdAt)}</p>
+        </div>
+      </li>`
+    )
+    .join("");
+
   const needsYou =
-    awaitingItems || failedItems
-      ? `<ul class="queue">${awaitingItems}${failedItems}</ul>`
+    awaitingItems || failedItems || reviewItems
+      ? `<ul class="queue">${awaitingItems}${failedItems}${reviewItems}</ul>`
       : `<p class="t-empty">Nothing needs you. Drafts appear here as soon as a job finishes.</p>`;
 
   // ── Visibility ──
@@ -528,6 +599,99 @@ export function overviewPage(d: OverviewData): string {
       </li>`;
     })
     .join("");
+
+  // ── Phase C: the factory strip — every standing topic, honest result ──
+  const topicRows = d.topics
+    .map((t) => {
+      const status = t.active
+        ? `<span class="st-run">running now</span>`
+        : t.lastStatus === "failed"
+          ? `<a class="st-fail" href="/jobs/${esc(t.lastJobId ?? "")}">failed</a>`
+          : t.lastStatus
+            ? `<span class="st-ok">${esc(t.lastStatus)}</span>`
+            : `<span class="st-new">never run</span>`;
+      const last = t.lastRunAt
+        ? timeTag(t.lastRunAt)
+        : `<span class="t-dim">due now</span>`;
+      const next = t.active
+        ? `<span class="t-dim">in progress</span>`
+        : t.nextRunAt === null
+          ? `<span class="t-due">now</span>`
+          : t.nextRunAt <= Date.now()
+            ? `<span class="t-due">due</span>`
+            : `<time datetime="${esc(new Date(t.nextRunAt).toISOString())}" title="${esc(
+                fmtDate(t.nextRunAt)
+              )}">${esc(until(t.nextRunAt))}</time>`;
+      return `<li class="tp-row">
+        <span class="tp-topic" title="${esc(t.topic)}">${esc(t.topic)}</span>
+        <span class="tp-kind">${esc(t.kind)} · ${esc(t.cadence)}</span>
+        <span class="tp-last">${last} ${status}</span>
+        <span class="tp-next">next ${next}</span>
+      </li>`;
+    })
+    .join("");
+
+  const factoryStrip = topicRows
+    ? `<section class="factory">
+        <h2>Factory</h2>
+        <p class="sec-note">Standing topics from <code>topics.yaml</code> — what ran, what it
+        produced, and when it refreshes next. The scheduler only queues; you still approve.</p>
+        <ul class="topics">${topicRows}</ul>
+      </section>`
+    : "";
+
+  // ── Phase C: New in your Library ─────────────────────────────────────
+  const KIND_WORD: Record<string, string> = {
+    dossier: "Dossier",
+    scout: "Book scout",
+    episode: "Episode plan",
+  };
+  const newItems = d.newInLibrary
+    .map((i) => {
+      const draft =
+        i.kind === "dossier" && i.language === "my" && i.reviewedAt === null
+          ? ` <span class="chip chip-wait">needs review</span>`
+          : i.reviewedAt !== null
+            ? ` <span class="chip chip-ok">reviewed</span>`
+            : "";
+      return `<li>
+        <a class="sent-title" href="/library/${esc(i.id)}">${esc(i.topic)}</a>
+        <p class="sent-meta"><span class="chan">${esc(KIND_WORD[i.kind] ?? i.kind)}</span>${draft}
+        ${timeTag(i.createdAt)}</p>
+      </li>`;
+    })
+    .join("");
+
+  const libraryStrip = newItems
+    ? `<section class="newlib">
+        <h2>New in your Library</h2>
+        <ul class="sent">${newItems}</ul>
+        <p class="t-more"><a href="/library">Open the Library →</a></p>
+      </section>`
+    : "";
+
+  // ── Phase C: month-to-date cost + budget cap ─────────────────────────
+  const s = d.spend;
+  const money = s.priced ? `$${s.usd.toFixed(2)}` : "cost not priced";
+  const costLine = `<p class="cost-line">
+    <span class="cost-num">${money}</span> month to date ·
+    ${s.calls} LLM call${s.calls === 1 ? "" : "s"} ·
+    ${s.promptTokens.toLocaleString("en-GB")} in / ${s.completionTokens.toLocaleString("en-GB")} out tokens
+    ${s.priced ? "" : `<span class="t-dim">(set LLM_COST_USD_PER_1M_INPUT/OUTPUT for $)</span>`}
+  </p>`;
+  const budgetLine =
+    d.budget.capUsd > 0
+      ? `<p class="cost-line ${d.budget.alertedThisMonth ? "over" : ""}">
+          Budget $${d.budget.capUsd.toFixed(2)}/month —
+          ${
+            d.budget.fraction === null
+              ? `<span class="t-dim">prices unset, percentage unavailable</span>`
+              : `${Math.round(d.budget.fraction * 100)}% used${
+                  d.budget.alertedThisMonth ? " · <strong>alert sent</strong>" : ""
+                }`
+          }
+        </p>`
+      : `<p class="cost-line t-dim">No monthly budget set (<code>MONTHLY_BUDGET_USD</code>).</p>`;
 
   // ── One footer line of system health ──
   const sys = d.system;
@@ -584,6 +748,11 @@ export function overviewPage(d: OverviewData): string {
           }
         </aside>
       </div>
+
+      ${costLine}
+      ${budgetLine}
+      ${factoryStrip}
+      ${libraryStrip}
 
       <p class="sysline">Bot ${esc(bot)} · renderer ${esc(renderer)} · ${tenants.length} tenant${
         tenants.length === 1 ? "" : "s"

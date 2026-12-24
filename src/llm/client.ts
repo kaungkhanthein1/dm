@@ -1,4 +1,5 @@
 import { env } from "../config.js";
+import { recordUsage, maybeAlertBudget } from "../cost/usage.js";
 
 export interface ChatMessage {
   role: "system" | "user" | "assistant";
@@ -96,6 +97,17 @@ export async function chat(
       data.usage?.completion_tokens ?? "?"
     }`
   );
+  // Phase C: same numbers go to the ledger that powers month-to-date cost.
+  if (data.usage?.prompt_tokens !== undefined || data.usage?.completion_tokens !== undefined) {
+    recordUsage({
+      model: env.LLM_MODEL,
+      promptTokens: data.usage?.prompt_tokens ?? 0,
+      completionTokens: data.usage?.completion_tokens ?? 0,
+    });
+    // Fire-and-forget: the cap check is one indexed insert, and a slow
+    // Telegram send must never sit in front of the generation.
+    void maybeAlertBudget();
+  }
   return content;
 }
 

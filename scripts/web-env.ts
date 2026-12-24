@@ -11,5 +11,9 @@ process.env.TELEGRAM_ADMIN_CHAT_ID ??= "0";
 process.env.DASHBOARD_PASSWORD ??= "web-test-password-123";
 process.env.DATABASE_PATH ??= "./data/web-test.db";
 process.env.OUTPUT_DIR ??= "./output";
+// Phase C: priced spend + a cap, so the Today cost/budget lines render.
+process.env.LLM_COST_USD_PER_1M_INPUT ??= "100";
+process.env.LLM_COST_USD_PER_1M_OUTPUT ??= "200";
+process.env.MONTHLY_BUDGET_USD ??= "1000";
 
 export {};
