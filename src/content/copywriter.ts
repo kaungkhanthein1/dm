@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { chat, chatJson, type ChatMessage } from "../llm/client.js";
 import type { Tenant } from "../tenants/loader.js";
+import type { Dossier } from "../dossier/pipeline.js";
 import type { ResearchBrief } from "../research/pipeline.js";
 import { scoreSocial, scoreWebSnippet, type SeoReport } from "./seo.js";
 import { scoreAeo, type AeoReport, type AnswerBlock } from "./aeo.js";
@@ -58,7 +59,7 @@ export interface ContentPackage {
   jsonLd: Record<string, unknown>;
   targetCommunities: ResearchBrief["communities"];
   quality: QualityMeta;
-  grounding: { source: "linked" | "auto" | "none"; topic: string };
+  grounding: { source: "linked" | "auto" | "none"; topic: string; dossierId?: string };
   scores: {
     seo: number;
     aeo: number;
@@ -173,7 +174,27 @@ function faqList(tenant: Tenant): string {
     .join("\n");
 }
 
-function brandContext(tenant: Tenant, research?: ResearchBrief): string {
+function dossierContext(dossier?: Dossier): string {
+  if (!dossier) return "";
+  const findings = dossier.findings.slice(0, 10).map((f) => ({
+    claim: f.claim,
+    confidence: f.confidence,
+    singleSource: f.singleSource,
+    evidence: f.evidence.slice(0, 3).map((e) => ({ url: e.url, excerpt: e.excerpt })),
+  }));
+  return `\nDossier grounding (verified findings + talking points — cite only verified claims; flag single-source claims conservatively, never invent facts):\n${JSON.stringify(
+    {
+      topic: dossier.topic,
+      summary: dossier.summary,
+      findings,
+      talkingPoints: dossier.talkingPoints.slice(0, 10),
+    },
+    null,
+    2
+  )}`;
+}
+
+function brandContext(tenant: Tenant, research?: ResearchBrief, dossier?: Dossier): string {
   const researchContext = research
     ? `\nResearch brief — use its pain points, angles and (for targetCommunities) ONLY its communities:\n${JSON.stringify(
         {
@@ -205,7 +226,7 @@ Claimable facts — put at least two of these verbatim in the WEB BODY and/or th
 ${tenant.seoAeo.geo.claimableFacts.map((f) => `- ${f}`).join("\n")}
 Buyer Q&A library (reuse wording for AEO):
 ${faqList(tenant)}
-${researchContext}`;
+${researchContext}${dossierContext(dossier)}`;
 }
 
 function rulesBlock(tenant: Tenant): string {
@@ -480,6 +501,10 @@ function enforceCommunities(
 export interface CreateOptions {
   /** Where the research brief came from (runner decides). */
   source?: "linked" | "auto" | "none";
+  /** Optional verified dossier whose findings + talking points ground the copy. */
+  dossier?: Dossier;
+  /** Optional dossier id for provenance in grounding metadata. */
+  dossierId?: string;
 }
 
 /**
@@ -497,7 +522,10 @@ export async function runCreate(
   opts: CreateOptions = {}
 ): Promise<ContentPackage> {
   const messages: ChatMessage[] = [
-    { role: "system", content: `${brandContext(tenant, research)}\n\n${rulesBlock(tenant)}` },
+    {
+      role: "system",
+      content: `${brandContext(tenant, research, opts.dossier)}\n\n${rulesBlock(tenant)}`,
+    },
     {
       role: "user",
       content: `Create a content package for this brief:
@@ -641,15 +669,16 @@ ${jsonShape(tenant)}`,
     jsonLd: buildJsonLd(tenant, service),
     targetCommunities,
     quality: {
-      grounded: Boolean(research),
+      grounded: Boolean(research || opts.dossier),
       repaired,
       editorApplied,
       specFailures,
       substanceIssues: substanceReport.issues,
     },
     grounding: {
-      source: opts.source ?? (research ? "linked" : "none"),
-      topic: research?.topic ?? "",
+      source: opts.source ?? (research || opts.dossier ? "linked" : "none"),
+      topic: opts.dossier?.topic ?? research?.topic ?? "",
+      ...(opts.dossierId ? { dossierId: opts.dossierId } : {}),
     },
     scores: {
       seo: scored.seoReport.score,

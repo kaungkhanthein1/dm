@@ -19,12 +19,22 @@ const envSchema = z.object({
   /** Month-to-date spend alerts the admin chat once when this is crossed. 0 = no cap. */
   MONTHLY_BUDGET_USD: z.coerce.number().min(0).default(0),
 
+  // Phase F: dossier reliability thresholds — below these a dossier is
+  // labelled "thin" and never presented as presentation-ready.
+  DOSSIER_MIN_DOMAINS: z.coerce.number().int().min(1).default(2),
+  DOSSIER_MAX_SINGLE_SOURCE_SHARE: z.coerce.number().min(0).max(1).default(0.5),
+  DOSSIER_MIN_CLAIMS: z.coerce.number().int().min(0).default(1),
+
   SEARCH_PROVIDER: z
     .enum(["", "tavily", "serper", "brave"])
     .default(""),
   SEARCH_API_KEY: z.string().default(""),
 
   DATABASE_PATH: z.string().default("./data/dm-agent.db"),
+  /** Daily SQLite backup directory (default: `<db dir>/backups`). */
+  BACKUP_DIR: z.string().default(""),
+  /** Days of daily backups to retain before pruning. */
+  BACKUP_KEEP_DAYS: z.coerce.number().int().positive().default(14),
   /** Page cache for the research fetch stage (default: `<db dir>/cache`). */
   PAGE_CACHE_DIR: z.string().default(""),
   /** Research fetch caps — hard limits so one job can never run up a bill. */

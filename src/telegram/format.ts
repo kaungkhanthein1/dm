@@ -1,6 +1,7 @@
 import type { ResearchBrief } from "../research/pipeline.js";
 import type { ContentPackage, ChannelVariant } from "../content/copywriter.js";
 import type { Dossier } from "../dossier/pipeline.js";
+import { computeReliability, formatTiers } from "../dossier/reliability.js";
 import type { ScoutReport } from "../channel/scout.js";
 import type { EpisodePlan } from "../channel/episode.js";
 import type { SeoCheck, SeoReport } from "../content/seo.js";
@@ -60,6 +61,9 @@ export function formatScout(report: ScoutReport, jobId: string): string {
     lines.push(`   🔗 ${b.source.url}`);
     lines.push("");
   }
+  lines.push(
+    `📚 On the Shelf: /shortlist <n> shortlists #n (1–${report.books.length}); stages advance with /stage <book> <stage>.`
+  );
   return lines.join("\n").trimEnd();
 }
 
@@ -83,9 +87,14 @@ export function formatEpisode(plan: EpisodePlan, jobId: string): string {
   lines.push("🗣 SCRIPT OPENING (draft — needs the narrator's review)");
   lines.push(plan.scriptOpening || "—");
   lines.push("");
-  lines.push(`标题 my: ${plan.titles.my}`);
+  lines.push(`Title my: ${plan.titles.my}`);
   lines.push(`Title en: ${plan.titles.en}`);
-  lines.push(`_keywords: ${plan.keywords.my.join(", ")} / ${plan.keywords.en.join(", ")}`);
+  if (plan.description.my || plan.description.en) {
+    if (plan.description.my) lines.push(`Desc my: ${plan.description.my}`);
+    if (plan.description.en) lines.push(`Desc en: ${plan.description.en}`);
+  }
+  lines.push(`Keywords my: ${plan.keywords.my.join(", ")}`);
+  lines.push(`Keywords en: ${plan.keywords.en.join(", ")}`);
   lines.push("");
   lines.push(`📝 NOTES\n${plan.notes || "—"}`);
   lines.push("");
@@ -95,10 +104,17 @@ export function formatEpisode(plan: EpisodePlan, jobId: string): string {
 
 export function formatDossier(d: Dossier, jobId: string): string {
   const lines: string[] = [];
+  const rel = computeReliability(d);
   lines.push(
     `📑 DOSSIER  ·  job ${jobId}  ·  ${d.language === "my" ? "Burmese (my)" : "English (en)"}`
   );
   lines.push(`📌 ${d.topic}`);
+  if (rel.thin) {
+    lines.push(`⚠️ THIN — NOT PRESENTATION-READY: ${rel.reasons.join("; ")}`);
+  }
+  lines.push(
+    `Reliability: ${rel.independentDomains} domains · tiers: ${formatTiers(rel.sourcesByTier)} · freshness: ${rel.freshnessRange.label} · single-source: ${Math.round(rel.singleSourceShare * 100)}% (${rel.singleSourceClaims}/${rel.totalClaims})`
+  );
   lines.push("");
   lines.push(d.summary);
   lines.push("");

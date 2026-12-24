@@ -1,9 +1,12 @@
 import { Bot, GrammyError, HttpError, InputFile, InlineKeyboard } from "grammy";
 import { readdirSync, existsSync } from "node:fs";
 import { resolve } from "node:path";
+import { and, desc, eq } from "drizzle-orm";
 import { env, ADMIN_CHAT_ID } from "../config.js";
+import { db } from "../db/client.js";
+import { dossiers, jobs } from "../db/schema.js";
 import { enqueue, getJob, recentJobs, researchForJob, runJob, setJobHandlers } from "../jobs/runner.js";
-import { loadTenant, listTenants, defaultTenantSlug } from "../tenants/loader.js";
+import { loadTenant, listTenants, defaultTenantSlug, type Tenant } from "../tenants/loader.js";
 import type { ContentPackage } from "../content/copywriter.js";
 import { renderDesign, type DesignBatch } from "../render/pipeline.js";
 import { jobOutputDir } from "../render/renderer.js";
@@ -32,6 +35,14 @@ import type { Dossier } from "../dossier/pipeline.js";
 import { markReviewed } from "../dossier/review.js";
 import type { ScoutReport } from "../channel/scout.js";
 import type { EpisodePlan } from "../channel/episode.js";
+import {
+  shortlistFromReport,
+  findBook,
+  advanceStage,
+  setStage,
+  nextStep,
+  type ShelfBook,
+} from "../channel/shelf.js";
 import { routeFreeText } from "./intent.js";
 
 /** jobId → chat that triggered it (results are delivered back there). */
@@ -46,8 +57,11 @@ export const HELP = `🤖 DM Agent — commands
 /dossier <topic|briefId>  Build a dossier: summary, findings, references, PDF + Markdown (add --my/--en)
 /scout <topic>       Rank candidate books for a channel workspace (rights-gated)
 /episode <scoutJobId> [#n]  Episode plan + Burmese script draft + cover PNG
+/shortlist <n>        Shortlist book #n from the newest scout report (channel Shelf)
+/stage <book> <stage> Advance a shelf book: scouted → shortlisted → episode_plan → script_ready → recorded → published (rights-gated)
 /create <brief>        Generate social copy + SEO/AEO/GEO package + design PNGs
 /create <brief> --research <jobId>   Reuse a research brief's context
+/create <brief> --dossier <id>       Ground copy in a dossier's verified findings & talking points
 /status                Recent jobs and their states
 /reviewed <dossierId>  Narrator approved a Burmese dossier — drops its draft banner
 /tenants               List configured tenant brands
@@ -398,6 +412,51 @@ export function createBot(): Bot {
     }
   });
 
+  // ── /shortlist <n> — pull #n from the newest scout report onto the Shelf ─
+  cmd("shortlist", async (ctx) => {
+    const arg = (ctx.match ?? "").toString().trim();
+    const n = Number(arg);
+    if (!Number.isInteger(n) || n < 1) {
+      return ctx.reply(
+        "Usage: /shortlist <n>\ne.g. /shortlist 2 — shortlists book #2 from the newest scout report."
+      );
+    }
+    try {
+      const tenant = loadTenant(activeTenant);
+      if (tenant.brand.kind !== "channel") {
+        return ctx.reply("The Shelf lives in a channel workspace — /tenant audiobooks first.");
+      }
+      const row = db
+        .select({ payloadJson: dossiers.payloadJson, jobId: dossiers.jobId })
+        .from(dossiers)
+        .innerJoin(jobs, eq(jobs.id, dossiers.jobId))
+        .where(and(eq(jobs.tenantSlug, activeTenant), eq(dossiers.kind, "scout")))
+        .orderBy(desc(dossiers.createdAt))
+        .limit(1)
+        .get();
+      if (!row) {
+        return ctx.reply("No scout report for this workspace yet — run /scout <topic> first.");
+      }
+      const report = JSON.parse(row.payloadJson) as ScoutReport;
+      const res = shortlistFromReport(report, activeTenant, n, row.jobId);
+      if ("error" in res) return ctx.reply(`⚠️ ${res.error}`);
+      const b = res.book;
+      const step = nextStep(b, tenant.channel ?? null);
+      const stepLine =
+        step.kind === "command"
+          ? `Next: ${step.command}`
+          : step.kind === "blocked"
+            ? `Next: blocked — ${step.reason}`
+            : "Next: nothing — already published.";
+      await ctx.reply(
+        `⭐ Shortlisted · ${b.title} — ${b.author}\n` +
+          `Stage: ${b.stage} · shelf id: ${b.id}\n${stepLine}`
+      );
+    } catch (err) {
+      await ctx.reply(`⚠️ ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
   // ── /episode: plan episodes for a scouted book ──────────────────────
   cmd("episode", async (ctx) => {
     let arg = (ctx.match ?? "").toString().trim();
@@ -432,6 +491,41 @@ export function createBot(): Bot {
     }
   });
 
+  // ── /stage <book> <stage> — advance a shelf book (rights-gated in code) ─
+  cmd("stage", async (ctx) => {
+    const arg = (ctx.match ?? "").toString().trim();
+    const m = arg.match(/^(.+?)\s+([A-Za-z_]+)$/);
+    if (!m) {
+      return ctx.reply(
+        "Usage: /stage <book> <stage>\n<book> = shelf id or title · stages: scouted → shortlisted → episode_plan → script_ready → recorded → published\ne.g. /stage ab12cd34 script_ready"
+      );
+    }
+    try {
+      const tenant = loadTenant(activeTenant);
+      if (tenant.brand.kind !== "channel") {
+        return ctx.reply("The Shelf lives in a channel workspace — /tenant audiobooks first.");
+      }
+      const book = findBook(activeTenant, m[1]!.trim());
+      if (!book) {
+        return ctx.reply(`No shelf book matches "${m[1]!.trim()}" — see the Shelf on the dashboard.`);
+      }
+      const res = advanceStage(book, m[2]!, tenant.channel ?? null);
+      if (!res.ok) return ctx.reply(`❌ ${book.title}: ${res.reason}`);
+      setStage(book.id, res.stage); // jobId kept — only the stage changes
+      const moved: ShelfBook = { ...book, stage: res.stage };
+      const step = nextStep(moved, tenant.channel ?? null);
+      const stepLine =
+        step.kind === "command"
+          ? `Next: ${step.command}`
+          : step.kind === "blocked"
+            ? `Next: blocked — ${step.reason}`
+            : "Next: nothing — this book is published.";
+      await ctx.reply(`✅ ${book.title} → ${res.stage}\n${stepLine}`);
+    } catch (err) {
+      await ctx.reply(`⚠️ ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
   // ── /create (also handles free text) ───────────────────────────────
   interface ReplyCtx {
     reply(text: string): Promise<unknown>;
@@ -440,28 +534,39 @@ export function createBot(): Bot {
   const handleCreate = async (ctx: ReplyCtx, raw: string): Promise<void> => {
     let brief = raw.trim();
     let researchJobId: string | undefined;
+    let dossierId: string | undefined;
 
     const withResearch = brief.match(/--research\s+(\S+)/);
     if (withResearch) {
       researchJobId = withResearch[1];
       brief = brief.replace(withResearch[0], "").trim();
     }
+    const withDossier = brief.match(/--dossier\s+(\S+)/);
+    if (withDossier) {
+      dossierId = withDossier[1];
+      brief = brief.replace(withDossier[0], "").trim();
+    }
     if (!brief) {
       await ctx.reply(
-        "Usage: /create <campaign brief>\ne.g. /create LinkedIn post about our QR ordering system for cafes"
+        "Usage: /create <campaign brief>\ne.g. /create LinkedIn post about our QR ordering system for cafes\nOptional: --research <jobId> · --dossier <id>"
       );
       return;
     }
     try {
-      const jobId = await enqueue(
-        activeTenant,
-        "create",
-        brief,
-        researchJobId ? { researchJobId } : undefined
-      );
+      const input =
+        researchJobId || dossierId
+          ? {
+              ...(researchJobId ? { researchJobId } : {}),
+              ...(dossierId ? { dossierId } : {}),
+            }
+          : undefined;
+      const jobId = await enqueue(activeTenant, "create", brief, input);
       pendingChats.set(jobId, ctx.chat.id);
       await ctx.reply(
-        `✍️ Content job queued · job ${jobId}\nTenant: ${activeTenant}${researchJobId ? `\nUsing research brief: ${researchJobId}` : ""}\nCopy + design preview + approval buttons will arrive here shortly.`
+        `✍️ Content job queued · job ${jobId}\nTenant: ${activeTenant}` +
+          `${researchJobId ? `\nUsing research brief: ${researchJobId}` : ""}` +
+          `${dossierId ? `\nUsing dossier: ${dossierId}` : ""}` +
+          `\nCopy + design preview + approval buttons will arrive here shortly.`
       );
     } catch (err) {
       await ctx.reply(`⚠️ ${err instanceof Error ? err.message : String(err)}`);

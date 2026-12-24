@@ -1273,6 +1273,42 @@ try {
     ok("searchQueries", `${base.length} base queries, +${my.length - base.length} Burmese-script queries for a my workspace`);
   }
 
+  // ── Phase E: /create grounded in a dossier's findings + talking points ─
+  {
+    const { runJob, createJob, getJob } = await import("../src/jobs/runner.js");
+    const { db } = await import("../src/db/client.js");
+    const { dossiers } = await import("../src/db/schema.js");
+    const { eq } = await import("drizzle-orm");
+    const dRow = db.select().from(dossiers).all().find((r) => r.kind === "dossier" && r.language === "en");
+    assert.ok(dRow, "expected an English company dossier from the runner test above");
+
+    // 1. Missing / wrong-workspace dossierId fails cleanly instead of falling back.
+    const badJob = createJob("co-define", "create", "LinkedIn post", { dossierId: "no-such-dossier" });
+    await runJob(badJob);
+    assert.equal(getJob(badJob)?.status, "failed");
+    assert.ok(
+      (getJob(badJob)?.error ?? "").includes("No dossier"),
+      `expected readable missing-dossier error, got: ${getJob(badJob)?.error}`
+    );
+
+    // 2. Valid dossierId grounds the create job with the dossier's topic + id.
+    const dgJob = createJob("co-define", "create", "LinkedIn post grounded in dossier", {
+      dossierId: dRow.id,
+    });
+    await runJob(dgJob);
+    const done = getJob(dgJob);
+    assert.equal(done?.status, "awaiting_approval", `dossier-grounded create failed: ${done?.error}`);
+    const out = JSON.parse(done!.outputJson ?? "{}") as {
+      quality?: { grounded?: boolean };
+      grounding?: { source?: string; topic?: string; dossierId?: string };
+    };
+    assert.equal(out.quality?.grounded, true);
+    assert.equal(out.grounding?.source, "linked");
+    assert.equal(out.grounding?.dossierId, dRow.id);
+    assert.equal(out.grounding?.topic, dRow.topic);
+    ok("dossier-grounded /create", `dossierId=${dRow.id} attached, missing dossier fails cleanly`);
+  }
+
   console.log("\n" + results.join("\n"));
   console.log("\n🧪 PIPELINE TEST PASSED — LLM client, quality loop, scorers and job runner all wired.");
 } finally {

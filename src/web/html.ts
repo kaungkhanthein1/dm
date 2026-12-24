@@ -12,6 +12,8 @@
 import { readFileSync } from "node:fs";
 import { defaultTenantSlug, listTenants, loadTenant } from "../tenants/loader.js";
 import { myanmarFaceCss } from "../render/fonts.js";
+import type { NextStep } from "../channel/shelf.js";
+import { formatTiers, type ReliabilityReport } from "../dossier/reliability.js";
 
 /**
  * The workspace the session is looking at (server sets it per request from
@@ -83,12 +85,19 @@ function fmtBytes(n: number): string {
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
-const NAV = [
-  ["/", "Today"],
-  ["/library", "Library"],
-  ["/jobs", "Work"],
-  ["/intel", "Visibility"],
-] as const;
+/**
+ * Phase D: the Shelf is a channel-workspace view — company workspaces never
+ * see the link (and /shelf 404s there anyway, so the nav can't lie).
+ */
+function navEntries(channel: boolean): Array<[string, string]> {
+  const entries: Array<[string, string]> = [
+    ["/", "Today"],
+    ["/library", "Library"],
+  ];
+  if (channel) entries.push(["/shelf", "Shelf"]);
+  entries.push(["/jobs", "Work"], ["/intel", "Visibility"]);
+  return entries;
+}
 
 /** Small numbers as words in the headline ("Two drafts…"), digits in the sub-line. */
 const NUM_WORD = ["No", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"];
@@ -237,7 +246,7 @@ function pubState(adapter: string, error: string | null): { label: string; cls: 
  * With tenants on disk the header carries the default (company) workspace's
  * name and colors; with none it stays neutral so no tenant gets billing.
  */
-function shell(): { label: string; kind: string; ink: string; accent: string } {
+function shell(): { label: string; kind: string; channel: boolean; ink: string; accent: string } {
   try {
     const slugs = listTenants();
     if (slugs.length >= 1) {
@@ -245,6 +254,7 @@ function shell(): { label: string; kind: string; ink: string; accent: string } {
       return {
         label: brand.name,
         kind: "growth desk",
+        channel: brand.kind === "channel",
         ink: brand.visual.colors.bg,
         accent: brand.visual.colors.primary,
       };
@@ -252,7 +262,7 @@ function shell(): { label: string; kind: string; ink: string; accent: string } {
   } catch {
     /* no tenant folder on disk — fall through to the neutral shell */
   }
-  return { label: "Growth desk", kind: "", ink: "#14211C", accent: "#146C43" };
+  return { label: "Growth desk", kind: "", channel: false, ink: "#14211C", accent: "#146C43" };
 }
 
 type Shell = ReturnType<typeof shell>;
@@ -275,10 +285,12 @@ function brandTag(s: Shell): string {
 
 /** The dark header every page shares (rule: one shell) + tenant switcher. */
 function headerBar(s: Shell, active: string, withSignout: boolean): string {
-  const nav = NAV.map(
-    ([href, label]) =>
-      `<a href="${href}" class="${active === href ? "on" : ""}">${label}</a>`
-  ).join("");
+  const nav = navEntries(s.channel)
+    .map(
+      ([href, label]) =>
+        `<a href="${href}" class="${active === href ? "on" : ""}">${label}</a>`
+    )
+    .join("");
   const slugs = listTenants();
   // Session-scoped, read-only: just switches the active workspace.
   const switcher =
@@ -1090,6 +1102,8 @@ export interface LibraryItem {
   language: "en" | "my";
   /** Narrator-review flag (Phase A3): null = still a draft. */
   reviewedAt?: number | null;
+  /** Optional copyable next Telegram command (Phase E, channel workspace). */
+  nextCommand?: string;
   createdAt: number;
 }
 
@@ -1105,19 +1119,31 @@ const KIND_CHIP: Record<LibraryKind, string> = {
   episode: "chip-ok",
 };
 
-export function libraryPage(items: LibraryItem[]): string {
+export function libraryPage(items: LibraryItem[], showNext = false): string {
+  const withNext = showNext || items.some((i) => Boolean(i.nextCommand));
   const byKind = (kind: LibraryKind): LibraryItem[] => items.filter((i) => i.kind === kind);
   const section = (kind: LibraryKind): string => {
     const rows = byKind(kind);
     if (!rows.length) return "";
     return `<h2>${KIND_LABEL[kind]} <span class="muted">(${rows.length})</span></h2>
-    <table><thead><tr><th>Topic</th><th>Lang</th><th>Built</th></tr></thead><tbody>
+    <table><thead><tr><th>Topic</th><th>Lang</th><th>Built</th>${withNext ? "<th>Next step</th>" : ""}</tr></thead><tbody>
     ${rows
       .map(
         (i) => `<tr>
         <td data-label="Topic"><a class="rowlink" href="/dossiers/${esc(i.id)}">${esc(i.topic)}</a></td>
         <td data-label="Lang" class="muted nw">${i.language === "my" ? "မြန်မာ" : "EN"}</td>
         <td data-label="Built" class="muted nw">${timeTag(i.createdAt)}</td>
+        ${
+          withNext
+            ? `<td data-label="Next step" class="next">${
+                i.nextCommand
+                  ? `<code class="cmd" title="${esc(i.nextCommand)}">${esc(i.nextCommand)}</code>
+                 <button class="copy" type="button"
+                   onclick="navigator.clipboard.writeText(this.previousElementSibling.textContent);this.textContent='copied'">copy</button>`
+                  : `<span class="t-dim">—</span>`
+              }</td>`
+            : ""
+        }
       </tr>`
       )
       .join("")}
@@ -1139,8 +1165,131 @@ export function libraryPage(items: LibraryItem[]): string {
   );
 }
 
+// ── Book Shelf (Phase D, channel workspaces only) ────────────────────────
+export interface ShelfItem {
+  id: string;
+  title: string;
+  author: string;
+  stage: string;
+  sourceUrl: string;
+  scoutRank: number;
+  /** Effective rights status (aged to `unknown` when verification is stale). */
+  rightsStatus: string;
+  mode: "full-reading" | "commentary-only";
+  /** One deterministic line from the code gate — the reason, verbatim. */
+  reason: string;
+  next: NextStep;
+  /** Optional link to the dossier/scout/episode detail page for this book. */
+  artefactLink?: { href: string; label: string };
+  /** Optional link to the rendered cover image under /assets/. */
+  coverUrl?: string;
+  updatedAt: number;
+}
+
+const STAGE_ORDER = [
+  "scouted",
+  "shortlisted",
+  "episode_plan",
+  "script_ready",
+  "recorded",
+  "published",
+] as const;
+const STAGE_LABEL: Record<string, string> = {
+  scouted: "Scouted",
+  shortlisted: "Shortlisted",
+  episode_plan: "Episode plan",
+  script_ready: "Script ready",
+  recorded: "Recorded",
+  published: "Published",
+};
+
+export function shelfPage(items: ShelfItem[], tenantName: string): string {
+  const groups = STAGE_ORDER.map((stage) => ({
+    stage,
+    rows: items.filter((i) => i.stage === stage),
+  })).filter((g) => g.rows.length > 0);
+
+  const groupHtml = groups
+    .map(({ stage, rows }) => {
+      const rowsHtml = rows
+        .map((i) => {
+          const rightsChip =
+            i.mode === "full-reading"
+              ? `<span class="chip chip-ok">full reading eligible</span>`
+              : `<span class="chip chip-wait">commentary only</span>`;
+          const nextHtml =
+            i.next.kind === "command"
+              ? `<code class="cmd" title="${esc(i.next.command)}">${esc(i.next.command)}</code>
+                 <button class="copy" type="button"
+                   onclick="navigator.clipboard.writeText(this.previousElementSibling.textContent);this.textContent='copied'">copy</button>`
+              : i.next.kind === "blocked"
+                ? `<span class="blocked">⛔ ${esc(i.next.reason)}</span>`
+                : `<span class="t-dim">published — nothing left to do</span>`;
+          const src = i.sourceUrl.replace(/^https?:\/\//, "").replace(/\/$/, "");
+          const rankTag = i.scoutRank > 0 ? `<span class="muted sm">#${i.scoutRank}</span> ` : "";
+          const links: string[] = [
+            `<a href="${esc(i.sourceUrl)}" rel="noreferrer noopener">${esc(src)}</a>`,
+          ];
+          if (i.artefactLink) {
+            links.push(
+              `<a href="${esc(i.artefactLink.href)}">${esc(i.artefactLink.label)}</a>`
+            );
+          }
+          if (i.coverUrl) {
+            links.push(`<a href="${esc(i.coverUrl)}" rel="noreferrer noopener">cover</a>`);
+          }
+          return `<tr>
+            <td data-label="Book">${rankTag}<strong>${esc(i.title)}</strong>
+              <span class="muted"> — ${esc(i.author)}</span></td>
+            <td data-label="Rights">${rightsChip}
+              <span class="muted sm"> ${esc(i.rightsStatus.replace("_", " "))}</span>
+              <div class="reason">${esc(i.reason)}</div></td>
+            <td data-label="Links">${links.join(" · ")}</td>
+            <td data-label="Next step" class="next">${nextHtml}</td>
+          </tr>`;
+        })
+        .join("");
+      return `<h2>${STAGE_LABEL[stage] ?? esc(stage)} <span class="muted">(${rows.length})</span></h2>
+      <table class="shelf"><thead><tr>
+        <th>Book</th><th>Rights</th><th>Links</th><th>Next step</th>
+      </tr></thead><tbody>${rowsHtml}</tbody></table>`;
+    })
+    .join("");
+
+  const empty = `<div class="empty">No books on the Shelf yet — run
+    <span class="mono">/scout &lt;topic&gt;</span> in Telegram; every book with a
+    verified source lands here as <strong>Scouted</strong>.</div>`;
+
+  const ladder = `<p class="muted sm">Stage ladder
+    <span class="mono">scouted → shortlisted → episode_plan → script_ready → recorded → published</span>
+    — forward only. Books whose rights are unknown or in copyright stay
+    <strong>commentary only</strong> and can never reach
+    <span class="mono">script_ready</span>; a re-scout refreshes rights but
+    never resets a stage.</p>`;
+
+  return layout(
+    "Shelf",
+    `${pageHead(
+      "Book Shelf",
+      `${items.length} book${items.length === 1 ? "" : "s"} on ${esc(
+        tenantName
+      )}'s shelf — read-only. Stage changes happen in Telegram via
+      <span class="mono">/stage</span> and are rights-gated in code.`
+    )}
+     ${items.length ? groupHtml : empty}
+     ${ladder}`,
+    "/shelf",
+    false,
+    "detail"
+  );
+}
+
 /** The present view: one artefact, full width, ready to read from. */
-export function dossierDetailPage(item: LibraryItem, payload: Record<string, unknown>): string {
+export function dossierDetailPage(
+  item: LibraryItem,
+  payload: Record<string, unknown>,
+  reliability?: ReliabilityReport
+): string {
   const list = (v: unknown): string[] => (Array.isArray(v) ? v.map(String) : []);
   const isBurmese = item.language === "my";
 
@@ -1303,6 +1452,27 @@ export function dossierDetailPage(item: LibraryItem, payload: Record<string, unk
           )}</span>.</div>`
       : "";
 
+  // Phase F: reliability panel + "thin" gate (never presentation-ready when thin).
+  const reliabilityBanner =
+    item.kind === "dossier" && reliability?.thin
+      ? `<div class="draft">⚠️ <strong>Thin — not presentation-ready.</strong> ${esc(
+          reliability.reasons.join("; ")
+        )}.</div>`
+      : "";
+  const reliabilityPanel =
+    item.kind === "dossier" && reliability
+      ? `<section class="note reliability${reliability.thin ? " is-thin" : ""}">
+        <strong>Reliability.</strong>
+        <span class="pill-row">
+          <span class="pill">${reliability.independentDomains} independent domain${reliability.independentDomains === 1 ? "" : "s"}</span>
+          <span class="pill">tiers: ${esc(formatTiers(reliability.sourcesByTier))}</span>
+          <span class="pill">freshness: ${esc(reliability.freshnessRange.label)}</span>
+          <span class="pill">single-source: ${Math.round(reliability.singleSourceShare * 100)}% (${reliability.singleSourceClaims}/${reliability.totalClaims})</span>
+          <span class="pill">${reliability.thin ? "thin" : "meets threshold"}</span>
+        </span>
+      </section>`
+      : "";
+
   return layout(
     KIND_LABEL[item.kind],
     `${pageHead(
@@ -1312,6 +1482,8 @@ export function dossierDetailPage(item: LibraryItem, payload: Record<string, unk
       )} · ${jobLink}`
     )}
      ${draftBanner}
+     ${reliabilityBanner}
+     ${reliabilityPanel}
      <div class="present-actions">${item.kind === "dossier" ? pdfLink : ""}</div>
      <div class="present${isBurmese ? " burmese" : ""}">${body}</div>`,
     "/library",

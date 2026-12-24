@@ -12,11 +12,16 @@ import {
   publications,
   rankChecks,
   researchBriefs,
+  sourceRegistry,
 } from "../db/schema.js";
 import { OUTPUT_ROOT } from "../render/renderer.js";
-import { defaultTenantSlug, listTenants } from "../tenants/loader.js";
+import { defaultTenantSlug, listTenants, loadTenant } from "../tenants/loader.js";
 import { collectTopics } from "../jobs/scheduler.js";
 import { budgetState, monthToDate, type BudgetState, type MonthSpend } from "../cost/usage.js";
+import { shelfBooks, nextStep } from "../channel/shelf.js";
+import { readingDecision } from "../channel/rights.js";
+import { computeReliability, type DomainDates, type ReliabilityReport } from "../dossier/reliability.js";
+import type { Dossier } from "../dossier/pipeline.js";
 import { loadIntelligence } from "../intel/config.js";
 import {
   checkPassword,
@@ -39,9 +44,11 @@ import {
   researchDetailPage,
   researchListPage,
   setActiveTenant,
+  shelfPage,
   type IntelView,
   type LibraryItem,
   type LibraryKind,
+  type ShelfItem,
   type TodayItem,
 } from "./html.js";
 
@@ -487,6 +494,10 @@ async function researchDetail(ws: string, id: string): Promise<Detail> {
 
 /** Library: this workspace's artefacts (dossier | scout | episode), newest first. */
 async function libraryList(ws: string): Promise<string> {
+  const tenant = loadTenant(ws);
+  const isChannel = tenant.brand.kind === "channel";
+  const channel = tenant.channel ?? null;
+  const now = new Date();
   const rows = await db
     .select({ d: dossiers })
     .from(dossiers)
@@ -494,16 +505,90 @@ async function libraryList(ws: string): Promise<string> {
     .where(eq(jobs.tenantSlug, ws))
     .orderBy(desc(dossiers.createdAt))
     .limit(300);
-  const items: LibraryItem[] = rows.map((r) => ({
-    id: r.d.id,
-    jobId: r.d.jobId,
-    kind: r.d.kind as LibraryKind,
-    topic: r.d.topic,
-    language: r.d.language,
-    reviewedAt: r.d.reviewedAt?.getTime() ?? null,
-    createdAt: r.d.createdAt.getTime(),
-  }));
-  return libraryPage(items);
+
+  const bookByJob = new Map<string, ReturnType<typeof shelfBooks>[number]>();
+  if (isChannel) {
+    for (const b of shelfBooks(ws)) {
+      if (b.jobId && !bookByJob.has(b.jobId)) bookByJob.set(b.jobId, b);
+    }
+  }
+
+  const items: LibraryItem[] = rows.map((r) => {
+    let nextCommand: string | undefined;
+    if (isChannel) {
+      if (r.d.kind === "dossier" && r.d.language === "my" && !r.d.reviewedAt) {
+        nextCommand = `/reviewed ${r.d.id}`;
+      } else if (r.d.kind === "scout") {
+        nextCommand = `/episode ${r.d.jobId} #1`;
+      } else if (r.d.kind === "episode") {
+        const book = bookByJob.get(r.d.jobId);
+        if (book) {
+          const step = nextStep(book, channel, now);
+          if (step.kind === "command") nextCommand = step.command;
+        }
+      }
+    }
+    return {
+      id: r.d.id,
+      jobId: r.d.jobId,
+      kind: r.d.kind as LibraryKind,
+      topic: r.d.topic,
+      language: r.d.language,
+      reviewedAt: r.d.reviewedAt?.getTime() ?? null,
+      ...(nextCommand ? { nextCommand } : {}),
+      createdAt: r.d.createdAt.getTime(),
+    };
+  });
+  return libraryPage(items, isChannel);
+}
+
+/** Phase D: the Book Shelf — channel workspaces only, read-only. */
+async function shelfList(ws: string): Promise<string> {
+  const tenant = loadTenant(ws);
+  const channel = tenant.channel ?? null;
+  const now = new Date();
+  const rows = shelfBooks(ws);
+
+  // Scoped artefact lookup (dossier/scout/episode) for links on the shelf.
+  const artefactRows = await db
+    .select({ id: dossiers.id, jobId: dossiers.jobId, kind: dossiers.kind })
+    .from(dossiers)
+    .innerJoin(jobs, eq(jobs.id, dossiers.jobId))
+    .where(eq(jobs.tenantSlug, ws))
+    .orderBy(desc(dossiers.createdAt));
+  const artefactByJob = new Map<string, { id: string; kind: string }>();
+  for (const r of artefactRows) {
+    if (!artefactByJob.has(r.jobId)) {
+      artefactByJob.set(r.jobId, { id: r.id, kind: r.kind });
+    }
+  }
+
+  const items: ShelfItem[] = rows.map((b) => {
+    // Recomputed here, not read from a stored flag: stale verification
+    // ages the book back to `unknown` between visits (amendment 2).
+    const decision = readingDecision(b.rights, channel, now);
+    const artefact = b.jobId ? artefactByJob.get(b.jobId) : undefined;
+    const assets = b.jobId ? jobImages(ws, b.jobId) : [];
+    const cover = assets.find((a) => /cover/i.test(a.name)) ?? assets[0];
+    return {
+      id: b.id,
+      title: b.title,
+      author: b.author,
+      stage: b.stage,
+      sourceUrl: b.sourceUrl,
+      scoutRank: b.scoutRank,
+      rightsStatus: decision.status,
+      mode: decision.mode,
+      reason: decision.reason,
+      next: nextStep(b, channel, now),
+      ...(artefact
+        ? { artefactLink: { href: `/dossiers/${artefact.id}`, label: artefact.kind } }
+        : {}),
+      ...(cover ? { coverUrl: cover.url } : {}),
+      updatedAt: b.updatedAt.getTime(),
+    };
+  });
+  return shelfPage(items, tenant.brand.name);
 }
 
 /** One artefact's present view — payload straight from the dossiers row. */
@@ -524,6 +609,36 @@ async function libraryDetail(ws: string, id: string): Promise<Detail> {
   } catch {
     payload = {};
   }
+  let reliability: ReliabilityReport | undefined;
+  if (row.d.kind === "dossier") {
+    const regRows = await db
+      .select({
+        domain: sourceRegistry.domain,
+        firstSeen: sourceRegistry.firstSeen,
+        lastSeen: sourceRegistry.lastSeen,
+      })
+      .from(sourceRegistry)
+      .where(eq(sourceRegistry.tenantSlug, ws));
+    const domainDates: Record<string, DomainDates> = {};
+    for (const r of regRows) {
+      domainDates[r.domain.trim().toLowerCase().replace(/^www\./, "")] = {
+        firstSeen: r.firstSeen,
+        lastSeen: r.lastSeen,
+      };
+    }
+    reliability = computeReliability(
+      {
+        findings: Array.isArray(payload.findings)
+          ? (payload.findings as Dossier["findings"])
+          : [],
+        references: Array.isArray(payload.references)
+          ? (payload.references as Dossier["references"])
+          : [],
+      },
+      undefined,
+      domainDates
+    );
+  }
   return {
     kind: "page",
     html: dossierDetailPage(
@@ -536,7 +651,8 @@ async function libraryDetail(ws: string, id: string): Promise<Detail> {
         reviewedAt: row.d.reviewedAt?.getTime() ?? null,
         createdAt: row.d.createdAt.getTime(),
       },
-      payload
+      payload,
+      reliability
     ),
   };
 }
@@ -802,6 +918,34 @@ export function createHandler(getSystem: SystemInfo) {
 
       if (path === "/library" && req.method === "GET") {
         return html(res, 200, await libraryList(ws));
+      }
+
+      // Phase D: the Book Shelf — channel workspaces only (404 elsewhere).
+      if (path === "/shelf" && req.method === "GET") {
+        try {
+          const tenant = loadTenant(ws);
+          if (tenant.brand.kind !== "channel") {
+            return html(
+              res,
+              404,
+              errorPage(
+                404,
+                "No Shelf here",
+                "The Book Shelf belongs to a channel workspace (brand kind: channel).",
+                "/",
+                "Back to Today"
+              )
+            );
+          }
+          return html(res, 200, await shelfList(ws));
+        } catch (err) {
+          console.error(`[web] /shelf failed:`, err);
+          return html(
+            res,
+            500,
+            errorPage(500, "Shelf unavailable", "The shelf could not be read — see the server log.", "/", "Back to Today")
+          );
+        }
       }
 
       // Session-scoped workspace switch: read-only, just re-scopes the views.

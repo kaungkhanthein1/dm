@@ -28,6 +28,7 @@ import { splitMessage } from "./telegram/format.js";
 import { setBudgetNotifier } from "./cost/usage.js";
 import { startScheduler } from "./intel/scheduler.js";
 import { startTopicScheduler, stopTopicScheduler } from "./jobs/scheduler.js";
+import { startBackupScheduler, stopBackupScheduler } from "./db/backup.js";
 import { listTenants, loadTenant, defaultTenantSlug } from "./tenants/loader.js";
 import { searchEnabled } from "./research/search.js";
 import { createHandler } from "./web/server.js";
@@ -385,9 +386,13 @@ async function main(): Promise<void> {
     log: (message) => console.log(message),
   });
 
+  // Daily online SQLite backup (safe under WAL, keeps BACKUP_KEEP_DAYS days).
+  startBackupScheduler((message) => console.log(message));
+
   const shutdown = (): void => {
     console.log("\nShutting down…");
     stopTopicScheduler();
+    stopBackupScheduler();
     bot.stop();
     process.exit(0);
   };

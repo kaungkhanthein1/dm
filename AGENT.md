@@ -108,6 +108,25 @@ controls it through a Telegram bot. Tenant brand knowledge lives in
     Sessions are HMAC-signed cookies derived from the password — no session
     table, no way to mint one without knowing it.
 
+22. **Factory gates live in code, never prompts.**
+    - **Rights gate** (`src/channel/rights.ts`): conservative default
+      `unknown`; stale verification ages back to `unknown`; only verified
+      public-domain originals may reach a full-reading plan or `script_ready`.
+    - **Book Shelf** (`src/channel/shelf.ts`): stages only move forward
+      (`scouted → shortlisted → episode_plan → script_ready → recorded →
+      published`); re-scouts refresh rights/source/rank without resetting
+      stage; `findBook` throws on ambiguity, runner uses exact `findByTitle`.
+    - **Burmese language guard** (`src/content/language.ts`): retries once,
+      then fails readably. Burmese dossiers carry "Draft: needs narrator
+      review" until `/reviewed <id>`.
+    - **Reliability / thin gate** (`src/dossier/reliability.ts`): computes
+      domains, tier counts, `source_registry` freshness range, and
+      single-source claim share; below `DOSSIER_MIN_*` /
+      `DOSSIER_MAX_SINGLE_SOURCE_SHARE`, mark **Thin — not
+      presentation-ready** everywhere (dashboard, MD/PDF, Telegram).
+    - **SQLite backups** (`src/db/backup.ts`): always use online
+      `db.backup()` (safe under WAL), never raw `cp` of a live DB.
+
 ## Conventions
 
 - TypeScript strict, ESM, NodeNext — imports use explicit `.js` extensions.
@@ -122,12 +141,14 @@ controls it through a Telegram bot. Tenant brand knowledge lives in
 ## Verifying changes
 
 ```bash
-npm test                # typecheck + smoke + pipeline + render + web + intel
-npm run smoke           # offline: tenants, DB, scorers, formatters
-npm run test:pipeline   # full pipeline vs mock LLM: research, create, job states
-npm run test:render     # PNG dimensions, Chromium cleanup, approval + publishers
-npm run test:web        # dashboard auth gate, routes, escaping, traversal guard
-npm run test:intel      # Tier A: page diffing, rank maths, scheduler sweep
+npm test                # typecheck + smoke + pipeline + render + web + intel + scheduler
+npm run smoke           # offline: tenants, DB, scorers, cost/budget, HELP drift, shelf, reliability, backup
+npm run test:pipeline   # full pipeline vs mock LLM: research, create, dossier grounding, scout, episode
+npm run test:render     # PNG dimensions, Burmese font, dossier PDF, cover/thumb, cleanup, publishers
+npm run test:web        # dashboard auth gate, scoping, /shelf, /library next commands, reliability panel
+npm run test:intel      # Tier A: page diffing, rank maths (EN + MY), scheduler sweep
+npm run test:scheduler  # standing topic cadence, due logic, timer lifecycle
+npm run backup          # manual online SQLite snapshot + prune
 npm run quality         # LIVE: research → content vs the real LLM (uses .env)
 npm run route           # LIVE: free-text intent routing vs the real LLM
 npm run dev             # only with real .env keys
@@ -182,7 +203,16 @@ LLM so the whole draft → repair → editor chain is asserted offline.
   normal research job. `src/intel/scheduler.ts` runs due tasks every 15 min,
   one at a time, alerting only on real movement and on failure *transitions*.
   Verify with `npm run test:intel`; discover rivals with `npm run discover`.
-- **Next**: publish scheduling, more channel APIs (X/Threads).
+- **Research factory (Phases 1–6 & A–G, done)**:
+  - **Core & channels**: workspace kinds (`company` / `channel`), `sources.yaml`, `topics.yaml`, `channel.yaml`, fetch → passages → verification gates → `source_registry`, dossier Markdown/PDF export, rights-gated Book Scout & Episode Plan + cover/thumbnail + bilingual metadata, Burmese font bundling (`Noto Sans Myanmar`).
+  - **A (trust & correctness)**: workspace-scoped dashboard reads & 403 ownership pages, Burmese script guard, narrator review banner + `/reviewed <id>`, HELP ↔ command drift guard, `stopTopicScheduler()` cleanup.
+  - **B (live proof)**: [docs/PROOF.md](docs/PROOF.md) recorded against Tavily + `gemini-2.5-flash`.
+  - **C (daily practice)**: Today Factory strip, New in your Library, Needs you, `llm_usage` cost ledger, once-per-month `budget_alerts`.
+  - **D (Book Shelf)**: `books` table, forward-only stages, rights gate on `script_ready+`, `/shortlist`, `/stage`, channel-only `/shelf`.
+  - **E (cross-pipeline links)**: `/create --dossier <id>` grounding, channel `/library` copyable next commands, clean bilingual `formatEpisode`.
+  - **F (reliability panel)**: deterministic `src/dossier/reliability.ts` + configurable env thresholds + **Thin — not presentation-ready** across dashboard, MD/PDF, and Telegram.
+  - **G (operations)**: runbook in `README.md`, complete `.env.example`, updated `AGENT.md`, trimmed `docs/FACTORY.md`, daily online SQLite backup (`src/db/backup.ts` + `npm run backup`).
+- **Next**: publish scheduling, off-host S3 backup sync on EB, more channel APIs (X/Threads).
 
 Jobs in `awaiting_approval` are waiting on the inline buttons; the state
 machine in `src/approvals/queue.ts` is the single source of truth — extend

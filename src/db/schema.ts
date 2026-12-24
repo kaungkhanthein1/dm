@@ -195,6 +195,43 @@ export const budgetAlerts = sqliteTable("budget_alerts", {
   alertedAt: integer("alerted_at", { mode: "timestamp_ms" }).notNull(),
 });
 
+/** Phase D: the Book Shelf's stage ladder — forward-only, one-way at the top. */
+export const bookStage = [
+  "scouted",
+  "shortlisted",
+  "episode_plan",
+  "script_ready",
+  "recorded",
+  "published",
+] as const;
+export type BookStage = (typeof bookStage)[number];
+
+/**
+ * Phase D: one row per book the scout found (channel workspaces only).
+ * A re-scout updates rights/source/rank in place and NEVER resets `stage`;
+ * `script_ready` and beyond are refused in code for commentary-only books.
+ */
+export const books = sqliteTable("books", {
+  id: text("id").primaryKey(),
+  tenantSlug: text("tenant_slug")
+    .notNull()
+    .references(() => tenants.slug),
+  title: text("title").notNull(),
+  author: text("author").notNull(),
+  /** BookRights JSON snapshot — the gate recomputes from this at each step. */
+  rightsJson: text("rights_json").notNull(),
+  stage: text("stage", { enum: bookStage }).notNull().default("scouted"),
+  sourceUrl: text("source_url").notNull(),
+  /** Rank in the scout report that last updated this row (for /episode #n). */
+  scoutRank: integer("scout_rank").notNull().default(0),
+  /** Job that last changed the row (scout job, then episode job). */
+  jobId: text("job_id").references(() => jobs.id),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+export type BookRow = typeof books.$inferSelect;
+
 export type IntelRun = typeof intelRuns.$inferSelect;
 export type CompetitorSnapshot = typeof competitorSnapshots.$inferSelect;
 export type RankCheck = typeof rankChecks.$inferSelect;

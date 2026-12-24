@@ -10,7 +10,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { AddressInfo } from "node:net";
 import { initDb, db } from "../src/db/client.js";
-import { approvals, budgetAlerts, dossiers, jobs, llmUsage, publications, researchBriefs, tenants } from "../src/db/schema.js";
+import { approvals, books, budgetAlerts, dossiers, jobs, llmUsage, publications, researchBriefs, tenants } from "../src/db/schema.js";
 import { createHandler } from "../src/web/server.js";
 import { SESSION_COOKIE } from "../src/web/auth.js";
 import { env } from "../src/config.js";
@@ -155,7 +155,11 @@ const seed = async (): Promise<void> => {
 
   await db
     .insert(tenants)
-    .values({ slug: TENANT, name: "Web Test", configPath: "tenants/web-test.yaml", createdAt: new Date(NOW) })
+    .values([
+      { slug: TENANT, name: "Web Test", configPath: "tenants/web-test.yaml", createdAt: new Date(NOW) },
+      { slug: "audiobooks", name: "Audiobooks", configPath: "tenants/audiobooks/brand.yaml", createdAt: new Date(NOW) },
+      { slug: "co-define", name: "Co-define", configPath: "tenants/co-define/brand.yaml", createdAt: new Date(NOW) },
+    ])
     .onConflictDoNothing();
 
   await db
@@ -225,6 +229,117 @@ const seed = async (): Promise<void> => {
       },
     ])
     .run();
+
+  // Phase D: Book Shelf rows — two in channel (`audiobooks`), one in company.
+  await db.delete(books);
+  await db
+    .insert(books)
+    .values([
+      {
+        id: "bk-wt-pd",
+        tenantSlug: "audiobooks",
+        title: "Old Burmese Classic",
+        author: "Sayagyi <script>alert(1)</script>",
+        rightsJson: JSON.stringify({
+          status: "public_domain",
+          jurisdiction: "Myanmar",
+          authorDeathYear: 1925,
+          textProvenance: { kind: "original", detail: "1920 print" },
+          translationStatus: "unknown",
+          sourceUrl: "https://example.org/classic",
+          verifiedAt: new Date().toISOString(),
+        }),
+        stage: "shortlisted",
+        sourceUrl: "https://example.org/classic",
+        scoutRank: 1,
+        jobId: null,
+        createdAt: new Date(NOW),
+        updatedAt: new Date(NOW),
+      },
+      {
+        id: "bk-wt-unk",
+        tenantSlug: "audiobooks",
+        title: "မြန်မာဝတ္ထု",
+        author: "Modern Author",
+        rightsJson: JSON.stringify({
+          status: "unknown",
+          jurisdiction: "",
+          authorDeathYear: null,
+          textProvenance: "unknown",
+          sourceUrl: "",
+          verifiedAt: "",
+        }),
+        stage: "episode_plan",
+        sourceUrl: "https://example.org/modern",
+        scoutRank: 2,
+        jobId: null,
+        createdAt: new Date(NOW),
+        updatedAt: new Date(NOW),
+      },
+      {
+        id: "bk-wt-co",
+        tenantSlug: "co-define",
+        title: "Company-Only Book",
+        author: "Nope",
+        rightsJson: JSON.stringify({ status: "unknown" }),
+        stage: "scouted",
+        sourceUrl: "https://example.org/co",
+        scoutRank: 1,
+        jobId: null,
+        createdAt: new Date(NOW),
+        updatedAt: new Date(NOW),
+      },
+    ])
+    .run();
+
+  // Phase E: channel Library items for testing copyable next-step commands.
+  await db
+    .insert(jobs)
+    .values([
+      {
+        id: "wt-ch-dos-01",
+        tenantSlug: "audiobooks",
+        type: "dossier",
+        prompt: "Burmese classic dossier",
+        status: "completed",
+        createdAt: new Date(NOW),
+        updatedAt: new Date(NOW),
+      },
+      {
+        id: "wt-ch-scout-01",
+        tenantSlug: "audiobooks",
+        type: "scout",
+        prompt: "Classic Burmese scout",
+        status: "completed",
+        createdAt: new Date(NOW),
+        updatedAt: new Date(NOW),
+      },
+    ])
+    .onConflictDoNothing();
+  await db
+    .insert(dossiers)
+    .values([
+      {
+        id: "ch-dos-wt-01",
+        jobId: "wt-ch-dos-01",
+        kind: "dossier",
+        topic: "မြန်မာဂန္ထဝင်",
+        language: "my",
+        payloadJson: JSON.stringify(dossierPayload),
+        reviewedAt: null,
+        createdAt: new Date(NOW + 1000),
+      },
+      {
+        id: "ch-scout-wt-01",
+        jobId: "wt-ch-scout-01",
+        kind: "scout",
+        topic: "Classic Burmese scout",
+        language: "my",
+        payloadJson: JSON.stringify({ topic: "Classic Burmese scout", language: "my", books: [], generatedAt: new Date(NOW).toISOString() }),
+        createdAt: new Date(NOW + 2000),
+      },
+    ])
+    .onConflictDoNothing();
 
   await db
     .insert(researchBriefs)
@@ -498,6 +613,12 @@ async function run(): Promise<void> {
       presentBody.includes("&lt;script&gt;") && !presentBody.includes("<script>alert('xss')</script>")
     );
     check("present view lists references", presentBody.includes("example.com") && presentBody.includes("tier-2"));
+    check(
+      "dossier detail shows reliability panel and thin warning for 1-domain fixture",
+      presentBody.includes("Reliability.") &&
+        presentBody.includes("1 independent domain") &&
+        presentBody.includes("Thin — not presentation-ready")
+    );
     check("present view links the source job", presentBody.includes(`/jobs/${RESEARCH_JOB}`));
 
     // Phase A3: Burmese dossier = draft until /reviewed clears the flag.
@@ -579,6 +700,14 @@ async function run(): Promise<void> {
     );
     const libOther = await get("/library", other);
     check("/library scoped to the workspace", !(await libOther.text()).includes("မြန်မာစာအုပ်"));
+    const libChannel = await (await get("/library", channelWs)).text();
+    check(
+      "channel /library shows copyable next commands",
+      libChannel.includes("Next step") &&
+        libChannel.includes("/reviewed ch-dos-wt-01") &&
+        libChannel.includes("/episode wt-ch-scout-01 #1") &&
+        libChannel.includes("navigator.clipboard.writeText")
+    );
     const resOther = await get("/research", other);
     check("/research scoped to the workspace", !(await resOther.text()).includes("design sprint pricing"));
 
@@ -606,6 +735,43 @@ async function run(): Promise<void> {
     check(
       "intel never leaks another workspace's site",
       !intelChannelBody.includes("co-define.vercel.app") && intelChannelBody.includes("Tier A intelligence")
+    );
+
+    // 8b. Phase D: Book Shelf auth, workspace gate, scoping, escaping.
+    const anonShelf = await get("/shelf");
+    check(
+      "/shelf without session → redirected to login",
+      anonShelf.status === 302 && (anonShelf.headers.get("location") ?? "").startsWith("/"),
+      `status ${anonShelf.status}`
+    );
+
+    const coShelf = await get("/shelf", other);
+    check("/shelf in company workspace → 404", coShelf.status === 404, `status ${coShelf.status}`);
+    const coNav = await (await get("/", other)).text();
+    check("company workspace nav omits Shelf link", !coNav.includes('href="/shelf"'));
+
+    const chShelf = await get("/shelf", channelWs);
+    const chShelfBody = await chShelf.text();
+    check("/shelf in channel workspace → 200", chShelf.status === 200, `status ${chShelf.status}`);
+    check("channel workspace nav shows Shelf link", chShelfBody.includes('href="/shelf"'));
+    check(
+      "/shelf groups by stage and shows rights badges",
+      chShelfBody.includes("Shortlisted") &&
+        chShelfBody.includes("Episode plan") &&
+        chShelfBody.includes("full reading eligible") &&
+        chShelfBody.includes("commentary only")
+    );
+    check(
+      "/shelf shows scout rank and copyable command",
+      chShelfBody.includes("#1") &&
+        chShelfBody.includes("/stage bk-wt-pd episode_plan") &&
+        chShelfBody.includes("navigator.clipboard.writeText")
+    );
+    check(
+      "/shelf escapes HTML, renders Burmese, and scopes by workspace",
+      !chShelfBody.includes("<script>alert(1)</script>") &&
+        chShelfBody.includes("မြန်မာဝတ္ထု") &&
+        !chShelfBody.includes("Company-Only Book")
     );
 
     // 9. Assets: served inside OUTPUT_ROOT, blocked outside it.
@@ -664,6 +830,7 @@ async function run(): Promise<void> {
     });
     // Phase C fixture: never leave a fake workspace on disk for the bot.
     rmSync(join("tenants", TENANT), { recursive: true, force: true });
+    await db.delete(books);
   }
 
   console.log(`\n🌐 WEB TEST ${failed === 0 ? "PASSED" : "FAILED"} — ${passed} passed, ${failed} failed`);

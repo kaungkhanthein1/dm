@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { db, initDb } from "../db/client.js";
 import { jobs, researchBriefs, dossiers, tenants, type JobStatus, type JobType } from "../db/schema.js";
-import { eq, desc } from "drizzle-orm";
+import { eq, desc, and, or } from "drizzle-orm";
 import { loadTenant, listTenants, type Tenant } from "../tenants/loader.js";
 import { runResearch, type ResearchBrief } from "../research/pipeline.js";
 import { runCreate, type ContentPackage } from "../content/copywriter.js";
@@ -10,6 +10,7 @@ import { exportDossier } from "../dossier/export.js";
 import { runScout, type ScoutReport, type ScoutBook } from "../channel/scout.js";
 import { runEpisode, type EpisodePlan } from "../channel/episode.js";
 import { renderCover } from "../channel/cover.js";
+import { shelveReport, findByTitle, setStage, stageIndex } from "../channel/shelf.js";
 
 export type JobOutput = ResearchBrief | ContentPackage | Dossier | ScoutReport | EpisodePlan;
 
@@ -82,6 +83,33 @@ function updateJob(
     .set({ ...patch, updatedAt: new Date() })
     .where(eq(jobs.id, id))
     .run();
+}
+
+/** Resolve a dossier by dossier id or job id within the same workspace. */
+function findDossier(
+  id: string,
+  tenantSlug: string
+): { id: string; jobId: string; dossier: Dossier } | undefined {
+  const row = db
+    .select({
+      id: dossiers.id,
+      jobId: dossiers.jobId,
+      payloadJson: dossiers.payloadJson,
+    })
+    .from(dossiers)
+    .innerJoin(jobs, eq(jobs.id, dossiers.jobId))
+    .where(
+      and(
+        eq(jobs.tenantSlug, tenantSlug),
+        eq(dossiers.kind, "dossier"),
+        or(eq(dossiers.id, id), eq(dossiers.jobId, id))
+      )
+    )
+    .orderBy(desc(dossiers.createdAt))
+    .limit(1)
+    .get();
+  if (!row) return undefined;
+  return { id: row.id, jobId: row.jobId, dossier: JSON.parse(row.payloadJson) as Dossier };
 }
 
 /**
@@ -189,6 +217,14 @@ export async function runJob(id: string): Promise<void> {
           createdAt: new Date(),
         })
         .run();
+      // Phase D: the shelf is channel-only — every verified book lands
+      // there (existing rows keep their stage; rights/rank refresh).
+      if (tenant.brand.kind === "channel") {
+        const { created, updated } = shelveReport(report, job.tenantSlug, job.id);
+        if (created + updated > 0) {
+          console.log(`[shelf] scout ${job.id}: ${created} new, ${updated} refreshed`);
+        }
+      }
       updateJob(id, { status: "completed", outputJson: JSON.stringify(report) });
       await handlers?.onCompleted(id, "scout", report);
       return;
@@ -252,6 +288,15 @@ export async function runJob(id: string): Promise<void> {
           err instanceof Error ? err.message : err
         );
       }
+      // Phase D: a finished plan moves the shelf book to `episode_plan`
+      // (forward only — a re-plan never demotes a recorded book).
+      if (tenant.brand.kind === "channel") {
+        const shelfBook = findByTitle(job.tenantSlug, plan.book.title, plan.book.author);
+        if (shelfBook && stageIndex(shelfBook.stage) < stageIndex("episode_plan")) {
+          setStage(shelfBook.id, "episode_plan", job.id);
+          console.log(`[shelf] ${shelfBook.id} → episode_plan (job ${job.id})`);
+        }
+      }
       updateJob(id, { status: "completed", outputJson: JSON.stringify(plan) });
       await handlers?.onCompleted(id, "episode", plan);
       return;
@@ -261,7 +306,25 @@ export async function runJob(id: string): Promise<void> {
     // Priority: explicit link → parent job's brief (regenerate) → auto-research.
 
     let research: ResearchBrief | undefined;
+    let dossier: Dossier | undefined;
+    let dossierId: string | undefined;
     let source: "linked" | "auto" | "none" = "none";
+
+    if (input.dossierId) {
+      const found = findDossier(String(input.dossierId), job.tenantSlug);
+      if (!found) {
+        throw new Error(
+          `No dossier "${String(input.dossierId)}" found in workspace "${job.tenantSlug}".`
+        );
+      }
+      dossier = found.dossier;
+      dossierId = found.id;
+      source = "linked";
+      // Reuse the dossier's underlying research brief when no explicit --research was given.
+      if (!input.researchJobId) {
+        research = findBrief(found.jobId);
+      }
+    }
     if (input.researchJobId) {
       research = findBrief(input.researchJobId as string);
       if (research) source = "linked";
@@ -271,7 +334,7 @@ export async function runJob(id: string): Promise<void> {
       research = findBrief(input.regenerateOf as string);
       if (research) source = "linked";
     }
-    if (!research) {
+    if (!research && !dossier) {
       // Grounding is mandatory: never let the copywriter invent communities
       // or angles. A research failure degrades to "no brief" (empty
       // communities) rather than failing the whole content job.
@@ -297,7 +360,10 @@ export async function runJob(id: string): Promise<void> {
       }
     }
 
-    const pkg = await runCreate(job.prompt, tenant, research, { source });
+    const pkg = await runCreate(job.prompt, tenant, research, {
+      source,
+      ...(dossier ? { dossier, dossierId } : {}),
+    });
     updateJob(id, { status: "awaiting_approval", outputJson: JSON.stringify(pkg) });
     await handlers?.onCompleted(id, "create", pkg);
   } catch (err) {

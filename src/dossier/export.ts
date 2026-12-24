@@ -4,6 +4,7 @@ import { chromium, type Browser } from "playwright";
 import { jobOutputDir } from "../render/renderer.js";
 import { fontFaceCss } from "../render/fonts.js";
 import type { Dossier } from "./pipeline.js";
+import { computeReliability, formatTiers, type ReliabilityReport } from "./reliability.js";
 import type { Tenant } from "../tenants/loader.js";
 
 /**
@@ -20,12 +21,34 @@ function htmlEscape(s: string): string {
     .replace(/"/g, "&quot;");
 }
 
-export function dossierToMarkdown(d: Dossier, tenant: Tenant): string {
+export function dossierToMarkdown(
+  d: Dossier,
+  tenant: Tenant,
+  reliability: ReliabilityReport = computeReliability(d)
+): string {
   const lines: string[] = [];
   lines.push(`# ${d.topic}`);
   lines.push("");
   lines.push(
     `*Dossier · ${d.language === "my" ? "Burmese (my)" : "English (en)"} · ${tenant.brand.name}*`
+  );
+  if (reliability.thin) {
+    lines.push("");
+    lines.push(
+      `> **Thin — not presentation-ready:** ${reliability.reasons.join("; ")}.`
+    );
+  }
+  lines.push("");
+  lines.push("## Reliability");
+  lines.push("");
+  lines.push(
+    `- Status: **${reliability.thin ? "thin (not presentation-ready)" : "ready"}**`
+  );
+  lines.push(`- Independent domains: ${reliability.independentDomains}`);
+  lines.push(`- Sources by tier: ${formatTiers(reliability.sourcesByTier)}`);
+  lines.push(`- Freshness range: ${reliability.freshnessRange.label}`);
+  lines.push(
+    `- Single-source claims: ${Math.round(reliability.singleSourceShare * 100)}% (${reliability.singleSourceClaims}/${reliability.totalClaims})`
   );
   lines.push("");
   lines.push("## Summary");
@@ -80,9 +103,20 @@ export function dossierToMarkdown(d: Dossier, tenant: Tenant): string {
  * Burmese dossier is unreviewed the sheet itself says "Draft: needs narrator
  * review" — a presenter must never mistake a draft for a finished dossier.
  */
-export function dossierToHtml(d: Dossier, tenant: Tenant, reviewed = false): string {
+export function dossierToHtml(
+  d: Dossier,
+  tenant: Tenant,
+  reviewed = false,
+  reliability: ReliabilityReport = computeReliability(d)
+): string {
   const c = tenant.brand.visual.colors;
   const font = `${tenant.brand.visual.font}, ${d.language === "my" ? "Noto Sans Myanmar, " : ""}sans-serif`;
+  const reliabilityBanner = reliability.thin
+    ? `  <div class="draft">Thin — not presentation-ready: ${htmlEscape(
+        reliability.reasons.join("; ")
+      )}.</div>\n`
+    : "";
+  const reliabilityPanel = `  <section class="reliability"><strong>Reliability:</strong> ${reliability.independentDomains} independent domain${reliability.independentDomains === 1 ? "" : "s"} · tiers: ${htmlEscape(formatTiers(reliability.sourcesByTier))} · freshness: ${htmlEscape(reliability.freshnessRange.label)} · single-source claims: ${Math.round(reliability.singleSourceShare * 100)}% (${reliability.singleSourceClaims}/${reliability.totalClaims}) · <strong>${reliability.thin ? "thin" : "meets threshold"}</strong></section>\n`;
   const findings = d.findings.length
     ? d.findings
         .map(
@@ -163,7 +197,7 @@ ${fontFaceCss(font)}
 <body>
   <h1>${htmlEscape(d.topic)}</h1>
   <div class="meta">Dossier · ${d.language === "my" ? "Burmese (my)" : "English (en)"} · ${htmlEscape(tenant.brand.name)}</div>
-${
+${reliabilityBanner}${reliabilityPanel}${
   d.language === "my" && !reviewed
     ? `  <div class="draft">Draft: needs narrator review — not presentation-ready until the narrator approves it.</div>\n`
     : ""

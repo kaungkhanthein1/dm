@@ -5,9 +5,12 @@ one bot: research markets, generate channel-native copy, score it for
 SEO / AEO / GEO, render branded PNG graphics on demand, approve via inline
 buttons, and publish through pluggable adapters.
 
-**Current phase: Phase 3** — Meta Graph + LinkedIn publisher adapters are in,
-chained after the local dry-run bundle. Publish confirmations with permalinks
-come back in Telegram.
+**Current status: Factory Phases A–G complete.** Two workspaces (`co-define`
+company + `audiobooks` Burmese-language channel), evidence-gated research &
+dossiers with reliability/"thin" checks, rights-gated Book Shelf, read-only
+password-protected dashboard, monthly cost/budget tracking, standing topic
+scheduler, and daily online SQLite backups. See [docs/FACTORY.md](docs/FACTORY.md)
+for current status and [docs/PROOF.md](docs/PROOF.md) for the live provider proof.
 
 ## Architecture
 
@@ -53,6 +56,15 @@ cp .env.example .env
 | `SEARCH_PROVIDER` | | `tavily` \| `serper` \| `brave` — enables live web research |
 | `SEARCH_API_KEY` | | key for the chosen provider (optional; falls back to LLM knowledge) |
 | `DATABASE_PATH` | | defaults to `./data/dm-agent.db` (SQLite) |
+| `BACKUP_DIR` | | defaults to `<db dir>/backups` (daily online SQLite snapshots) |
+| `BACKUP_KEEP_DAYS` | | days of daily backups to retain (default `14`) |
+| `PAGE_CACHE_DIR` | | defaults to `<db dir>/cache` (24h fetch cache) |
+| `FETCH_PAGES` / `FETCH_MAX_BYTES` / `FETCH_TIMEOUT_MS` / `PAGE_CACHE_TTL_HOURS` | | research fetch caps (defaults `12` / `300000` / `10000` / `24`) |
+| `LLM_COST_USD_PER_1M_INPUT` / `LLM_COST_USD_PER_1M_OUTPUT` | | USD per 1M tokens for dashboard spend (default `0` = unpriced) |
+| `MONTHLY_BUDGET_USD` | | sends one Telegram alert per month when crossed (`0` = no cap) |
+| `DOSSIER_MIN_DOMAINS` / `DOSSIER_MAX_SINGLE_SOURCE_SHARE` / `DOSSIER_MIN_CLAIMS` | | reliability thresholds; below these a dossier is marked `thin` (defaults `2` / `0.5` / `1`) |
+| `DASHBOARD_PASSWORD` | | enables the read-only dashboard; empty leaves `/` as EB JSON health |
+| `PLAYWRIGHT_BROWSERS_PATH` | | optional browser cache path (used on Elastic Beanstalk) |
 | `PUBLISHER` | | `dryrun` (default) or `webhook` |
 | `PUBLISHER_WEBHOOK_URL` | | Make/n8n/Zapier endpoint when `PUBLISHER=webhook` |
 | `META_PAGE_ID` | | Facebook Page id — Meta adapter activates when set with the token |
@@ -83,13 +95,49 @@ npm run dev        # starts the Telegram bot (long polling)
 
 | Command | What it does |
 |---|---|
-| `/research <topic>` | Pain points, trending angles, keyword clusters, high-signal communities, outreach angles, sources |
-| `/create <brief>` | Multi-channel captions (LinkedIn/Facebook/X/Threads) + short-form script + web snippet + AEO answer block, each with SEO/AEO/GEO checklists |
-| `/create <brief> --research <jobId>` | Reuses a research brief's pain points & communities |
-| `/jsonld <jobId>` | Fetch the JSON-LD block for a finished content job (not dumped on every delivery) |
+| `/research <topic>` | Fetch + verify pages, build structured brief with evidence & ranked sources |
+| `/dossier <topic\|briefId>` | Build presentation dossier (summary, findings, references, talking points, PDF + Markdown; add `--my`/`--en`) |
+| `/reviewed <id>` | Clear the `Draft: needs narrator review` flag on a Burmese dossier and rebuild its PDF |
+| `/scout <topic>` | Rank candidate books for a channel workspace (rights-gated, auto-shelved) |
+| `/shortlist <n>` | Shortlist book `#n` from the newest scout report onto the Shelf |
+| `/episode <scoutJobId> [#n]` | Episode plan + Burmese script draft + cover/thumbnail + bilingual titles/description/keywords in one step |
+| `/stage <book> <stage>` | Advance a shelf book (`scouted → shortlisted → episode_plan → script_ready → recorded → published`, rights-gated) |
+| `/create <brief>` | Multi-channel captions (LinkedIn/Facebook/X/Threads) + short-form script + web snippet + AEO answer block |
+| `/create <brief> --research <jobId>` | Reuse a research brief's pain points & communities |
+| `/create <brief> --dossier <id>` | Ground copy in a dossier's verified findings & talking points |
+| `/jsonld <jobId>` | Fetch the JSON-LD block for a finished content job |
 | `/status` | Recent jobs and states |
-| `/tenants`, `/tenant <slug>` | List / switch the active brand tenant |
+| `/tenants`, `/tenant <slug>` | List / switch the active workspace |
+| `/help` | List all registered commands |
 | free text | **Routed by intent** (`src/telegram/intent.ts`): a brief becomes a `/create` job, anything else gets a short conversational reply |
+
+## Operations Runbook
+
+### Daily checks
+1. Open the dashboard (`/` = Today) to check **New in your Library**, **Needs you** (pending approvals + unreviewed Burmese dossiers), the **Factory** strip (last run, failures, next due time per standing topic), and **month-to-date cost**.
+2. Review any dossier showing **Thin — not presentation-ready** before presenting; broaden sources rather than overriding the gate.
+3. For the channel workspace, use **Shelf** (`/shelf`) or **Library** (`/library`) to copy the next Telegram command (`/shortlist`, `/episode`, `/reviewed`, `/stage`).
+
+### Backups & restore (SQLite)
+The bot runs `startBackupScheduler()` (`src/db/backup.ts`) automatically: it takes one online SQLite snapshot per UTC day via `better-sqlite3`'s `backup()` API (safe under WAL mode) into `BACKUP_DIR` (default `<dirname(DATABASE_PATH)>/backups/dm-agent-YYYY-MM-DD.db`) and prunes snapshots older than `BACKUP_KEEP_DAYS` (default `14`).
+
+Manual snapshot on demand:
+```bash
+npm run backup
+```
+
+Restore from a snapshot:
+```bash
+# 1. Stop the bot/server process first so no writers are open.
+# 2. Keep a copy of the current DB (and remove stale -wal/-shm sidecars).
+cp data/dm-agent.db data/dm-agent.db.before-restore
+rm -f data/dm-agent.db-wal data/dm-agent.db-shm
+# 3. Restore the chosen daily snapshot.
+cp data/backups/dm-agent-YYYY-MM-DD.db data/dm-agent.db
+# 4. Restart the bot/server and verify /health + /status + dashboard.
+```
+
+> Off-host durability: on Elastic Beanstalk, `/var/app/data` survives redeploys but **not** instance replacement. Sync `<BACKUP_DIR>` to S3 or enable EBS snapshots before relying on it as your sole disaster-recovery copy.
 
 ### Approval queue (inline buttons)
 

@@ -129,6 +129,22 @@ const OTHER_DDL = `
       alerted_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS books (
+      id           TEXT PRIMARY KEY,
+      tenant_slug  TEXT NOT NULL REFERENCES tenants(slug),
+      title        TEXT NOT NULL,
+      author       TEXT NOT NULL,
+      rights_json  TEXT NOT NULL,
+      stage        TEXT NOT NULL DEFAULT 'scouted' CHECK (stage IN
+        ('scouted','shortlisted','episode_plan','script_ready','recorded','published')),
+      source_url   TEXT NOT NULL,
+      scout_rank   INTEGER NOT NULL DEFAULT 0,
+      job_id       TEXT REFERENCES jobs(id),
+      created_at   INTEGER NOT NULL,
+      updated_at   INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_books_tenant_stage ON books(tenant_slug, stage);
+
     CREATE TABLE IF NOT EXISTS source_registry (
       tenant_slug     TEXT NOT NULL REFERENCES tenants(slug),
       domain          TEXT NOT NULL,

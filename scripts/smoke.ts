@@ -489,10 +489,292 @@ assert.deepEqual(
   helpCommands,
   `HELP lists [${helpCommands.join(", ")}] but the bot registers [${registered.join(", ")}]`
 );
-for (const required of ["dossier", "scout", "episode", "reviewed", "research", "create"]) {
+for (const required of [
+  "dossier",
+  "scout",
+  "episode",
+  "shortlist",
+  "stage",
+  "reviewed",
+  "research",
+  "create",
+]) {
   assert.ok(registered.includes(required), `command /${required} must exist`);
 }
 ok("telegram commands", `${registered.length} registered, all documented in /help`);
+
+// ── Book Shelf (Phase D) ───────────────────────────────────────────────
+import {
+  shelveBook,
+  shelveReport,
+  findBook,
+  findByTitle,
+  advanceStage,
+  setStage,
+  shortlistFromReport,
+  shelfBooks,
+  nextStep,
+} from "../src/channel/shelf.js";
+import type { ScoutBook, ScoutReport } from "../src/channel/scout.js";
+import { db as smokeDb } from "../src/db/client.js";
+import { books as booksTable } from "../src/db/schema.js";
+import { eq as smokeEq } from "drizzle-orm";
+
+const freshDate = new Date("2026-12-20T00:00:00Z");
+const nowDate = new Date("2026-12-24T00:00:00Z");
+const staleDate = new Date("2025-01-01T00:00:00Z");
+const channelRights = channel.channel ?? { rights: { staleAfterDays: 90 } };
+
+const pdBook: ScoutBook = {
+  rank: 1,
+  title: "River Tale",
+  author: "Author One",
+  summary: "A classic river story.",
+  whyFit: "strong classic",
+  scores: { storyStrength: 9, burmeseFit: 9, existingBurmeseEdition: 8 },
+  compositeScore: 8.7,
+  rights: {
+    status: "public_domain",
+    jurisdiction: "Myanmar",
+    authorDeathYear: 1920,
+    textProvenance: { kind: "original", detail: "1915 print" },
+    translationStatus: "unknown",
+    sourceUrl: "https://example.org/river-tale",
+    verifiedAt: freshDate.toISOString(),
+  },
+  reading: {
+    allowed: true,
+    mode: "full-reading",
+    status: "public_domain",
+    jurisdiction: "Myanmar",
+    authorDeathYear: 1920,
+    reason: "verified public domain original",
+  },
+  source: { title: "Archive", url: "https://example.org/river-tale" },
+};
+
+const unknownBook: ScoutBook = {
+  rank: 2,
+  title: "River Tale Two",
+  author: "Author Two",
+  summary: "Needs rights verification.",
+  whyFit: "needs check",
+  scores: { storyStrength: 7, burmeseFit: 7, existingBurmeseEdition: 7 },
+  compositeScore: 7,
+  rights: {
+    status: "unknown",
+    jurisdiction: "",
+    authorDeathYear: null,
+    textProvenance: { kind: "unknown", detail: "" },
+    translationStatus: "unknown",
+    sourceUrl: "",
+    verifiedAt: "",
+  },
+  reading: {
+    allowed: false,
+    mode: "commentary-only",
+    status: "unknown",
+    jurisdiction: "",
+    authorDeathYear: null,
+    reason: "rights unknown",
+  },
+  source: { title: "Blog", url: "https://example.org/river-tale-two" },
+};
+
+// Clear any leftovers for this smoke test tenant
+smokeDb.delete(booksTable).where(smokeEq(booksTable.tenantSlug, "audiobooks")).run();
+smokeDb.delete(booksTable).where(smokeEq(booksTable.tenantSlug, "co-define")).run();
+
+const report: ScoutReport = {
+  topic: "classic tales",
+  language: "en",
+  books: [pdBook, unknownBook],
+  generatedAt: nowDate.toISOString(),
+};
+const shelved = shelveReport(report, "audiobooks", null, nowDate);
+assert.equal(shelved.created, 2);
+assert.equal(shelved.updated, 0);
+
+// Workspace scoping
+assert.equal(shelfBooks("audiobooks").length, 2);
+assert.equal(shelfBooks("co-define").length, 0);
+assert.equal(findByTitle("co-define", "River Tale", "Author One"), null);
+
+// Exact non-throwing lookup vs ambiguous findBook throw
+const exact = findByTitle("audiobooks", "River Tale", "Author One");
+assert.ok(exact, "exact lookup finds River Tale");
+assert.equal(exact.stage, "scouted");
+assert.throws(() => findBook("audiobooks", "River Tale"), /matches 2 books/);
+
+// shortlistFromReport must work even when titles share a prefix
+const sl = shortlistFromReport(report, "audiobooks", 1, null, nowDate);
+assert.ok("book" in sl, "shortlistFromReport succeeds");
+assert.equal(sl.book.stage, "shortlisted");
+
+// Re-scout refreshes rights/source/rank without resetting stage
+const refreshed = shelveBook(
+  {
+    ...pdBook,
+    rank: 3,
+    source: { title: "New Archive", url: "https://example.org/river-tale-v2" },
+  },
+  "audiobooks",
+  null,
+  nowDate
+);
+assert.equal(refreshed, "updated");
+const afterRescout = findByTitle("audiobooks", "River Tale", "Author One")!;
+assert.equal(afterRescout.stage, "shortlisted", "re-scout must never reset stage");
+assert.equal(afterRescout.scoutRank, 3, "re-scout refreshes rank");
+assert.equal(afterRescout.sourceUrl, "https://example.org/river-tale-v2");
+
+// Forward-only stage ladder
+assert.equal(advanceStage(afterRescout, "scouted", channelRights, nowDate).ok, false);
+assert.equal(advanceStage(afterRescout, "shortlisted", channelRights, nowDate).ok, false);
+assert.equal(advanceStage(afterRescout, "episode_plan", channelRights, nowDate).ok, true);
+assert.equal(advanceStage(afterRescout, "script_ready", channelRights, nowDate).ok, true);
+assert.equal(advanceStage(afterRescout, "bogus", channelRights, nowDate).ok, false);
+
+// Rights gate on script_ready and beyond (unknown + stale PD)
+const unk = findByTitle("audiobooks", "River Tale Two", "Author Two")!;
+assert.equal(advanceStage(unk, "shortlisted", channelRights, nowDate).ok, true);
+assert.equal(advanceStage(unk, "episode_plan", channelRights, nowDate).ok, true);
+assert.equal(advanceStage(unk, "script_ready", channelRights, nowDate).ok, false);
+assert.equal(advanceStage(unk, "recorded", channelRights, nowDate).ok, false);
+assert.equal(advanceStage(unk, "published", channelRights, nowDate).ok, false);
+
+const staleBook = {
+  ...afterRescout,
+  stage: "episode_plan" as const,
+  rights: { ...afterRescout.rights, verifiedAt: staleDate.toISOString() },
+};
+assert.equal(
+  advanceStage(staleBook, "script_ready", channelRights, nowDate).ok,
+  false,
+  "stale verification ages to unknown and blocks script_ready"
+);
+assert.equal(nextStep(staleBook, channelRights, nowDate).kind, "blocked");
+
+setStage(afterRescout.id, "published", undefined, nowDate);
+assert.equal(
+  nextStep({ ...afterRescout, stage: "published" }, channelRights, nowDate).kind,
+  "done"
+);
+
+// Clean up smoke-inserted shelf rows
+smokeDb.delete(booksTable).where(smokeEq(booksTable.tenantSlug, "audiobooks")).run();
+ok("book shelf", "forward-only, rights gate, re-scout preservation, scoping, exact vs ambiguous lookup");
+
+// ── Dossier reliability panel + "thin" gate (Phase F) ──────────────────
+import { computeReliability } from "../src/dossier/reliability.js";
+import { dossierToMarkdown, dossierToHtml } from "../src/dossier/export.js";
+import type { Dossier } from "../src/dossier/pipeline.js";
+
+const strongDossier: Dossier = {
+  language: "en",
+  topic: "Strong dossier",
+  summary: "Well-corroborated findings.",
+  findings: [
+    {
+      claim: "Claim A",
+      evidence: [
+        { url: "https://a.example.org/1", excerpt: "fact a" },
+        { url: "https://b.example.org/1", excerpt: "fact a2" },
+      ],
+      confidence: "high",
+      singleSource: false,
+    },
+    {
+      claim: "Claim B",
+      evidence: [{ url: "https://b.example.org/2", excerpt: "fact b" }],
+      confidence: "medium",
+      singleSource: true,
+    },
+  ],
+  references: [
+    { rank: 1, url: "https://a.example.org/1", title: "A", domain: "a.example.org", tier: "tier-1", authorityScore: 90, why: "primary" },
+    { rank: 2, url: "https://b.example.org/1", title: "B", domain: "b.example.org", tier: "tier-2", authorityScore: 70, why: "secondary" },
+  ],
+  talkingPoints: ["Point 1"],
+  notes: "",
+  samples: { kind: "company", items: [] },
+};
+
+const strongRel = computeReliability(
+  strongDossier,
+  { minDomains: 2, maxSingleSourceShare: 0.5, minClaims: 1 },
+  {
+    "a.example.org": { firstSeen: new Date("2026-12-01"), lastSeen: new Date("2026-12-10") },
+    "b.example.org": { firstSeen: new Date("2026-12-05"), lastSeen: new Date("2026-12-20") },
+  }
+);
+assert.equal(strongRel.thin, false);
+assert.equal(strongRel.presentationReady, true);
+assert.equal(strongRel.independentDomains, 2);
+assert.deepEqual(strongRel.sourcesByTier, { "tier-1": 1, "tier-2": 1 });
+assert.equal(strongRel.singleSourceShare, 0.5);
+assert.equal(strongRel.freshnessRange.label, "2026-12-01 – 2026-12-20");
+
+const thinDossier: Dossier = {
+  ...strongDossier,
+  topic: "Thin dossier",
+  findings: [
+    {
+      claim: "Only claim",
+      evidence: [{ url: "https://only.example.org/1", excerpt: "lone fact" }],
+      confidence: "low",
+      singleSource: true,
+    },
+  ],
+  references: [
+    { rank: 1, url: "https://only.example.org/1", title: "Only", domain: "only.example.org", tier: "tier-3", authorityScore: 30, why: "blog" },
+  ],
+};
+const thinRel = computeReliability(thinDossier, { minDomains: 2, maxSingleSourceShare: 0.5, minClaims: 1 });
+assert.equal(thinRel.thin, true);
+assert.equal(thinRel.presentationReady, false);
+assert.equal(thinRel.independentDomains, 1);
+assert.equal(thinRel.singleSourceShare, 1);
+assert.equal(thinRel.freshnessRange.label, "unknown");
+assert.ok(thinRel.reasons.length >= 2);
+assert.ok(dossierToMarkdown(thinDossier, tenant, thinRel).includes("Thin — not presentation-ready"));
+assert.ok(dossierToHtml(thinDossier, tenant, true, thinRel).includes("Thin — not presentation-ready"));
+assert.ok(!dossierToMarkdown(strongDossier, tenant, strongRel).includes("Thin — not presentation-ready"));
+ok("dossier reliability", "domains, tiers, freshness, single-source share, thin gate in md/html");
+
+// ── SQLite daily backup + prune (Phase G) ──────────────────────────────
+import { backupDatabase } from "../src/db/backup.js";
+import { mkdtempSync, writeFileSync as smokeWrite, existsSync as smokeExists, rmSync as smokeRm } from "node:fs";
+import { tmpdir } from "node:os";
+import { join as smokeJoin } from "node:path";
+
+const backupTmp = mkdtempSync(smokeJoin(tmpdir(), "dm-backup-smoke-"));
+try {
+  // Create a synthetic old backup well past keepDays=7.
+  const oldFile = smokeJoin(backupTmp, "dm-agent-2020-01-01.db");
+  smokeWrite(oldFile, "stale");
+  const snap = await backupDatabase({
+    dbPath: env.DATABASE_PATH,
+    backupDir: backupTmp,
+    keepDays: 7,
+    now: new Date("2026-12-24T00:00:00Z"),
+  });
+  assert.equal(snap.skipped, false);
+  assert.ok(smokeExists(snap.path), "backup snapshot created");
+  assert.ok(!smokeExists(oldFile), "old backup pruned");
+  assert.deepEqual(snap.pruned, ["dm-agent-2020-01-01.db"]);
+
+  const again = await backupDatabase({
+    dbPath: env.DATABASE_PATH,
+    backupDir: backupTmp,
+    keepDays: 7,
+    now: new Date("2026-12-24T00:00:00Z"),
+  });
+  assert.equal(again.skipped, true, "same-day backup is idempotent");
+} finally {
+  smokeRm(backupTmp, { recursive: true, force: true });
+}
+ok("sqlite backup", "online snapshot created, idempotent per day, old snapshots pruned");
 
 // ── Summary ────────────────────────────────────────────────────────────
 console.log("\n" + results.join("\n"));
