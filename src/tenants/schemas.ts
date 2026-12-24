@@ -112,7 +112,7 @@ export const sourcesSchema = z.object({
 });
 export type SourcePolicy = z.infer<typeof sourcesSchema>;
 
-/** topics.yaml — standing topics the scheduler refreshes (Phase 3). */
+/** topics.yaml — standing topics the scheduler refreshes (Phase 6). */
 export const standingTopicSchema = z.object({
   topic: z.string().min(1),
   cadence: z.enum(["daily", "weekly", "monthly"]),

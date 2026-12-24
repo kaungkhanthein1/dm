@@ -397,6 +397,29 @@ const botMod = await import("../src/telegram/bot.js");
 assert.equal(typeof botMod.createBot, "function", "createBot must be exported");
 ok("telegram bot module", "loads with intent router, /jsonld and approval handlers");
 
+// ── HELP ↔ registered commands (Phase A4 drift guard) ─────────────────
+// Every command the bot registers must be documented in /help, and every
+// command /help promises must exist — a test per fix, so the two can never
+// drift apart again.
+botMod.createBot();
+const registered = botMod.registeredCommandNames();
+const helpCommands = [
+  ...new Set(
+    botMod.HELP.split("\n")
+      .map((l) => l.trim().match(/^\/([a-z]+)/)?.[1])
+      .filter((c): c is string => Boolean(c))
+  ),
+].sort();
+assert.deepEqual(
+  registered,
+  helpCommands,
+  `HELP lists [${helpCommands.join(", ")}] but the bot registers [${registered.join(", ")}]`
+);
+for (const required of ["dossier", "scout", "episode", "reviewed", "research", "create"]) {
+  assert.ok(registered.includes(required), `command /${required} must exist`);
+}
+ok("telegram commands", `${registered.length} registered, all documented in /help`);
+
 // ── Summary ────────────────────────────────────────────────────────────
 console.log("\n" + results.join("\n"));
 console.log("\n🔥 SMOKE TEST PASSED — Phase 1 core is wired. (LLM + Telegram paths need .env keys.)");

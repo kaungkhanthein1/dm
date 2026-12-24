@@ -116,6 +116,8 @@ export const dossiers = sqliteTable("dossiers", {
   /** Narrative language (en | my); citations keep their original language. */
   language: text("language", { enum: ["en", "my"] }).notNull(),
   payloadJson: text("payload_json").notNull(),
+  /** Set by Telegram /reviewed — drops the "needs narrator review" banner. */
+  reviewedAt: integer("reviewed_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
 });
 

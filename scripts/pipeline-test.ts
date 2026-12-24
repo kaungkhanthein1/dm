@@ -366,7 +366,7 @@ const EPISODE_JSON = {
   mode: "full-reading", // the model claims full reading — code must force the rights mode
   episodes: [
     { n: 1, title: "စတင်မိတ်ဆက်ခြင်း", summary: "ဇာတ်လမ်းအကြောင်းအကျဉ်းချုပ်", minutes: 10, verbatim: false },
-    { n: 2, title: "စာပိုဒ်ဖတ်ခြင်း", summary: "reads the book word for word", minutes: 15, verbatim: true },
+    { n: 2, title: "စာပိုဒ်ဖတ်ခြင်း", summary: "စာအုပ်ကို စာပိုဒ်အတိုင်း ဖတ်ပြမည့်အစီအစဉ်", minutes: 15, verbatim: true },
     { n: 3, title: "နောက်ဆုံးဆွေးနွေးခြင်း", summary: "အဆုံးသတ်ချိန်", minutes: 8, verbatim: false },
   ],
   scriptOpening:
@@ -381,8 +381,11 @@ const EPISODE_JSON = {
     my: ["မြန်မာစာအုပ်", "အသံဖြင့်ဖတ်ခြင်း", "ပုံပြင်"],
     en: ["burmese audiobook", "public domain", "story"],
   },
-  notes: "draft for the narrator",
+  notes: "နားဆင်သူအတွက် ထုတ်လုပ်ရေးမှတ်စု (မူကြမ်း)",
 };
+
+// Phase A2: counts the dossier language-guard attempts (1st English, 2nd Burmese).
+let langGuardAttempt = 0;
 
 const server = createServer((req, res) => {
   const path = (req.url ?? "/").split("?")[0]!;
@@ -440,6 +443,15 @@ const server = createServer((req, res) => {
     } else if (user.includes("Research topic")) {
       calls.push("research");
       reply(JSON.stringify(makeResearchJson(`http://127.0.0.1:${port}`)));
+    } else if (user.includes("DOSSIER REQUEST") && user.includes("Topic: LANGBAD")) {
+      // Phase A2: always English → the guard must retry once, then fail.
+      calls.push("dossier-langbad");
+      reply(JSON.stringify(DOSSIER_JSON_EN));
+    } else if (user.includes("DOSSIER REQUEST") && user.includes("Topic: LANGGUARD")) {
+      // Phase A2: English first, Burmese on the retry → succeeds.
+      langGuardAttempt++;
+      calls.push(`dossier-langguard-${langGuardAttempt}`);
+      reply(JSON.stringify(langGuardAttempt === 1 ? DOSSIER_JSON_EN : DOSSIER_JSON_MY));
     } else if (user.includes("DOSSIER REQUEST") && user.includes("Topic: INVENT")) {
       calls.push("dossier-invent");
       reply(JSON.stringify(DOSSIER_INVENT_JSON));
@@ -654,6 +666,52 @@ try {
   assert.ok(
     dMy.talkingPoints.every((t) => /[\u1000-\u109F]/.test(t)),
     "talking points in Burmese too"
+  );
+
+  // Phase A2: the guard is code — English wearing a `my` label is retried
+  // once, then fails the job with a readable error.
+  const langBefore = calls.filter((c) => c.startsWith("dossier-lang")).length;
+  const g1 = await runDossier({ topic: "LANGGUARD", brief: brief2, tenant: chTenant, language: "my" });
+  assert.ok(/[\u1000-\u109F]/.test(g1.summary), "language guard: retry produced Burmese");
+  const gCalls = calls.filter((c) => c.startsWith("dossier-lang"));
+  assert.equal(gCalls.length - langBefore, 2, "language guard retries exactly once");
+  await assert.rejects(
+    () => runDossier({ topic: "LANGBAD", brief: brief2, tenant: chTenant, language: "my" }),
+    /Burmese-language guard failed/,
+    "persistent English output fails readably after one retry"
+  );
+  assert.ok(
+    calls.filter((c) => c === "dossier-langbad").length === 2,
+    "LANGBAD made exactly two LLM calls (attempt + retry)"
+  );
+  // English jobs are untouched by the guard.
+  const enBefore = calls.filter((c) => c === "dossier").length;
+  await runDossier({ topic: brief2.topic, brief: brief2, tenant, language: "en" });
+  assert.equal(calls.filter((c) => c === "dossier").length, enBefore + 1, "no retry for language en");
+
+  // The guard itself: pure share math + field rules (unit, no LLM).
+  const lang = await import("../src/content/language.js");
+  assert.equal(lang.myanmarShare("မြန်မာစာအုပ်"), 1, "pure Burmese → share 1");
+  assert.equal(lang.myanmarShare("an all-english sentence"), 0, "pure English → share 0");
+  assert.equal(
+    lang.languageViolations([{ name: "summary", text: "Entirely English narrative here." }], "my").length,
+    1,
+    "English field flagged for language my"
+  );
+  assert.equal(
+    lang.languageViolations([{ name: "summary", text: "Entirely English narrative here." }], "en").length,
+    0,
+    "language en never flagged"
+  );
+  assert.equal(
+    lang.languageViolations([{ name: "brand", text: "OK" }], "my").length,
+    0,
+    "too-short field is not judged"
+  );
+  assert.throws(
+    () => lang.assertLanguage([{ name: "summary", text: "still english after retry" }], "my"),
+    /Burmese-language guard failed/,
+    "assertLanguage throws a readable LanguageError"
   );
   ok(
     "dossier pipeline",
@@ -1058,6 +1116,45 @@ try {
   assert.ok(sRow && sRow.kind === "scout" && sRow.language === "my", "scout row kind/language");
   const eRow = db.select().from(dossiers).all().find((r) => r.jobId === eJob);
   assert.ok(eRow && eRow.kind === "episode", "episode row kind");
+
+  // Phase A3: the narrator-review flag is code — only a Burmese DOSSIER can
+  // carry it, setting it rebuilds the PDF without the draft banner.
+  const { markReviewed } = await import("../src/dossier/review.js");
+  db.insert(dossiers)
+    .values({
+      id: "rev-my-01",
+      jobId: dJob,
+      kind: "dossier",
+      topic: "မြန်မာစာအုပ်",
+      language: "my",
+      payloadJson: JSON.stringify({ ...JSON.parse(dRow.payloadJson), language: "my" }),
+      reviewedAt: null,
+      createdAt: new Date(),
+    })
+    .onConflictDoUpdate({
+      target: dossiers.id,
+      // The pipeline DB persists between runs — reset the flag so this run
+      // always exercises the unreviewed → reviewed transition.
+      set: {
+        jobId: dJob,
+        kind: "dossier",
+        topic: "မြန်မာစာအုပ်",
+        language: "my",
+        payloadJson: JSON.stringify({ ...JSON.parse(dRow.payloadJson), language: "my" }),
+        reviewedAt: null,
+      },
+    })
+    .run();
+  const rev = await markReviewed("rev-my-01");
+  assert.ok(rev.ok && rev.regenerated, `flag set + PDF rebuilt: ${JSON.stringify(rev)}`);
+  const revRow = db.select().from(dossiers).all().find((r) => r.id === "rev-my-01");
+  assert.ok(revRow?.reviewedAt, "reviewed_at persisted");
+  const revEpisode = await markReviewed(eRow.id);
+  assert.ok(!revEpisode.ok && /only Burmese dossiers/.test(revEpisode.reason), "episode can't be flagged");
+  const revMissing = await markReviewed("no-such-id");
+  assert.ok(!revMissing.ok && /no dossier/.test(revMissing.reason), "unknown id answered honestly");
+  const revEn = await markReviewed(dRow.id);
+  assert.ok(!revEn.ok, "an English dossier is never flagged reviewed");
 
   assert.equal(events.length, 6);
   assert.ok(events[0]?.startsWith(`completed:research:${rJob}`), events[0]);

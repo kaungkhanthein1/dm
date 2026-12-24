@@ -19,6 +19,16 @@ the most reliable sources. Two workspaces: **company** (co-define) and
 > runs `topics.yaml` on cadence (daily/weekly/monthly) by queueing normal
 > jobs — never double-booking a topic already in flight. All six phases of
 > the plan are now implemented.
+>
+> **Phase A (trust & correctness, 2026-12):** every dashboard read (Today,
+> Work, Research, Library, Visibility, counts, ranks, sent) is scoped to the
+> active workspace and cross-workspace item URLs answer a clear
+> "belongs to &lt;workspace&gt;" page; a code-level Burmese language guard
+> (`src/content/language.ts`) retries once then fails the job readably;
+> Burmese dossiers carry "Draft: needs narrator review" in the UI and the PDF
+> until Telegram `/reviewed <id>` (`dossiers.reviewed_at`, rebuilt PDF); and
+> the bot's `/help` is cross-checked against the registered commands in
+> `npm run smoke`, while `stopTopicScheduler()` clears the pending first tick.
 
 ## 1. Gap audit (today → vision)
 
@@ -178,8 +188,9 @@ Phase 3 ships: a backup of `dm-agent.db` off the instance (e.g. nightly
 - `src/web/html.ts` + `styles.css`: nav = Today / Library / Work / Visibility;
   full-width present page; Burmese font + line-height for `my` content.
 - `src/telegram/bot.ts`: `/scout`; `src/intel/ranks.ts`: Burmese + English
-  keyword sets from YAML; `scripts/route-live.ts` or a new offline fixture →
-  report of provider quality for Burmese queries.
+  keyword sets from YAML; `scripts/burmese-queries.ts`
+  (`npm run burmese:queries`) reports provider quality for Burmese queries
+  honestly (zero rows + explanation when no provider is configured).
 - Tests: `scripts/web-test.ts` (auth, switcher, escaping of Burmese),
   intel-test (Burmese keyword row).
 

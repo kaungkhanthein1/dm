@@ -29,6 +29,7 @@ import {
   qualityLine,
 } from "./format.js";
 import type { Dossier } from "../dossier/pipeline.js";
+import { markReviewed } from "../dossier/review.js";
 import type { ScoutReport } from "../channel/scout.js";
 import type { EpisodePlan } from "../channel/episode.js";
 import { routeFreeText } from "./intent.js";
@@ -38,15 +39,17 @@ const pendingChats = new Map<string, number>();
 /** jobId → summary message carrying the inline approval keyboard. */
 const summaries = new Map<string, { chatId: number; messageId: number; text: string }>();
 
-const HELP = `🤖 DM Agent — commands
+export const HELP = `🤖 DM Agent — commands
 
 /research <topic>      Research pain points, angles, keywords & communities
+/start                 Show this message (same as /help)
 /dossier <topic|briefId>  Build a dossier: summary, findings, references, PDF + Markdown (add --my/--en)
 /scout <topic>       Rank candidate books for a channel workspace (rights-gated)
 /episode <scoutJobId> [#n]  Episode plan + Burmese script draft + cover PNG
 /create <brief>        Generate social copy + SEO/AEO/GEO package + design PNGs
 /create <brief> --research <jobId>   Reuse a research brief's context
 /status                Recent jobs and their states
+/reviewed <dossierId>  Narrator approved a Burmese dossier — drops its draft banner
 /tenants               List configured tenant brands
 /tenant <slug>         Switch active tenant (default: ${defaultTenantSlugSafe()})
 /jsonld <jobId>        Fetch the JSON-LD block for a finished content job
@@ -107,8 +110,24 @@ const approvalKeyboard = (jobId: string): InlineKeyboard =>
     .text("✍️ Regenerate Copy", `rc:${jobId}`)
     .text("💾 Save Draft", `sv:${jobId}`);
 
+/**
+ * Every command name createBot() registers. The smoke test cross-checks this
+ * against HELP, so a new command can never ship undocumented (and HELP can
+ * never promise a command that doesn't exist).
+ */
+const REGISTERED = new Set<string>();
+export function registeredCommandNames(): string[] {
+  return [...REGISTERED].sort();
+}
+
 export function createBot(): Bot {
   const bot = new Bot(env.TELEGRAM_BOT_TOKEN);
+
+  /** Register a command AND record it for the HELP drift check. */
+  const cmd = (name: string, handler: Parameters<Bot["command"]>[1]): void => {
+    REGISTERED.add(name);
+    bot.command(name, handler);
+  };
 
   // ── Strict admin auth: only TELEGRAM_ADMIN_CHAT_ID may talk to us.
   // Covers message handlers AND callback_query handlers alike.
@@ -235,10 +254,10 @@ export function createBot(): Bot {
   });
 
   // ── Simple commands ────────────────────────────────────────────────
-  bot.command("start", (ctx) => ctx.reply(HELP));
-  bot.command("help", (ctx) => ctx.reply(HELP));
+  cmd("start", (ctx) => ctx.reply(HELP));
+  cmd("help", (ctx) => ctx.reply(HELP));
 
-  bot.command("tenants", (ctx) => {
+  cmd("tenants", (ctx) => {
     const lines = listTenants().map((s) => {
       const t = loadTenant(s);
       return `• ${s} — ${t.brand.name} (${t.services.length} services)`;
@@ -246,7 +265,7 @@ export function createBot(): Bot {
     ctx.reply(`🏗 TENANTS\n${lines.join("\n") || "(none)"}`);
   });
 
-  bot.command("tenant", async (ctx) => {
+  cmd("tenant", async (ctx) => {
     const slug = (ctx.match ?? "").toString().trim();
     if (!slug) return ctx.reply(`Usage: /tenant <slug>\nAvailable: ${listTenants().join(", ")}`);
     try {
@@ -258,7 +277,7 @@ export function createBot(): Bot {
     }
   });
 
-  bot.command("status", (ctx) => {
+  cmd("status", (ctx) => {
     const rows = recentJobs(12).map((j) => ({
       id: j.id,
       type: j.type,
@@ -271,7 +290,7 @@ export function createBot(): Bot {
   });
 
   // ── /jsonld <jobId> (raw schema is opt-in, not part of every delivery)
-  bot.command("jsonld", async (ctx) => {
+  cmd("jsonld", async (ctx) => {
     const jobId = (ctx.match ?? "").toString().trim();
     if (!jobId) {
       return ctx.reply("Usage: /jsonld <jobId>\ne.g. /jsonld a94705ca");
@@ -289,7 +308,7 @@ export function createBot(): Bot {
   });
 
   // ── /research ──────────────────────────────────────────────────────
-  bot.command("research", async (ctx) => {
+  cmd("research", async (ctx) => {
     const topic = (ctx.match ?? "").toString().trim();
     if (!topic) return ctx.reply("Usage: /research <topic>\ne.g. /research custom POS for cafes");
     try {
@@ -304,7 +323,7 @@ export function createBot(): Bot {
   });
 
   // ── /dossier (topic or existing research job id) ─────────────────────
-  bot.command("dossier", async (ctx) => {
+  cmd("dossier", async (ctx) => {
     let arg = (ctx.match ?? "").toString().trim();
     if (!arg) {
       return ctx.reply(
@@ -342,8 +361,26 @@ export function createBot(): Bot {
     }
   });
 
+  // ── /reviewed <dossierId>: the narrator approved a Burmese dossier ──
+  // Clears the draft banner on the dashboard AND rebuilds the PDF without it.
+  cmd("reviewed", async (ctx) => {
+    const id = (ctx.match ?? "").toString().trim();
+    if (!id) {
+      return ctx.reply(
+        "Usage: /reviewed <dossierId>\ne.g. /reviewed a1b2c3d4 (the id on the dossier's present page)"
+      );
+    }
+    const result = await markReviewed(id);
+    if (!result.ok) return ctx.reply(`❌ ${result.reason}`);
+    return ctx.reply(
+      `✅ Dossier ${result.id} marked reviewed — the draft banner is gone from the dashboard${
+        result.regenerated ? " and the PDF" : " (PDF rebuild failed: banner may remain in the file)"
+      }.`
+    );
+  });
+
   // ── /scout: rank candidate books (channel workspace) ────────────────
-  bot.command("scout", async (ctx) => {
+  cmd("scout", async (ctx) => {
     const arg = (ctx.match ?? "").toString().trim();
     if (!arg) {
       return ctx.reply(
@@ -362,7 +399,7 @@ export function createBot(): Bot {
   });
 
   // ── /episode: plan episodes for a scouted book ──────────────────────
-  bot.command("episode", async (ctx) => {
+  cmd("episode", async (ctx) => {
     let arg = (ctx.match ?? "").toString().trim();
     if (!arg) {
       return ctx.reply(
@@ -431,7 +468,7 @@ export function createBot(): Bot {
     }
   };
 
-  bot.command("create", async (ctx) => {
+  cmd("create", async (ctx) => {
     await handleCreate(ctx, (ctx.match ?? "").toString());
   });
 

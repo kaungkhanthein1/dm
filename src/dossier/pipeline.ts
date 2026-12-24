@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { chatJson, type ChatMessage } from "../llm/client.js";
+import { assertLanguage, LanguageError, type LangField } from "../content/language.js";
 import type { ResearchBrief } from "../research/pipeline.js";
 import type { Tenant } from "../tenants/loader.js";
 
@@ -137,29 +138,65 @@ Return a JSON object with EXACTLY this shape:
     },
   ];
 
-  const raw = await chatJson(messages, { temperature: 0.5, maxTokens: 3072 });
-  const rawSamples = (raw as { samples?: unknown }).samples;
-  const items = Array.isArray(rawSamples)
-    ? rawSamples
-    : Array.isArray((rawSamples as { items?: unknown })?.items)
-      ? ((rawSamples as { items: unknown[] }).items as Array<{ title: string; body: string }>)
-      : [];
-  const parsed = dossierSchema.safeParse({
-    ...(raw as Record<string, unknown>),
-    language,
-    topic,
-    findings: brief.findings,
-    references: brief.references,
-    samples: { kind, items },
-  });
-  if (!parsed.success) {
-    throw new Error(
-      `Dossier output failed validation: ${parsed.error.issues
-        .map((i) => `${i.path.join(".")}: ${i.message}`)
-        .join("; ")}`
-    );
-  }
+  /** The LLM-written narrative — what the language guard judges. */
+  const narrativeFields = (d: Dossier): LangField[] => [
+    { name: "summary", text: d.summary },
+    ...d.talkingPoints.map((t, i) => ({ name: `talkingPoints[${i}]`, text: t })),
+    { name: "notes", text: d.notes },
+    ...d.samples.items.flatMap((s, i) => [
+      { name: `samples[${i}].title`, text: s.title },
+      { name: `samples[${i}].body`, text: s.body },
+    ]),
+  ];
 
-  assertNoInventedUrls(parsed.data, verifiedUrlsOf(brief));
-  return parsed.data;
+  // Two attempts max: on a language violation the retry repeats the request
+  // with the exact failing fields spelled out, then the job fails readably.
+  let languageFailure: LanguageError | undefined;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    if (languageFailure) {
+      messages[1]!.content = `${messages[1]!.content}
+
+LANGUAGE RETRY — your previous answer failed the Burmese-language guard:
+${languageFailure.message}
+Rewrite EVERY narrative field above in Burmese (Myanmar script). Keep urls and quoted excerpts unchanged.`;
+    }
+
+    const raw = await chatJson(messages, { temperature: 0.5, maxTokens: 3072 });
+    const rawSamples = (raw as { samples?: unknown }).samples;
+    const items = Array.isArray(rawSamples)
+      ? rawSamples
+      : Array.isArray((rawSamples as { items?: unknown })?.items)
+        ? ((rawSamples as { items: unknown[] }).items as Array<{ title: string; body: string }>)
+        : [];
+    const parsed = dossierSchema.safeParse({
+      ...(raw as Record<string, unknown>),
+      language,
+      topic,
+      findings: brief.findings,
+      references: brief.references,
+      samples: { kind, items },
+    });
+    if (!parsed.success) {
+      throw new Error(
+        `Dossier output failed validation: ${parsed.error.issues
+          .map((i) => `${i.path.join(".")}: ${i.message}`)
+          .join("; ")}`
+      );
+    }
+
+    try {
+      assertLanguage(narrativeFields(parsed.data), language);
+    } catch (err) {
+      if (err instanceof LanguageError && attempt === 1) {
+        languageFailure = err;
+        continue;
+      }
+      throw err;
+    }
+
+    assertNoInventedUrls(parsed.data, verifiedUrlsOf(brief));
+    return parsed.data;
+  }
+  /* istanbul ignore next — the loop always returns or throws. */
+  throw languageFailure ?? new Error("Dossier build failed");
 }

@@ -919,6 +919,8 @@ export interface LibraryItem {
   kind: LibraryKind;
   topic: string;
   language: "en" | "my";
+  /** Narrator-review flag (Phase A3): null = still a draft. */
+  reviewedAt?: number | null;
   createdAt: number;
 }
 
@@ -1122,6 +1124,16 @@ export function dossierDetailPage(item: LibraryItem, payload: Record<string, unk
   const pdfLink = `<a class="btn" href="/dossiers/${esc(item.id)}/pdf">Download PDF</a>`;
   const jobLink = `<a href="/jobs/${esc(item.jobId)}">open the job →</a>`;
 
+  // Phase A3: a Burmese dossier is a draft until the narrator says otherwise.
+  const draftBanner =
+    item.kind === "dossier" && item.language === "my"
+      ? item.reviewedAt
+        ? `<div class="draft reviewed">✅ Reviewed ${timeTag(item.reviewedAt)} — no longer a draft.</div>`
+        : `<div class="draft">⚠️ <strong>Draft: needs narrator review.</strong> Not presentation-ready until the narrator approves it — clear with <span class="mono">/reviewed ${esc(
+            item.id
+          )}</span>.</div>`
+      : "";
+
   return layout(
     KIND_LABEL[item.kind],
     `${pageHead(
@@ -1130,6 +1142,7 @@ export function dossierDetailPage(item: LibraryItem, payload: Record<string, unk
         item.createdAt
       )} · ${jobLink}`
     )}
+     ${draftBanner}
      <div class="present-actions">${item.kind === "dossier" ? pdfLink : ""}</div>
      <div class="present${isBurmese ? " burmese" : ""}">${body}</div>`,
     "/library",
@@ -1329,12 +1342,15 @@ function tenantName(slug: string): string {
 
 export function intelPage(views: IntelView[]): string {
   if (!views.length) {
+    const slug = activeTenantSlug();
     return layout(
       "Visibility",
       `<div class="pagehead"><h1>Visibility</h1>
         <p class="sub">Competitor watch, rank tracking and the daily market digest.</p></div>
-       <div class="empty">No tenant has an <span class="mono">intelligence.yaml</span> yet.<br>
-       Add <span class="mono">tenants/&lt;slug&gt;/intelligence.yaml</span> to switch monitoring on.</div>`,
+       <div class="empty"><strong>Tier A intelligence</strong> is off for <span class="mono">${esc(
+         slug || "this workspace"
+       )}</span>.<br>
+       Add <span class="mono">tenants/${esc(slug)}/intelligence.yaml</span> to switch monitoring on — other workspaces keep their own file.</div>`,
       "/intel",
       false,
       "detail"

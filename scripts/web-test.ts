@@ -5,6 +5,7 @@
  */
 import "./web-env.js";
 import { createServer } from "node:http";
+import { eq } from "drizzle-orm";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { AddressInfo } from "node:net";
@@ -186,6 +187,10 @@ const seed = async (): Promise<void> => {
     ])
     .onConflictDoNothing();
 
+  // The web-test DB persists between runs — every run starts unreviewed,
+  // otherwise the Phase A3 banner check would see the previous run's flag.
+  await db.update(dossiers).set({ reviewedAt: null }).where(eq(dossiers.id, DOSSIER_ID)).run();
+
   await db
     .insert(approvals)
     .values({
@@ -287,7 +292,7 @@ async function run(): Promise<void> {
       good.status === 302 && setCookie.includes(`${SESSION_COOKIE}=`) && setCookie.includes("HttpOnly"),
       `status ${good.status} cookie=${setCookie.slice(0, 40)}`
     );
-    const cookie = setCookie.split(";")[0] as string;
+    const cookie = `${setCookie.split(";")[0] as string}; dm_ws=${TENANT}`;
 
     // 5. Authenticated overview.
     const home = await get("/", cookie);
@@ -382,11 +387,34 @@ async function run(): Promise<void> {
     check("present view lists references", presentBody.includes("example.com") && presentBody.includes("tier-2"));
     check("present view links the source job", presentBody.includes(`/jobs/${RESEARCH_JOB}`));
 
+    // Phase A3: Burmese dossier = draft until /reviewed clears the flag.
+    check(
+      "Burmese dossier shows 'Draft: needs narrator review'",
+      presentBody.includes("Draft: needs narrator review") &&
+        presentBody.includes(`/reviewed ${DOSSIER_ID}`),
+      "draft banner"
+    );
+    db.update(dossiers)
+      .set({ reviewedAt: new Date() })
+      .where(eq(dossiers.id, DOSSIER_ID))
+      .run();
+    const afterReview = await get(`/dossiers/${DOSSIER_ID}`, cookie);
+    const afterBody = await afterReview.text();
+    check(
+      "after /reviewed the draft banner is gone",
+      afterBody.includes("no longer a draft") && !afterBody.includes("needs narrator review"),
+      `status ${afterReview.status}`
+    );
+
     const epPresent = await get(`/dossiers/${EPISODE_ID}`, cookie);
     const epBody = await epPresent.text();
     check(
       "episode present view shows the rights mode + script draft",
       epBody.includes("Commentary only") && epBody.includes("မင်္ဂလာပါခင်ဗျာ။") && epBody.includes("verbatim")
+    );
+    check(
+      "episode plan never carries the dossier draft banner",
+      !epBody.includes("Draft: needs narrator review")
     );
 
     const missingDossier = await get("/dossiers/nope", cookie);
@@ -418,7 +446,56 @@ async function run(): Promise<void> {
       anonSwitch.status === 302 && (anonSwitch.headers.get("location") ?? "") === "/"
     );
 
+    // 8c. Phase A: every read is scoped to the active workspace.
+    const other = cookie.replace(`dm_ws=${TENANT}`, "dm_ws=co-define");
+    const channelWs = cookie.replace(`dm_ws=${TENANT}`, "dm_ws=audiobooks");
 
+    const jobsOther = await get("/jobs", other);
+    const jobsOtherBody = await jobsOther.text();
+    check(
+      "/jobs never shows another workspace's jobs",
+      jobsOther.status === 200 &&
+        !jobsOtherBody.includes("design sprint pricing") &&
+        !jobsOtherBody.includes("Failed job with"),
+      `status ${jobsOther.status}`
+    );
+    const homeOther = await get("/", other);
+    check(
+      "Today's counts are scoped — no needs-you items from the other workspace",
+      !(await homeOther.text()).includes("waiting for your approval")
+    );
+    const libOther = await get("/library", other);
+    check("/library scoped to the workspace", !(await libOther.text()).includes("မြန်မာစာအုပ်"));
+    const resOther = await get("/research", other);
+    check("/research scoped to the workspace", !(await resOther.text()).includes("design sprint pricing"));
+
+    const jobOther = await get(`/jobs/${CREATE_JOB}`, other);
+    check(
+      "job detail across workspaces → 'belongs to' page, not the data",
+      jobOther.status === 403 && (await jobOther.text()).includes("Belongs to the web-test workspace"),
+      `status ${jobOther.status}`
+    );
+    const briefOther = await get(`/research/${BRIEF_ID}`, other);
+    check("brief across workspaces → 403", briefOther.status === 403, `status ${briefOther.status}`);
+    const dosOther = await get(`/dossiers/${DOSSIER_ID}`, other);
+    check(
+      "dossier across workspaces → 403",
+      dosOther.status === 403 && (await dosOther.text()).includes("Belongs to the web-test workspace"),
+      `status ${dosOther.status}`
+    );
+    const pdfOther = await get(`/dossiers/${DOSSIER_ID}/pdf`, other);
+    check("dossier PDF across workspaces → 403", pdfOther.status === 403, `status ${pdfOther.status}`);
+
+    const intelCo = await get("/intel", other);
+    check("intel shows the switched workspace's own config", (await intelCo.text()).includes("co-define.vercel.app"));
+    const intelChannel = await get("/intel", channelWs);
+    const intelChannelBody = await intelChannel.text();
+    check(
+      "intel never leaks another workspace's site",
+      !intelChannelBody.includes("co-define.vercel.app") && intelChannelBody.includes("Tier A intelligence")
+    );
+
+    // 9. Assets: served inside OUTPUT_ROOT, blocked outside it.
     const png = await get(`/assets/${assetRel.split("\\").join("/")}`, cookie);
     check("asset inside OUTPUT_ROOT → 200 png", png.status === 200 && (png.headers.get("content-type") ?? "") === "image/png", `status ${png.status}`);
 

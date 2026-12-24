@@ -207,6 +207,29 @@ tbody tr:hover { background: var(--row-hover); }
 .note strong { color: var(--ink); }
 .note .mono { color: var(--ink); }
 
+/* Narrator-review draft banner (Phase A3) — amber until reviewed. */
+.draft {
+  background: var(--amber-bg);
+  color: var(--amber-ink);
+  border: 1px solid var(--amber-line);
+  border-radius: var(--radius);
+  padding: 14px 18px;
+  margin: 20px 0;
+  font-size: 15px;
+  line-height: 1.5;
+}
+.draft .mono {
+  background: rgba(0, 0, 0, 0.06);
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-size: 13px;
+}
+.draft.reviewed {
+  background: var(--green-bg);
+  color: var(--green-ink);
+  border-color: var(--green-line);
+}
+
 .empty {
   background: var(--surface);
   border: 1px dashed var(--line);

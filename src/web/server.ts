@@ -14,7 +14,7 @@ import {
   researchBriefs,
 } from "../db/schema.js";
 import { OUTPUT_ROOT } from "../render/renderer.js";
-import { listTenants } from "../tenants/loader.js";
+import { defaultTenantSlug, listTenants } from "../tenants/loader.js";
 import { loadIntelligence } from "../intel/config.js";
 import {
   checkPassword,
@@ -165,33 +165,36 @@ function parseJson<T>(raw: string | null): T | null {
   }
 }
 
-async function overview(system: Record<string, unknown>): Promise<string> {
+async function overview(ws: string, system: Record<string, unknown>): Promise<string> {
   const counts = (await db
     .select({
-      awaiting: sql<number>`(select count(*) from jobs where status = 'awaiting_approval')`,
-      failed: sql<number>`(select count(*) from jobs where status = 'failed')`,
-      briefs: sql<number>`(select count(*) from research_briefs)`,
-      approved: sql<number>`(select count(*) from jobs where status = 'approved')`,
+      awaiting: sql<number>`(select count(*) from jobs where status = 'awaiting_approval' and tenant_slug = ${ws})`,
+      failed: sql<number>`(select count(*) from jobs where status = 'failed' and tenant_slug = ${ws})`,
+      briefs: sql<number>`(select count(*) from research_briefs rb join jobs j on j.id = rb.job_id where j.tenant_slug = ${ws})`,
+      approved: sql<number>`(select count(*) from jobs where status = 'approved' and tenant_slug = ${ws})`,
       // Truth rule: a job counts as live only if a real, error-free attempt
       // exists; it counts as a dry run only when every attempt was a dry run.
       dry: sql<number>`(select count(*) from jobs j
-        where exists (select 1 from publications p where p.job_id = j.id)
+        where j.tenant_slug = ${ws}
+          and exists (select 1 from publications p where p.job_id = j.id)
           and not exists (select 1 from publications p where p.job_id = j.id and p.adapter <> 'dryrun'))`,
-      live: sql<number>`(select count(distinct job_id) from publications where adapter <> 'dryrun' and error is null)`,
+      live: sql<number>`(select count(distinct p.job_id) from publications p
+        join jobs j on j.id = p.job_id
+        where j.tenant_slug = ${ws} and p.adapter <> 'dryrun' and p.error is null)`,
     })
     .from(jobs))[0]!;
 
   const awaitingRows = await db
     .select()
     .from(jobs)
-    .where(eq(jobs.status, "awaiting_approval"))
+    .where(and(eq(jobs.tenantSlug, ws), eq(jobs.status, "awaiting_approval")))
     .orderBy(desc(jobs.createdAt))
     .limit(4);
 
   const failedRows = await db
     .select()
     .from(jobs)
-    .where(eq(jobs.status, "failed"))
+    .where(and(eq(jobs.tenantSlug, ws), eq(jobs.status, "failed")))
     .orderBy(desc(jobs.createdAt))
     .limit(3);
 
@@ -206,7 +209,7 @@ async function overview(system: Record<string, unknown>): Promise<string> {
     thumb: jobImages(j.tenantSlug, j.id)[0] ?? null,
   });
 
-  // Latest position per keyword across tenants — newest check wins.
+  // Latest position per keyword in THIS workspace — newest check wins.
   const checks = await db
     .select({
       keyword: rankChecks.keyword,
@@ -214,6 +217,7 @@ async function overview(system: Record<string, unknown>): Promise<string> {
       createdAt: rankChecks.createdAt,
     })
     .from(rankChecks)
+    .where(eq(rankChecks.tenantSlug, ws))
     .orderBy(desc(rankChecks.createdAt), sql`rowid DESC`)
     .limit(300);
   const latestByKeyword = new Map<string, { keyword: string; position: number | null }>();
@@ -241,6 +245,7 @@ async function overview(system: Record<string, unknown>): Promise<string> {
     })
     .from(publications)
     .leftJoin(jobs, eq(jobs.id, publications.jobId))
+    .where(eq(jobs.tenantSlug, ws))
     .orderBy(desc(publications.publishedAt), sql`publications.rowid DESC`)
     .limit(5);
 
@@ -269,7 +274,7 @@ async function overview(system: Record<string, unknown>): Promise<string> {
   });
 }
 
-async function jobsList(filter: string): Promise<string> {
+async function jobsList(ws: string, filter: string): Promise<string> {
   // Order: needs you first, then failures, then the rest — newest first.
   const queue = sql<number>`case ${jobs.status} when 'awaiting_approval' then 0 when 'failed' then 1 else 2 end`;
 
@@ -280,22 +285,19 @@ async function jobsList(filter: string): Promise<string> {
     or exists (select 1 from publications p where p.job_id = ${jobs.id} and p.adapter <> 'dryrun')
   )`;
 
-  const rows =
-    filter === "all"
-      ? await db.select().from(jobs).orderBy(queue, desc(jobs.createdAt)).limit(300)
-      : filter === "published"
-        ? await db
-            .select()
-            .from(jobs)
-            .where(and(eq(jobs.status, "published"), publishedTruth))
-            .orderBy(queue, desc(jobs.createdAt))
-            .limit(300)
-        : await db
-            .select()
-            .from(jobs)
-            .where(eq(jobs.status, filter as never))
-            .orderBy(queue, desc(jobs.createdAt))
-            .limit(300);
+  // Workspace first: a filter can only ever narrow this workspace's jobs.
+  const where =
+    filter === "published"
+      ? and(eq(jobs.tenantSlug, ws), eq(jobs.status, "published"), publishedTruth)
+      : filter === "all"
+        ? eq(jobs.tenantSlug, ws)
+        : and(eq(jobs.tenantSlug, ws), eq(jobs.status, filter as never));
+  const rows = await db
+    .select()
+    .from(jobs)
+    .where(where)
+    .orderBy(queue, desc(jobs.createdAt))
+    .limit(300);
 
   // Publication facts for the displayed status (dry-run truth rule).
   const ids = rows.map((r) => r.id);
@@ -328,9 +330,10 @@ async function jobsList(filter: string): Promise<string> {
   );
 }
 
-async function jobDetail(id: string): Promise<string | null> {
+async function jobDetail(ws: string, id: string): Promise<Detail> {
   const row = (await db.select().from(jobs).where(eq(jobs.id, id)).limit(1))[0];
-  if (!row) return null;
+  if (!row) return { kind: "missing" };
+  if (row.tenantSlug !== ws) return { kind: "owner", slug: row.tenantSlug };
 
   const briefRow = (
     await db
@@ -351,85 +354,99 @@ async function jobDetail(id: string): Promise<string | null> {
     briefRow?.briefJson ?? (row.type === "research" ? row.outputJson : null)
   );
 
-  return jobPage({
-    id: row.id,
-    tenantSlug: row.tenantSlug,
-    type: row.type,
-    status: row.status,
-    prompt: row.prompt,
-    createdAt: row.createdAt.getTime(),
-    updatedAt: row.updatedAt.getTime(),
-    error: row.error,
-    brief,
-    pkg: row.type === "create" ? pkg : null,
-    images: jobImages(row.tenantSlug, row.id),
-    approvals: approvalRows.map((a) => ({
-      decision: a.decision,
-      decidedByChatId: a.decidedByChatId,
-      decidedAt: a.decidedAt.getTime(),
-    })),
-    publications: pubRows.map((p) => ({
-      channel: p.channel,
-      adapter: p.adapter,
-      status: p.status,
-      externalId: p.externalId,
-      error: p.error,
-      publishedAt: p.publishedAt?.getTime() ?? null,
-    })),
-  });
+  return {
+    kind: "page",
+    html: jobPage({
+      id: row.id,
+      tenantSlug: row.tenantSlug,
+      type: row.type,
+      status: row.status,
+      prompt: row.prompt,
+      createdAt: row.createdAt.getTime(),
+      updatedAt: row.updatedAt.getTime(),
+      error: row.error,
+      brief,
+      pkg: row.type === "create" ? pkg : null,
+      images: jobImages(row.tenantSlug, row.id),
+      approvals: approvalRows.map((a) => ({
+        decision: a.decision,
+        decidedByChatId: a.decidedByChatId,
+        decidedAt: a.decidedAt.getTime(),
+      })),
+      publications: pubRows.map((p) => ({
+        channel: p.channel,
+        adapter: p.adapter,
+        status: p.status,
+        externalId: p.externalId,
+        error: p.error,
+        publishedAt: p.publishedAt?.getTime() ?? null,
+      })),
+    }),
+  };
 }
 
-async function researchList(): Promise<string> {
+/** Research briefs belong to a workspace through their job. */
+async function researchList(ws: string): Promise<string> {
   const rows = await db
-    .select()
+    .select({ brief: researchBriefs })
     .from(researchBriefs)
+    .innerJoin(jobs, eq(jobs.id, researchBriefs.jobId))
+    .where(eq(jobs.tenantSlug, ws))
     .orderBy(desc(researchBriefs.createdAt))
     .limit(300);
   return researchListPage(
     rows.map((b) => ({
-      id: b.id,
-      jobId: b.jobId,
-      topic: b.topic,
-      createdAt: b.createdAt.getTime(),
+      id: b.brief.id,
+      jobId: b.brief.jobId,
+      topic: b.brief.topic,
+      createdAt: b.brief.createdAt.getTime(),
     }))
   );
 }
 
 /** Accepts either the brief id or the job id (job detail links to the latter). */
-async function researchDetail(id: string): Promise<string | null> {
+async function researchDetail(ws: string, id: string): Promise<Detail> {
   const row = (
     await db
-      .select()
+      .select({ brief: researchBriefs, tenantSlug: jobs.tenantSlug })
       .from(researchBriefs)
+      .innerJoin(jobs, eq(jobs.id, researchBriefs.jobId))
       .where(or(eq(researchBriefs.id, id), eq(researchBriefs.jobId, id)))
       .orderBy(desc(researchBriefs.createdAt))
       .limit(1)
   )[0];
-  if (!row) return null;
-  const brief = parseJson<Record<string, unknown>>(row.briefJson) ?? {};
-  return researchDetailPage(row.id, row.jobId, row.createdAt.getTime(), brief);
+  if (!row) return { kind: "missing" };
+  if (row.tenantSlug !== ws) return { kind: "owner", slug: row.tenantSlug };
+  const brief = parseJson<Record<string, unknown>>(row.brief.briefJson) ?? {};
+  return {
+    kind: "page",
+    html: researchDetailPage(row.brief.id, row.brief.jobId, row.brief.createdAt.getTime(), brief),
+  };
 }
 
-/** Library: every built artefact (dossier | scout | episode), newest first. */
-async function libraryList(): Promise<string> {
+/** Library: this workspace's artefacts (dossier | scout | episode), newest first. */
+async function libraryList(ws: string): Promise<string> {
   const rows = await db
-    .select()
+    .select({ d: dossiers })
     .from(dossiers)
+    .innerJoin(jobs, eq(jobs.id, dossiers.jobId))
+    .where(eq(jobs.tenantSlug, ws))
     .orderBy(desc(dossiers.createdAt))
     .limit(300);
   const items: LibraryItem[] = rows.map((r) => ({
-    id: r.id,
-    jobId: r.jobId,
-    kind: r.kind as LibraryKind,
-    topic: r.topic,
-    language: r.language,
-    createdAt: r.createdAt.getTime(),
+    id: r.d.id,
+    jobId: r.d.jobId,
+    kind: r.d.kind as LibraryKind,
+    topic: r.d.topic,
+    language: r.d.language,
+    reviewedAt: r.d.reviewedAt?.getTime() ?? null,
+    createdAt: r.d.createdAt.getTime(),
   }));
   return libraryPage(items);
 }
 
 /** One artefact's present view — payload straight from the dossiers row. */
-async function libraryDetail(id: string): Promise<string | null> {
+async function libraryDetail(ws: string, id: string): Promise<Detail> {
   const row = (
     await db
       .select({ d: dossiers, tenantSlug: jobs.tenantSlug })
@@ -438,24 +455,29 @@ async function libraryDetail(id: string): Promise<string | null> {
       .where(eq(dossiers.id, id))
       .limit(1)
   )[0];
-  if (!row) return null;
+  if (!row) return { kind: "missing" };
+  if (row.tenantSlug !== ws) return { kind: "owner", slug: row.tenantSlug };
   let payload: Record<string, unknown> = {};
   try {
     payload = JSON.parse(row.d.payloadJson) as Record<string, unknown>;
   } catch {
     payload = {};
   }
-  return dossierDetailPage(
-    {
-      id: row.d.id,
-      jobId: row.d.jobId,
-      kind: row.d.kind as LibraryKind,
-      topic: row.d.topic,
-      language: row.d.language,
-      createdAt: row.d.createdAt.getTime(),
-    },
-    payload
-  );
+  return {
+    kind: "page",
+    html: dossierDetailPage(
+      {
+        id: row.d.id,
+        jobId: row.d.jobId,
+        kind: row.d.kind as LibraryKind,
+        topic: row.d.topic,
+        language: row.d.language,
+        reviewedAt: row.d.reviewedAt?.getTime() ?? null,
+        createdAt: row.d.createdAt.getTime(),
+      },
+      payload
+    ),
+  };
 }
 
 /** The PDF the factory wrote for a dossier job — path stays under OUTPUT_ROOT. */
@@ -474,11 +496,12 @@ function dossierPdf(res: ServerResponse, row: { tenantSlug: string; jobId: strin
 }
 
 export type SystemInfo = () => Record<string, unknown>;
-/** Latest visibility state per tenant — read-only over the intel tables. */
-async function intelPageHtml(): Promise<string> {
+/** Latest visibility state for ONE workspace — read-only over the intel tables. */
+async function intelPageHtml(ws: string): Promise<string> {
   const views: IntelView[] = [];
 
-  for (const slug of listTenants()) {
+  // Scoped: the switcher picks which workspace's monitoring you are reading.
+  for (const slug of [ws]) {
     let cfg: ReturnType<typeof loadIntelligence> = null;
     try {
       cfg = loadIntelligence(slug);
@@ -604,6 +627,52 @@ function readWorkspace(cookieHeader?: string): string {
 }
 
 /**
+ * Every read is scoped to ONE workspace: the session's switcher choice, or
+ * the default tenant when nobody switched. Company and channel data must
+ * never mix on a page — that is the whole point of the switcher.
+ */
+function activeWorkspace(cookieHeader?: string): string {
+  const raw = readWorkspace(cookieHeader);
+  if (raw) return raw;
+  try {
+    return defaultTenantSlug();
+  } catch {
+    return ""; // no tenants/ folder — pages render empty instead of crashing
+  }
+}
+
+/** A detail view: the page, a missing row, or an item owned elsewhere. */
+type Detail = { kind: "page"; html: string } | { kind: "missing" } | { kind: "owner"; slug: string };
+
+/** "This belongs to <workspace>" — a clear answer, never the other workspace's data. */
+function wrongWorkspace(owner: string, what: string): string {
+  const canSwitch = listTenants().includes(owner);
+  return errorPage(
+    403,
+    `Belongs to the ${owner} workspace`,
+    `This ${what.toLowerCase()} was built in the "${owner}" workspace. You are viewing another one, so nothing is shown here — switch workspaces to see it.`,
+    canSwitch ? `/workspace/${owner}` : "/",
+    canSwitch ? `Switch to ${owner}` : "Back to Today"
+  );
+}
+
+function sendDetail(
+  res: ServerResponse,
+  d: Detail,
+  what: string,
+  backHref: string,
+  backLabel: string
+): void {
+  if (d.kind === "page") return html(res, 200, d.html);
+  if (d.kind === "owner") return html(res, 403, wrongWorkspace(d.slug, what));
+  return html(
+    res,
+    404,
+    errorPage(404, `${what} not found`, `That ${what.toLowerCase()} isn't in the database.`, backHref, `Back to ${backLabel}`)
+  );
+}
+
+/**
  * One handler for the whole box: Elastic Beanstalk's health check, the
  * dashboard, and the rendered PNGs. `/health` keeps returning the JSON
  * diagnostics used for debugging a machine this account cannot SSH into.
@@ -663,16 +732,15 @@ export function createHandler(getSystem: SystemInfo) {
       }
 
       // Every page renders against the workspace this session switched to.
-      setActiveTenant(readWorkspace(req.headers.cookie));
+      const ws = activeWorkspace(req.headers.cookie);
+      setActiveTenant(ws);
 
       if (path === "/" && req.method === "GET") {
-        setActiveTenant(readWorkspace(req.headers.cookie));
-        return html(res, 200, await overview(getSystem()));
+        return html(res, 200, await overview(ws, getSystem()));
       }
 
       if (path === "/library" && req.method === "GET") {
-        setActiveTenant(readWorkspace(req.headers.cookie));
-        return html(res, 200, await libraryList());
+        return html(res, 200, await libraryList(ws));
       }
 
       // Session-scoped workspace switch: read-only, just re-scopes the views.
@@ -691,15 +759,7 @@ export function createHandler(getSystem: SystemInfo) {
 
       const dossierMatch = path.match(/^\/dossiers\/([A-Za-z0-9_-]+)$/);
       if (dossierMatch && req.method === "GET") {
-        setActiveTenant(readWorkspace(req.headers.cookie));
-        const page = await libraryDetail(dossierMatch[1]!);
-        return page
-          ? html(res, 200, page)
-          : html(
-              res,
-              404,
-              errorPage(404, "Not in the Library", "That id isn't in the database.", "/library", "Back to Library")
-            );
+        return sendDetail(res, await libraryDetail(ws, dossierMatch[1]!), "Dossier", "/library", "Library");
       }
 
       const pdfMatch = path.match(/^\/dossiers\/([A-Za-z0-9_-]+)\/pdf$/);
@@ -713,44 +773,32 @@ export function createHandler(getSystem: SystemInfo) {
             .limit(1)
         )[0];
         if (!row) return json(res, 404, { error: "not found" });
+        if (row.tenantSlug !== ws)
+          return json(res, 403, { error: `belongs to the ${row.tenantSlug} workspace` });
         return dossierPdf(res, row);
       }
 
       if (path === "/jobs" && req.method === "GET") {
         const filter = url.searchParams.get("status") ?? "all";
-        return html(res, 200, await jobsList(filter));
+        return html(res, 200, await jobsList(ws, filter));
       }
 
       const jobMatch = path.match(/^\/jobs\/([A-Za-z0-9_-]+)$/);
       if (jobMatch && req.method === "GET") {
-        const page = await jobDetail(jobMatch[1]!);
-        return page
-          ? html(res, 200, page)
-          : html(
-              res,
-              404,
-              errorPage(404, "Job not found", "That job id isn't in the database.", "/jobs", "Back to Work")
-            );
+        return sendDetail(res, await jobDetail(ws, jobMatch[1]!), "Job", "/jobs", "Work");
       }
 
       if (path === "/research" && req.method === "GET") {
-        return html(res, 200, await researchList());
+        return html(res, 200, await researchList(ws));
       }
 
       const briefMatch = path.match(/^\/research\/([A-Za-z0-9_-]+)$/);
       if (briefMatch && req.method === "GET") {
-        const page = await researchDetail(briefMatch[1]!);
-        return page
-          ? html(res, 200, page)
-          : html(
-              res,
-              404,
-              errorPage(404, "Brief not found", "That brief id isn't in the database.", "/research", "Back to Research")
-            );
+        return sendDetail(res, await researchDetail(ws, briefMatch[1]!), "Brief", "/research", "Research");
       }
 
       if (path === "/intel" && req.method === "GET") {
-        return html(res, 200, await intelPageHtml());
+        return html(res, 200, await intelPageHtml(ws));
       }
 
       html(

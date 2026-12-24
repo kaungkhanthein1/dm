@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { chatJson, type ChatMessage } from "../llm/client.js";
+import { assertLanguage, LanguageError, type LangField } from "../content/language.js";
 import { readingDecision } from "./rights.js";
 import type { ScoutBook } from "./scout.js";
 import type { Tenant } from "../tenants/loader.js";
@@ -150,34 +151,75 @@ Return a JSON object:
     },
   ];
 
-  const raw = await chatJson<Record<string, unknown>>(messages, {
-    temperature: 0.5,
-    maxTokens: 3072,
-  });
+  // Burmese half of the plan only — titles.en / description.en are English
+  // by design, and the book's own title/author are not our narrative.
+  const narrativeFields = (p: EpisodePlan): LangField[] => [
+    { name: "scriptOpening", text: p.scriptOpening },
+    ...p.episodes.flatMap((e, i) => [
+      { name: `episodes[${i}].title`, text: e.title },
+      { name: `episodes[${i}].summary`, text: e.summary },
+    ]),
+    { name: "titles.my", text: p.titles.my },
+    { name: "description.my", text: p.description.my },
+    { name: "keywords.my", text: p.keywords.my.join(" ") },
+    { name: "notes", text: p.notes },
+  ];
 
-  const parsed = episodePlanSchema.safeParse({
-    ...raw,
-    language,
-    mode: decision.mode, // forced even before the gate
-    book: { title: book.title, author: book.author },
-    needsNarratorReview: true, // drafts are drafts — always
-  });
-  if (!parsed.success) {
-    throw new Error(
-      `Episode output failed validation: ${parsed.error.issues
-        .map((i) => `${i.path.join(".")}: ${i.message}`)
-        .join("; ")}`
+  // Two attempts max: retry once with the violation spelled out, then fail
+  // with a readable error (Phase A2 — the guard is code, not the prompt).
+  let languageFailure: LanguageError | undefined;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    if (languageFailure) {
+      messages[1]!.content = `${messages[1]!.content}
+
+LANGUAGE RETRY — your previous answer failed the Burmese-language guard:
+${languageFailure.message}
+Rewrite every Burmese field above (scriptOpening, episodes, titles.my, description.my, keywords.my, notes) in Burmese (Myanmar script). Keep the English half and urls unchanged.`;
+    }
+
+    const raw = await chatJson<Record<string, unknown>>(messages, {
+      temperature: 0.5,
+      maxTokens: 3072,
+    });
+
+    const parsed = episodePlanSchema.safeParse({
+      ...raw,
+      language,
+      mode: decision.mode, // forced even before the gate
+      book: { title: book.title, author: book.author },
+      needsNarratorReview: true, // drafts are drafts — always
+    });
+    if (!parsed.success) {
+      throw new Error(
+        `Episode output failed validation: ${parsed.error.issues
+          .map((i) => `${i.path.join(".")}: ${i.message}`)
+          .join("; ")}`
+      );
+    }
+
+    // Judge the MODEL's output before the rights gate appends its
+    // code-generated English rights line to notes.
+    try {
+      assertLanguage(narrativeFields(parsed.data), language);
+    } catch (err) {
+      if (err instanceof LanguageError && attempt === 1) {
+        languageFailure = err;
+        continue;
+      }
+      throw err;
+    }
+
+    const plan = applyRightsGate(parsed.data, decision);
+    plan.needsNarratorReview = true;
+    plan.mode = decision.mode;
+    assertNoInventedUrls(plan, new Set([book.source.url]));
+
+    console.log(
+      `[episode] "${book.title}": mode=${plan.mode}, ` +
+        `${plan.episodes.length} episodes (${plan.episodes.filter((e) => e.verbatim).length} verbatim kept)`
     );
+    return plan;
   }
-
-  const plan = applyRightsGate(parsed.data, decision);
-  plan.needsNarratorReview = true;
-  plan.mode = decision.mode;
-  assertNoInventedUrls(plan, new Set([book.source.url]));
-
-  console.log(
-    `[episode] "${book.title}": mode=${plan.mode}, ` +
-      `${plan.episodes.length} episodes (${plan.episodes.filter((e) => e.verbatim).length} verbatim kept)`
-  );
-  return plan;
+  /* istanbul ignore next — the loop always returns or throws. */
+  throw languageFailure ?? new Error("Episode plan build failed");
 }

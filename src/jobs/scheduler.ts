@@ -135,6 +135,8 @@ const TICK_MS = 30 * 60_000;
 const FIRST_TICK_MS = 90_000;
 
 let timer: NodeJS.Timeout | null = null;
+/** The pending first tick — cleared by stop, or it fires once after shutdown. */
+let firstTimer: NodeJS.Timeout | null = null;
 
 /**
  * Start the loop. Safe to call once per process — a second call is ignored,
@@ -146,10 +148,11 @@ export function startTopicScheduler(deps: StandingDeps): void {
 
   // Give the bot and the intel loop time to come up first: they share the
   // LLM and search quotas with whatever these topics produce.
-  const first = setTimeout(() => {
+  firstTimer = setTimeout(() => {
+    firstTimer = null;
     void runDueTopics(deps).catch((err) => log(`[schedule] sweep failed: ${String(err)}`));
   }, FIRST_TICK_MS);
-  first.unref();
+  firstTimer.unref();
 
   timer = setInterval(() => {
     void runDueTopics(deps).catch((err) => log(`[schedule] sweep failed: ${String(err)}`));
@@ -159,8 +162,15 @@ export function startTopicScheduler(deps: StandingDeps): void {
 }
 
 export function stopTopicScheduler(): void {
+  if (firstTimer) clearTimeout(firstTimer);
   if (timer) clearInterval(timer);
+  firstTimer = null;
   timer = null;
+}
+
+/** How many scheduler timers are armed (0 = stopped). Test/ops seam. */
+export function schedulerTimerCount(): number {
+  return (firstTimer ? 1 : 0) + (timer ? 1 : 0);
 }
 
 /** Test helper: are any jobs for this topic already in flight? */

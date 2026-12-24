@@ -37,6 +37,7 @@ const DOSSIERS_DDL = `CREATE TABLE dossiers (
       topic        TEXT NOT NULL,
       language     TEXT NOT NULL CHECK (language IN ('en','my')),
       payload_json TEXT NOT NULL,
+      reviewed_at  INTEGER,
       created_at   INTEGER NOT NULL
     )`;
 
@@ -194,6 +195,35 @@ function migrateDossiersIfNeeded(): void {
 }
 
 /**
+ * Rebuild `dossiers` when its schema predates the Phase A3 `reviewed_at`
+ * column (the narrator-review flag). Same rebuild pattern as above.
+ */
+function migrateDossiersReviewedAt(): void {
+  const row = sqlite
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'dossiers'")
+    .get() as { sql?: string } | undefined;
+  if (!row?.sql) return; // not created yet — DOSSIERS_DDL creates it below
+  if (row.sql.includes("reviewed_at")) return; // current
+
+  console.log("[db] migrating dossiers table (adding reviewed_at) …");
+  sqlite.pragma("foreign_keys = OFF");
+  try {
+    sqlite.transaction(() => {
+      sqlite.exec(`CREATE TABLE dossiers_migrated (${DOSSIERS_DDL.replace(/^CREATE TABLE dossiers \(/, "")}`);
+      sqlite.exec(
+        `INSERT INTO dossiers_migrated (id, job_id, kind, topic, language, payload_json, reviewed_at, created_at)
+         SELECT id, job_id, kind, topic, language, payload_json, NULL, created_at FROM dossiers`
+      );
+      sqlite.exec("DROP TABLE dossiers");
+      sqlite.exec("ALTER TABLE dossiers_migrated RENAME TO dossiers");
+      sqlite.exec("CREATE INDEX IF NOT EXISTS idx_dossiers_job ON dossiers(job_id)");
+    })();
+  } finally {
+    sqlite.pragma("foreign_keys = ON");
+  }
+}
+
+/**
  * Idempotent bootstrap: create tables if they don't exist yet, migrate
  * older CHECK constraints, keep indices in sync.
  */
@@ -219,4 +249,5 @@ export function initDb(): void {
   sqlite.exec(`CREATE TABLE IF NOT EXISTS ${DOSSIERS_DDL.slice("CREATE TABLE ".length)}`);
   sqlite.exec(OTHER_DDL);
   migrateDossiersIfNeeded();
+  migrateDossiersReviewedAt();
 }

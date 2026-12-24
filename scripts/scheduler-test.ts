@@ -1,7 +1,8 @@
 /**
  * Standing-topic scheduler test (Phase 6): the cadence maths is pure, the
  * sweep only ever enqueues, and a topic already in flight is never
- * double-booked. Isolated database, no LLM, no network, no timers.
+ * double-booked. Isolated database, no LLM, no network; the loop start/stop
+ * check arms the real timers and immediately stops them again.
  *
  * Usage: npm run test:scheduler
  */
@@ -15,6 +16,9 @@ import {
   dueTopics,
   isDue,
   runDueTopics,
+  schedulerTimerCount,
+  startTopicScheduler,
+  stopTopicScheduler,
   topicIsActive,
   type TopicEntry,
 } from "../src/jobs/scheduler.js";
@@ -185,6 +189,29 @@ async function run(): Promise<void> {
   const badWorkspace = collectTopics(["no-such-tenant"]);
   console.warn = warn;
   check("collectTopics skips a workspace whose YAML is invalid", badWorkspace.length === 0);
+
+  // ── the loop itself: single start, clean stop (Phase A4) ──────────────
+  // Regression: stop used to leave the pending 90 s first tick armed, so a
+  // shutdown could still fire one sweep afterwards.
+  check("no timers before start", schedulerTimerCount() === 0, String(schedulerTimerCount()));
+  startTopicScheduler({ ...deps, log: () => {} });
+  check(
+    "start arms the first tick + the interval",
+    schedulerTimerCount() === 2,
+    String(schedulerTimerCount())
+  );
+  startTopicScheduler({ ...deps, log: () => {} }); // must be ignored
+  check(
+    "a second start is ignored (one loop only)",
+    schedulerTimerCount() === 2,
+    String(schedulerTimerCount())
+  );
+  stopTopicScheduler();
+  check(
+    "stop clears BOTH timers — first tick included",
+    schedulerTimerCount() === 0,
+    String(schedulerTimerCount())
+  );
 
   console.log(`\n${passed} passed, ${failed} failed`);
   if (failed > 0) process.exit(1);

@@ -75,7 +75,12 @@ export function dossierToMarkdown(d: Dossier, tenant: Tenant): string {
   return lines.join("\n");
 }
 
-export function dossierToHtml(d: Dossier, tenant: Tenant): string {
+/**
+ * Dossier HTML for the PDF. `reviewed` is the narrator-review flag: while a
+ * Burmese dossier is unreviewed the sheet itself says "Draft: needs narrator
+ * review" — a presenter must never mistake a draft for a finished dossier.
+ */
+export function dossierToHtml(d: Dossier, tenant: Tenant, reviewed = false): string {
   const c = tenant.brand.visual.colors;
   const font = `${tenant.brand.visual.font}, ${d.language === "my" ? "Noto Sans Myanmar, " : ""}sans-serif`;
   const findings = d.findings.length
@@ -151,13 +156,18 @@ ${fontFaceCss(font)}
   .sample { background: ${c.surface}; border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; }
   .notes { white-space: pre-wrap; }
   .muted { color: ${c.muted}; }
+  .draft { margin: 0 0 22px; padding: 12px 16px; border-radius: 10px; border: 2px solid #b45309; background: #fef3c7; color: #7c2d12; font-weight: 700; font-size: 12pt; }
   footer { margin-top: 30px; padding-top: 12px; border-top: 1px solid ${c.surface}; color: ${c.muted}; font-size: 9.5pt; }
 </style>
 </head>
 <body>
   <h1>${htmlEscape(d.topic)}</h1>
   <div class="meta">Dossier · ${d.language === "my" ? "Burmese (my)" : "English (en)"} · ${htmlEscape(tenant.brand.name)}</div>
-
+${
+  d.language === "my" && !reviewed
+    ? `  <div class="draft">Draft: needs narrator review — not presentation-ready until the narrator approves it.</div>\n`
+    : ""
+}
   <h2>Summary</h2>
   <p class="summary">${htmlEscape(d.summary)}</p>
 

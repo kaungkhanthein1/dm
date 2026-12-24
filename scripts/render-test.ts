@@ -268,7 +268,7 @@ try {
   );
 
   // ── 2c. Dossier export: Markdown + PDF (Burmese, channel tenant) ─────
-  const { exportDossier, dossierToMarkdown } = await import("../src/dossier/export.js");
+  const { exportDossier, dossierToMarkdown, dossierToHtml } = await import("../src/dossier/export.js");
   const { dossierSchema } = await import("../src/dossier/pipeline.js");
   const fixtureDossier = dossierSchema.parse({
     language: "my",
@@ -306,6 +306,23 @@ try {
   const dossierMd = dossierToMarkdown(fixtureDossier, chTenant);
   assert.ok(dossierMd.includes("မြန်မာ"), "markdown keeps Burmese narrative");
   assert.ok(dossierMd.includes("single source"), "single-source label surfaces in export");
+
+  // Phase A3: the PDF sheet itself says "draft" until the narrator reviews it.
+  const draftHtml = dossierToHtml(fixtureDossier, chTenant);
+  assert.ok(
+    draftHtml.includes("Draft: needs narrator review"),
+    "unreviewed Burmese dossier HTML carries the draft banner"
+  );
+  const reviewedHtml = dossierToHtml(fixtureDossier, chTenant, true);
+  assert.ok(
+    !reviewedHtml.includes("needs narrator review"),
+    "reviewed dossier HTML drops the draft banner"
+  );
+  const enHtml = dossierToHtml({ ...fixtureDossier, language: "en" }, chTenant);
+  assert.ok(
+    !enHtml.includes("needs narrator review"),
+    "English dossiers never carry the draft banner"
+  );
   const dossierExport = await exportDossier(fixtureDossier, chTenant, "render-test");
   assert.ok(existsSync(dossierExport.mdPath), "dossier.md written");
   assert.ok(statSync(dossierExport.mdPath).size > 500, "dossier.md non-trivial");
