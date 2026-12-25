@@ -48,6 +48,17 @@ export function issueSession(now = Date.now()): string {
   return `${expires}.${sign(String(expires))}`;
 }
 
+/** Proof that a form came from this session's own page in this workspace (CSRF). */
+export function formToken(session: string, workspace: string): string {
+  return sign(`form:${workspace}:${session}`);
+}
+
+export function checkFormToken(token: string, session: string, workspace: string): boolean {
+  const a = createHash("sha256").update(token).digest();
+  const b = createHash("sha256").update(formToken(session, workspace)).digest();
+  return timingSafeEqual(a, b);
+}
+
 export function verifySession(token: string | undefined, now = Date.now()): boolean {
   if (!token) return false;
   const dot = token.indexOf(".");

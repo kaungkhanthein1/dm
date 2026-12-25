@@ -1747,6 +1747,50 @@ try {
     assert.ok(postClaims({ ...row, id: `${jobId}2` }, body).every((c) => !c.check), "regenerated copy starts with no checks");
     db.delete(jobs).where(eq(jobs.id, jobId)).run();
     db.delete(books).where(eq(books.id, shelfId)).run();
+
+    // Free text that reads like a brief is a question first, never a paid job.
+    {
+      const tap = async (data: string): Promise<string> => {
+        replies.length = 0;
+        await bot.handleUpdate({
+          update_id: ++update,
+          callback_query: {
+            id: String(update), chat_instance: "c", data, from: { id: Number(ADMIN_CHAT_ID), is_bot: false, first_name: "t" },
+            message: { message_id: 1, date: 0, chat: { id: Number(ADMIN_CHAT_ID), type: "private", first_name: "t" } },
+          },
+        } as never);
+        return replies.filter(Boolean).join("\n");
+      };
+      const brief = `Write a LinkedIn post about menus ${run}`;
+      const made = () => db.select().from(jobs).where(eq(jobs.prompt, brief)).all();
+      const ask = async (): Promise<string> => {
+        assert.ok((await say(brief)).includes("Shall I write a post from this for co-define? It uses paid AI."));
+        assert.equal(made().length, 0, "nothing starts before a yes");
+        return String(update);
+      };
+      const no = await ask();
+      assert.ok((await tap(`no:${no}`)).includes("nothing started"));
+      assert.ok((await tap(`go:${no}`)).includes("no longer open"), "an answered question cannot start a job");
+      const moved = await ask();
+      await say("/tenant audiobooks");
+      assert.ok((await tap(`go:${moved}`)).includes("switched from co-define to audiobooks"));
+      await say("/tenant co-define");
+      assert.equal(made().length, 0);
+      const yes = await ask();
+      const realFetch = globalThis.fetch;
+      globalThis.fetch = (async () => { throw new Error("offline in this test"); }) as typeof fetch;
+      try {
+        assert.ok((await tap(`go:${yes}`)).includes("Content job queued"));
+        await tap(`go:${yes}`);
+        assert.equal(made().length, 1, "a double tap starts one job");
+        for (let i = 0; i < 100 && ["queued", "running"].includes(made()[0]!.status); i++) await new Promise((res) => setTimeout(res, 100));
+      } finally {
+        globalThis.fetch = realFetch;
+      }
+      assert.ok(!["queued", "running"].includes(made()[0]!.status), "the job ended inside the test");
+      db.delete(jobs).where(eq(jobs.prompt, brief)).run();
+      ok("free text asks first", "yes, no, double tap, answered question, switched workspace");
+    }
     ok("operator checks", "/check, /uncheck and the script_ready rule, per workspace, admin only");
   }
 

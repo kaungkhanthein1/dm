@@ -1,17 +1,21 @@
 /**
- * Planner: what to work on now, what is blocked and what comes next, then
- * the five stages of one book in order. Read-only, like every page.
+ * Work: what this workspace makes, line by line (work.yaml), with what waits
+ * in each. Then the pages one level down: a book with its five stages, and a
+ * finished Pack set for reading. Read-only, like every page.
  *
- * The queue is a reading of the database, never a promise: books and posts
+ * The order is a reading of the database, never a promise: books and posts
  * have no planned date on file, so none is shown. Where dm cannot do or
  * record a step yet, the stage says so instead of showing progress.
  */
 import type { Review, ReviewItem } from "../checks/checks.js";
 import type { ReviewPart } from "../checks/review.js";
-import type { TopicEntry } from "../jobs/scheduler.js";
+import { TITLE } from "../pack/edits.js";
+import type { Pack, PackEntry } from "../pack/store.js";
+import type { WorkLine } from "../tenants/schemas.js";
 import {
   allPassed,
   coverCaption,
+  disagreement,
   hasProblem,
   hostOf,
   nextMove,
@@ -20,10 +24,11 @@ import {
   type BookView,
   type Channel,
 } from "./books.js";
-import { copyBtn, humanJobTitle, layout, pageHead, safeLink, timeTag } from "./html.js";
+import { copyBtn, crumb, humanJobTitle, layout, pageHead, readBar, safeLink, timeTag } from "./html.js";
 import { esc, proofLabel, proofList, type Proof, type ProofItem } from "./labels.js";
 import { textProof, type InsideData } from "./inside.js";
-import { draftRow, operatorProof, type Draft } from "./today.js";
+import { markdown } from "./markdown.js";
+import { draftRow, operatorProof, rowHtml, type Draft, type TodayRow } from "./today.js";
 
 export interface QueueItem {
   href: string;
@@ -36,25 +41,32 @@ export interface QueueItem {
   command?: string;
 }
 
-export interface PlannerData {
+export interface WorkData {
+  lines: WorkLine[];
   channel: Channel;
   /** Books still to record, in queue order. Empty in a company workspace. */
   books: BookView[];
   /** Books already recorded or published. */
   done: BookView[];
-  /** The book whose stages are shown. */
-  selected: BookView | null;
-  /** The operator's own script and cover checks for that book's latest plan. */
-  review: Review | null;
-  /** That book's text and summaries. */
-  inside: InsideData;
   drafts: Draft[];
   /** All drafts waiting, which can be more than are listed. */
   awaiting: number;
   unpublished: Array<{ id: string; prompt: string }>;
-  topics: TopicEntry[];
+  packs: PackEntry[];
+  /** Search positions on record. Empty when nothing is tracked. */
+  results: TodayRow[];
+  sig: string;
+}
+
+/** What the stages of one book are read from. */
+export interface BookStages {
+  channel: Channel;
+  /** The operator's own script and cover checks for the latest plan. */
+  review: Review | null;
+  inside: InsideData;
+  /** Finished scripts of this book, in chapter order. */
+  scripts: PackEntry[];
   publisher: string;
-  isChannel: boolean;
   sig: string;
 }
 
@@ -62,18 +74,17 @@ const SHOWN = 5;
 const plural = (n: number, one: string, many = `${one}s`): string => `${n} ${n === 1 ? one : many}`;
 const words = (s: string): string => s.replace(/_/g, " ");
 const cmd = (command: string): string => `<code class="cmd">${esc(command)}</code>${copyBtn(command, "Copy")}`;
-const plannerHref = (v: BookView): string => `/planner?book=${v.key}`;
 
 // ── Queue ───────────────────────────────────────────────────────────────
 
 export function bookItem(v: BookView, channel: Channel): QueueItem {
   const move = nextMove(v, channel);
   return {
-    href: plannerHref(v),
+    href: `/books/${v.key}`,
     title: v.title,
     note: [
       v.author ? `${v.author}.` : "",
-      v.shelf ? `Stage on record: ${words(v.shelf.stage)}.` : "Not on the shelf yet.",
+      v.shelf ? `Stage on record: ${words(v.shelf.stage)}.` : "Not shortlisted yet.",
       `${passed(v)} of 6 rights checks passed by you.`,
       v.dmAllows ? "" : "Commentary only, by dm’s own rule.",
     ].filter(Boolean).join(" "),
@@ -97,52 +108,23 @@ const unpublishedItem = (j: { id: string; prompt: string }): QueueItem => ({
   command: `/retry ${j.id}`,
 });
 
-function itemHtml(i: QueueItem, first: boolean, current: boolean): string {
+function itemHtml(i: QueueItem, first: boolean): string {
   const chip = i.blocked
     ? `<span class="chip chip-fail">${first ? "Active, blocked" : "Blocked"}</span>`
     : `<span class="chip chip-${first ? "ok" : "idle"}">${first ? "Active" : "Next"}</span>`;
-  return `<div class="row"><div><h3><a href="${esc(i.href)}"${current ? ' aria-current="true"' : ""}>${esc(i.title)}</a></h3><p>${esc(i.note)}</p></div>
+  return `<div class="row"><div><h3><a href="${esc(i.href)}">${esc(i.title)}</a></h3><p>${esc(i.note)}</p></div>
     <div class="side">${chip}<p>${i.command ? cmd(i.command) : esc(i.next)}</p></div></div>`;
 }
 
-function queue(title: string, items: QueueItem[], lead: boolean, more = "", current = ""): string {
-  if (!items.length) return "";
-  return `<section><h2>${esc(title)}</h2><div class="rows">${items
-    .map((i, n) => itemHtml(i, lead && n === 0, i.href === current))
-    .join("")}</div>${more ? `<p class="more">${more}</p>` : ""}</section>`;
-}
-
-const day = (ms: number): string =>
-  new Date(ms).toLocaleDateString("en-GB", { day: "numeric", month: "long", timeZone: "UTC" });
-
-/** Standing topics are the only planned work with a date on file. */
-function topicsHtml(topics: TopicEntry[], now = Date.now()): string {
-  if (!topics.length) return "";
-  const rows = [...topics]
-    .sort((a, b) => (a.nextRunAt ?? 0) - (b.nextRunAt ?? 0))
-    .map((t) => {
-      const when = t.active
-        ? "Running now"
-        : t.nextRunAt === null || t.nextRunAt <= now
-          ? "Due now"
-          : `Due ${day(t.nextRunAt)}`;
-      const last = t.lastRunAt === null ? "Never run." : `Last run ${day(t.lastRunAt)}: ${words(t.lastStatus ?? "unknown")}.`;
-      const title = esc(t.topic);
-      return `<div class="row"><div><h3>${
-        t.lastJobId ? `<a href="/jobs/${esc(t.lastJobId)}">${title}</a>` : title
-      }</h3><p>${esc(`${t.cadence[0]!.toUpperCase()}${t.cadence.slice(1)} ${t.kind}. ${last}`)}</p></div>
-        <div class="side">${proofLabel("record", when)}</div></div>`;
-    });
-  return `<section><h2>Scheduled topics</h2><div class="rows">${rows.join("")}</div>
-    <p class="hint">These run by themselves, but only while the bot is running.</p></section>`;
-}
+const rowsOf = (items: QueueItem[], lead: boolean): string =>
+  items.length ? `<div class="rows">${items.map((i, n) => itemHtml(i, lead && n === 0)).join("")}</div>` : "";
 
 // ── The five stages of one book ─────────────────────────────────────────
 
 const gap = (text: string): string => `<p class="hint gap"><strong>dm can’t do this yet:</strong> ${esc(text)}</p>`;
 
 function stage(n: number, name: string, state: { proof: Proof; text?: string }, body: string): string {
-  return `<section class="stage" id="stage-${n}"><h2><span>${n}. ${esc(name)}</span>${proofLabel(state.proof, state.text)}</h2>${body}</section>`;
+  return `<details class="stage" id="stage-${n}"><summary><h2><span>${n}. ${esc(name)}</span>${proofLabel(state.proof, state.text)}</h2></summary>${body}</details>`;
 }
 
 /** The operator's checks for one stage, from their own list. */
@@ -320,13 +302,13 @@ function coverStage(v: BookView, review: Review | null): string {
   );
 }
 
-function publishStage(v: BookView, d: PlannerData): string {
+function publishStage(v: BookView, d: BookStages): string {
   const at = v.shelf?.stage;
   const move = nextMove(v, d.channel);
   const items: ProofItem[] = [
     {
       proof: "record",
-      claim: `<strong>Stage</strong>: ${at ? esc(words(at)) : "not on the shelf yet"}`,
+      claim: `<strong>Stage</strong>: ${at ? esc(words(at)) : "not shortlisted yet"}`,
       check:
         at === "published" || at === "recorded"
           ? "You set this with /stage. It is your own record, not proof that anything went live."
@@ -351,54 +333,169 @@ function publishStage(v: BookView, d: PlannerData): string {
   );
 }
 
-function bookStages(v: BookView, d: PlannerData): string {
-  const move = nextMove(v, d.channel);
-  return `<section class="active" id="book"><p class="kick">${v === d.books[0] ? "Active book" : "Selected book"}</p>
-    <h2 class="bookname">${esc(v.title)}</h2><p class="lead">${esc(v.author)}</p>
-    <p class="now">${
-      move.blocked
-        ? `<strong>Blocked:</strong> ${esc(move.blocked)}`
-        : move.command
-          ? `<strong>Next in Telegram:</strong> ${cmd(move.command)}`
-          : v.shelf?.stage === "published" ? "Nothing left to send." : "No command to send yet."
-    }</p>
-    <p><a href="/books/${v.key}">Open the book page</a></p></section>
-    ${rightsStage(v)}${sourceStage(v, d.inside)}${episodeStage(v, d.review)}${coverStage(v, d.review)}${publishStage(v, d)}`;
+/** The stage to open first: the earliest one that still needs the operator. */
+function openStage(v: BookView, d: BookStages): number {
+  if (!allPassed(v)) return 1;
+  if (!d.inside.text) return 2;
+  return v.shelf?.stage === "recorded" || v.shelf?.stage === "published" ? 5 : 3;
 }
 
-export function plannerPage(d: PlannerData): string {
-  const link = (href: string, text: string): string => `<a href="${href}">${esc(text)}</a>`;
-  const books = queue(
-    "Books",
-    d.books.slice(0, SHOWN).map((v) => bookItem(v, d.channel)),
-    true,
-    d.books.length > SHOWN ? link("/books", `See all ${d.books.length + d.done.length} books`) : "",
-    d.selected ? plannerHref(d.selected) : ""
-  );
-  const posts = queue(
-    "Posts",
-    [...d.drafts.map(draftItem), ...d.unpublished.slice(0, SHOWN).map(unpublishedItem)],
-    !books, // one active item per page
-    [
-      d.awaiting > d.drafts.length ? link("/jobs?status=awaiting_approval", `See all ${d.awaiting} drafts waiting`) : "",
-      d.unpublished.length > SHOWN ? link("/jobs?status=approved", `See all ${d.unpublished.length} not fully published`) : "",
-    ].filter(Boolean).join(" ")
-  );
-  const done = d.done.length
-    ? `<section><h2>Recorded or published</h2><p>${d.done
-        .map((v) => `<a href="${plannerHref(v)}">${esc(v.title)}</a> (${esc(words(v.shelf!.stage))})`)
-        .join(", ")}</p><p class="hint">Stages you set with /stage. dm has not confirmed them.</p></section>`
-    : "";
-  const empty =
-    books || posts
-      ? ""
-      : `<div class="empty">Nothing in the queue. Send ${d.isChannel ? '<span class="mono">/scout &lt;topic&gt;</span>' : "a brief"} in Telegram to start.</div>`;
+/** One book: the verdict, the next step, then five stages with one open. */
+export function bookPage(v: BookView, d: BookStages): string {
+  const move = nextMove(v, d.channel);
+  const titleMy = v.plans[0]?.titleMy;
+  const host = hostOf(v.sourceUrl);
+  const allowed = v.sightings.filter((s) => s.allowed).length;
+  const stages = [rightsStage(v), sourceStage(v, d.inside), episodeStage(v, d.review), coverStage(v, d.review), publishStage(v, d)];
+  const open = openStage(v, d);
+  const found = v.sightings.length
+    ? `<p>${
+        v.sightings.length === 1
+          ? `Found by one scout, which ${allowed ? "allowed a full reading" : "did not allow a full reading"}.`
+          : `Found by ${v.sightings.length} scouts. ${allowed} allowed a full reading and ${v.sightings.length - allowed} did not.`
+      } ${esc(disagreement(v))} <a href="/dossiers/${esc(v.sightings[0]!.scoutId)}">Open the latest scout</a>, ${timeTag(v.sightings[0]!.at)}.</p>`
+    : "<p>No scout report on file for this book.</p>";
+
   return layout(
-    "Planner",
-    `${pageHead("Planner", d.isChannel ? "Furthest along first, then the scout’s order. Books with a problem go last." : "Drafts waiting for you, then posts not fully published.")}
-     ${empty}${books}${d.selected ? bookStages(d.selected, d) : ""}${done}${posts}${topicsHtml(d.topics)}
-     <div class="foot"><p>Books and posts have no planned date on file.</p>
-       <p id="pulse" data-sig="${esc(d.sig)}"><span id="pulse-status">Read when you opened this page.</span></p></div>`,
-    "/planner"
+    v.title,
+    `${crumb(["/work", "Work"], ["/books", "Books"])}
+     <h1>${esc(v.title)}</h1>
+     <p class="lead">${esc(v.author)}</p>
+     ${titleMy ? `<p class="my" lang="my">${esc(titleMy)}</p><p class="kick">AI draft of the Burmese title</p>` : ""}
+     ${d.scripts.length ? `<section class="line"><h2>Read it</h2>${packRows(d.scripts)}</section>` : ""}
+     <div class="verdict"><p>${
+       hasProblem(v)
+         ? "<strong>Do not record.</strong> You found a problem."
+         : allPassed(v)
+           ? "<strong>You have checked all six.</strong> This is your judgement, not legal clearance."
+           : "<strong>Do not record yet.</strong>"
+     } ${passed(v)} of 6 rights checks are done.${
+       allPassed(v)
+         ? v.dmAllows
+           ? ""
+           : " dm’s own rule still says commentary only, so /stage will refuse script_ready."
+         : v.dmAllows
+           ? ` dm’s own rule would allow a full reading${host ? `, based on ${esc(host)}` : ""}. That is not a check by you.`
+           : ""
+     }</p></div>
+     <p class="now">${
+       move.blocked
+         ? `<strong>Blocked:</strong> ${esc(move.blocked)}`
+         : move.command
+           ? `<strong>Next in Telegram:</strong> ${cmd(move.command)}`
+           : v.shelf?.stage === "published"
+             ? "Nothing left to send."
+             : "No command to send yet."
+     }</p>
+     <div class="stages">${stages.map((s, i) => (i + 1 === open ? s.replace("<details ", "<details open ") : s)).join("")}</div>
+     <section><h2>Why it was suggested</h2>${
+       v.whyFit || v.summary
+         ? `<p class="pull">“${esc(v.whyFit || v.summary)}”</p><p class="muted">AI opinion, not a fact.</p>`
+         : "<p>No reason on file.</p>"
+     }${found}</section>
+     ${pulse(d.sig)}`,
+    "/work"
+  );
+}
+
+// ── Work ────────────────────────────────────────────────────────────────
+
+const link = (href: string, text: string): string => `<a href="${href}">${esc(text)}</a>`;
+const pulse = (sig: string, line = ""): string =>
+  `<div class="foot">${line ? `<p>${esc(line)}</p>` : ""}<p id="pulse" data-sig="${esc(sig)}"><span id="pulse-status">Read when you opened this page.</span></p></div>`;
+
+function booksIn(d: WorkData, lead: boolean): string {
+  const total = d.books.length + d.done.length;
+  const done = d.done.length
+    ? `<p class="hint">Recorded or published: ${d.done
+        .map((v) => `${link(`/books/${v.key}`, v.title)} (${esc(words(v.shelf!.stage))})`)
+        .join(", ")}. You set these with /stage. dm has not confirmed them.</p>`
+    : "";
+  const rows = rowsOf(d.books.slice(0, SHOWN).map((v) => bookItem(v, d.channel)), lead);
+  return `${rows || (done ? "" : '<div class="empty">No books yet. Send <span class="mono">/scout &lt;topic&gt;</span> in Telegram.</div>')}${
+    total ? `<p class="more">${link("/books", `See all ${plural(total, "book")}`)}</p>` : ""
+  }${done}`;
+}
+
+function postsIn(d: WorkData, lead: boolean): string {
+  const rows = rowsOf([...d.drafts.map(draftItem), ...d.unpublished.slice(0, SHOWN).map(unpublishedItem)], lead);
+  const more = [
+    d.awaiting > d.drafts.length ? link("/jobs?status=awaiting_approval", `See all ${d.awaiting} drafts waiting`) : "",
+    d.unpublished.length > SHOWN ? link("/jobs?status=approved", `See all ${d.unpublished.length} not fully published`) : "",
+  ].filter(Boolean);
+  return `${rows || '<div class="empty">No post is waiting. Tell dm in Telegram what happened at work.</div>'}${more.length ? `<p class="more">${more.join(" ")}</p>` : ""}`;
+}
+
+/** The Packs of one line. A Pack is shown under the line it names, whatever that line holds. */
+const packsOf = (d: WorkData, line: WorkLine): PackEntry[] => d.packs.filter((p) => "pack" in p && p.pack.line === line.id);
+/** Packs that cannot be read or name no line. They must still be seen. */
+const strayPacks = (d: WorkData): PackEntry[] =>
+  d.packs.filter((p) => !("pack" in p) || !d.lines.some((l) => l.id === p.pack.line));
+
+function packRows(mine: PackEntry[]): string {
+  if (!mine.length) return "";
+  return `<div class="rows">${mine
+    .map((p) =>
+      "pack" in p
+        ? `<div class="row"><div><h3><a href="/work/pack/${esc(p.id)}">${esc(p.pack.title)}</a></h3><p>${esc(p.pack.note)}</p></div>
+           <div class="side"><p>${plural(p.pack.parts.length, "part")}</p></div></div>`
+        : `<div class="row"><div><h3>${esc(p.id)}</h3><p>${esc(p.error)}</p></div><div class="side">${proofLabel("missing", "File not readable")}</div></div>`
+    )
+    .join("")}</div>`;
+}
+
+export function workPage(d: WorkData): string {
+  const lead = d.lines.find((l) => l.state === "active" && l.holds !== "packs");
+  const lines = d.lines.map((l) => {
+    const scripts = packRows(packsOf(d, l));
+    const inside =
+      l.holds === "packs"
+        ? scripts || '<div class="empty">Nothing here yet.</div>'
+        : `${l.holds === "books" ? booksIn(d, l === lead) : postsIn(d, l === lead)}${scripts ? `<h3 class="scripts">Scripts to read</h3>${scripts}` : ""}`;
+    const list = (title: string, items: string[]): string =>
+      items.length ? `<div><h3>${title}</h3><ul>${items.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>` : "";
+    const meaning = list("What you get", l.delivers) + list("The rules", l.rules);
+    return `<section class="line" id="${esc(l.id)}"><h2>${esc(l.name)}${l.state === "paused" ? ' <span class="chip chip-idle">Paused</span>' : ""}</h2>
+      <p class="lead">${esc(l.promise)}</p>
+      ${meaning ? `<details><summary>What a finished one is</summary><div class="two">${meaning}</div><p class="hint">This is the goal. dm does not produce all of it yet.</p></details>` : ""}
+      ${inside}</section>`;
+  });
+  // Work that no line covers is still shown: a config edit must not hide it.
+  const orphan = (holds: WorkLine["holds"], has: boolean, title: string, html: () => string): string =>
+    has && !d.lines.some((l) => l.holds === holds) ? `<section class="line"><h2>${title}</h2>${html()}</section>` : "";
+  return layout(
+    "Work",
+    `${pageHead("Work", "What you make here, and what waits in each.")}
+     ${lines.join("")}
+     ${orphan("posts", d.drafts.length + d.unpublished.length > 0, "Other posts", () => postsIn(d, false))}
+     ${orphan("books", d.books.length + d.done.length > 0, "Other books", () => booksIn(d, false))}
+     ${strayPacks(d).length ? `<section class="line"><h2>Other Packs</h2>${packRows(strayPacks(d))}</section>` : ""}
+     ${d.results.length ? `<section class="line"><h2>Is it being found?</h2><div class="rows">${d.results.map(rowHtml).join("")}</div></section>` : ""}
+     ${pulse(d.sig, "Books and posts have no planned date on file.")}`,
+    "/work"
+  );
+}
+
+// ── One Pack ────────────────────────────────────────────────────────────
+
+/** The script first and alone, set for reading aloud. Everything behind it folds away. */
+export function packPage(p: Pack, lineName: string, show?: { crumb: string; review: string; token: string; source: string }): string {
+  const burmese = /[\u1000-\u109F]/.test(p.title);
+  // A book's script can be edited in place (app.js). Each line carries its source and where it stands.
+  const line = (scene: number) => (html: string, source: string, n: number): string =>
+    show ? `<div class="blk" data-s="${scene}" data-b="${n}" data-src="${esc(source)}">${html}</div>` : html;
+  return layout(
+    p.title,
+    `${readBar(Boolean(show))}${show?.crumb ?? crumb(["/work", "Work"], [`/work#${p.line}`, lineName])}
+     <h1${burmese ? ' lang="my"' : ""}>${esc(p.title)}</h1>
+     ${p.note ? `<p class="lead">${esc(p.note)}</p>` : ""}
+     <div class="act"><button type="button" class="btn" data-present>Read it full screen</button></div>
+     <article class="present reader pack"${show ? ` data-edit="/work/pack/${p.id}/edit" data-token="${esc(show.token)}"` : ""}>${p.parts
+       .map((x, i) => `<section data-slide data-title="${esc(p.title)}"${/[\u1000-\u109F]/.test(x.text) ? ' lang="my"' : ""}>${line(i)(`<h2>${esc(x.title)}</h2>`, x.title, TITLE)}${markdown(x.text, line(i))}</section>`)
+       .join("")}</article>
+     ${show?.source ?? ""}
+     ${show?.review ?? ""}
+     ${p.behind ? `<details class="behind"><summary>Sources and everything behind it</summary>${markdown(p.behind)}</details>` : ""}`,
+    show ? "/" : "/work"
   );
 }

@@ -6,11 +6,12 @@
 import "./web-env.js";
 import { createServer } from "node:http";
 import { eq } from "drizzle-orm";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { AddressInfo } from "node:net";
 import { initDb, db } from "../src/db/client.js";
 import { approvals, books, budgetAlerts, dossiers, jobs, llmUsage, publications, researchBriefs, tenants } from "../src/db/schema.js";
+import { newEdits, readEdits } from "../src/pack/edits.js";
 import { createHandler } from "../src/web/server.js";
 import { SESSION_COOKIE } from "../src/web/auth.js";
 import { OUTPUT_ROOT } from "../src/render/renderer.js";
@@ -431,6 +432,98 @@ function check(name: string, ok: boolean, detail = ""): void {
   }
 }
 
+/** Your pages, against a stand-in for Facebook and for the Keychain. Leaves the decisions as they were. */
+async function connectChecks(x: { dir: string; print: string; token: string; main: (p: string) => Promise<string>; post: (p: string, f: Record<string, string>) => Promise<Response>; coWs: string; base: string }): Promise<void> {
+  const { useSecretStore, secrets } = await import("../src/connect/secrets.js");
+  const real = secrets();
+  const kept = new Map<string, string>();
+  const saved = { mode: env.PUBLISHER, graph: env.META_GRAPH_BASE_URL };
+  const logFile = join(x.dir, "log.jsonl");
+  const before = readFileSync(logFile, "utf8");
+  const pagesFile = join(x.dir, "..", "pages.json");
+  rmSync(pagesFile, { force: true });
+  const SECRET = "0123456789abcdef0123456789abcdef";
+  let answer: "ok" | "refuse" | "cut" = "ok";
+  let pages = [{ id: "11", name: "Page <one>", access_token: "page-token-1", tasks: ["CREATE_CONTENT"] }, { id: "22", name: "Page two", access_token: "page-token-2", tasks: ["CREATE_CONTENT"] }, { id: "33", name: "Only reads", access_token: "t3", tasks: ["ANALYZE"] }];
+  const sent: string[] = [];
+  const graph = createServer((req, res) => {
+    const u = new URL(req.url ?? "/", "http://x");
+    let body = "";
+    req.setEncoding("latin1").on("data", (d: string) => (body += d)).on("end", () => {
+      const say = (o: object, code = 200): void => void res.writeHead(code, { "content-type": "application/json" }).end(JSON.stringify(o));
+      if (u.pathname.endsWith("/oauth/access_token")) return say({ access_token: u.searchParams.get("grant_type") ? "long" : "short" });
+      if (u.pathname.endsWith("/me/accounts")) return say({ data: pages });
+      if (u.pathname.endsWith("/photos")) {
+        if (answer === "refuse") return say({ error: { message: "No <b>permission</b>", code: 200 } }, 403);
+        sent.push(body);
+        return answer === "cut" ? void req.socket.destroy() : say({ id: "5", post_id: "11_5" });
+      }
+      say({ permalink_url: "https://www.facebook.com/11/posts/5" });
+    });
+  });
+  await new Promise<void>((r) => graph.listen(0, "127.0.0.1", r));
+  const local = x.base.replace("127.0.0.1", "localhost");
+  const localPost = (path: string, f: Record<string, string>): Promise<Response> => fetch(local + path, { method: "POST", redirect: "manual", body: new URLSearchParams({ token: x.token, ...f }), headers: { cookie: x.coWs } });
+  const signIn = async (): Promise<Response> => {
+    const go = await localPost("/connect/facebook/start", { app: "1234567890", secret: SECRET });
+    return fetch(`${local}/connect/facebook/back?code=c&state=${new URL(go.headers.get("location")!).searchParams.get("state")}`, { redirect: "manual", headers: { cookie: x.coWs } });
+  };
+  const postNow = (): Promise<Response> => x.post("/connect/facebook/post", { token: x.token, story: "wt-story", print: x.print });
+  try {
+    Object.assign(env, { PUBLISHER: "live", META_GRAPH_BASE_URL: `http://127.0.0.1:${(graph.address() as AddressInfo).port}/v23.0` });
+    useSecretStore({ get: async (k) => kept.get(k) ?? null, set: async (k, v) => void kept.set(k, v), remove: async (k) => void kept.delete(k) });
+    const empty = await x.main("/connect");
+    check("Your pages lists every platform, and how to make each page", ["Create your Page", "Create your account", "Create your company page", "Create your company profile"].every((t) => empty.includes(t)) && !empty.includes("App secret"));
+    const wrong = await x.post("/connect/facebook/address", { token: x.token, address: "https://facebook.com.evil.example/shop" });
+    const script = await x.post("/connect/facebook/address", { token: x.token, address: "javascript:alert(1)//facebook.com/x" });
+    const forged = await x.post("/connect/facebook/address", { address: "https://facebook.com/shop" });
+    check("only a real address on that platform is kept, from this page's own form", wrong.status === 400 && script.status === 400 && forged.status === 403 && !existsSync(pagesFile));
+    await x.post("/connect/facebook/address", { token: x.token, address: "facebook.com/wt-shop?ref=abc" });
+    check("an added page is linked from Ready to post", (await x.main("/ready")).includes('href="https://www.facebook.com/wt-shop"') || (await x.main("/ready")).includes('href="https://facebook.com/wt-shop"'));
+    check("connecting is offered only on this Mac", !(await x.main("/connect")).includes("App secret") && (await (await fetch(`${local}/connect`, { headers: { cookie: x.coWs } })).text()).includes(`${local}/connect/facebook/back`) && (await x.post("/connect/facebook/start", { token: x.token, app: "1234567890", secret: SECRET })).status === 409);
+
+    const go = new URL((await localPost("/connect/facebook/start", { app: "1234567890", secret: SECRET })).headers.get("location")!);
+    check("you sign in on Facebook's own page, and the secret is not in its address", go.origin === "https://www.facebook.com" && go.searchParams.get("redirect_uri") === `${local}/connect/facebook/back` && !go.href.includes(SECRET));
+    const stranger = await fetch(`${local}/connect/facebook/back?code=c&state=made-up`, { redirect: "manual", headers: { cookie: x.coWs } });
+    check("a sign-in that did not start here is refused", stranger.status === 502 && (await postNow()).status === 409 && sent.length === 0);
+    await signIn();
+    const pick = await (await fetch(`${local}/connect`, { headers: { cookie: x.coWs } })).text();
+    await x.post("/connect/facebook/choose", { token: x.token, page: "11" });
+    const on = await x.main("/connect");
+    check("with several Pages you choose one, and only from those you may post to", pick.includes("Page &lt;one&gt;") && pick.includes("Page two") && !pick.includes("Only reads") && on.includes("dm can post to Page &lt;one&gt;"));
+    check("the secret and the access are on no page and in no file", ![pick, on, readFileSync(pagesFile, "utf8")].some((t) => t.includes(SECRET) || t.includes("page-token")) && kept.size === 2);
+
+    env.PUBLISHER = "dryrun";
+    const off = await postNow();
+    check("PUBLISHER=dryrun turns posting off", off.status === 409 && (await off.text()).includes("Posting is switched off") && !(await x.main("/ready")).includes("/connect/facebook/post") && sent.length === 0);
+    env.PUBLISHER = "live";
+    check("a connected Page gets a button on each approved post", (await x.main("/ready")).includes("Post to Page &lt;one&gt; now"));
+    check("a post that changed is not sent", (await x.post("/connect/facebook/post", { token: x.token, story: "wt-story", print: "old" })).status === 409 && (await x.post("/connect/facebook/post", { story: "wt-story", print: x.print })).status === 403 && sent.length === 0);
+    answer = "refuse";
+    const no = await postNow();
+    check("Facebook's own reason is shown when it refuses", no.status === 502 && (await no.text()).includes("No &lt;b&gt;permission&lt;/b&gt;") && readFileSync(logFile, "utf8") === before);
+    answer = "cut";
+    const cut = await postNow();
+    check("a lost answer says to look at the Page before trying again", (await cut.text()).includes("Look at your Page first") && readFileSync(logFile, "utf8") === before);
+    answer = "ok";
+    sent.length = 0;
+    const both = await Promise.all([postNow(), postNow()]);
+    const again = await postNow();
+    check("pressing twice posts once, with the approved words and picture", both.map((r) => r.status).sort().join() === "302,409" && again.status === 409 && sent.length === 1 && sent[0]!.includes("Hello <i>you</i>") && sent[0]!.includes("PNG") && sent[0]!.includes("appsecret_proof"));
+    check("a post dm made is marked, with a link to it", (await x.main("/stories/wt-story/facebook")).includes('href="https://www.facebook.com/11/posts/5"') && (await x.main("/ready")).includes("Nothing is waiting to be posted."));
+    await x.post("/connect/facebook/off", { token: x.token });
+    check("Disconnect forgets the access and the secret", kept.size === 0 && !(await x.main("/connect")).includes("dm can post to"));
+    pages = [pages[2]!];
+    check("without a Page you may post to, it says to create one", (await (await signIn()).text()).includes("Create your Page first"));
+  } finally {
+    Object.assign(env, { PUBLISHER: saved.mode, META_GRAPH_BASE_URL: saved.graph });
+    useSecretStore(real);
+    writeFileSync(logFile, before);
+    rmSync(pagesFile, { force: true });
+    await new Promise<void>((r) => graph.close(() => r()));
+  }
+}
+
 async function run(): Promise<void> {
   await seed();
 
@@ -500,29 +593,28 @@ async function run(): Promise<void> {
     const home = await get("/", cookie);
     const homeBody = await home.text();
     check(
-      "authenticated / → Today leads with the waiting draft",
+      "authenticated / → the Desk leads with the waiting draft",
       home.status === 200 && homeBody.includes("Your next decision, 1 of 1 draft waiting")
     );
     check(
-      "Today counts failures but leaves the errors to Activity",
+      "The Desk counts failures but leaves the errors to Activity",
       homeBody.includes("2 failed jobs are in") && !homeBody.includes("LLM 429")
     );
     check(
-      "Today shows quotes behind the research, and the post itself as unverified",
+      "The Desk shows quotes behind the research, and the post itself as unverified",
       homeBody.includes("has 1 claim with a quote, from 1 site") && homeBody.includes("Everything else the post says.")
     );
 
     // 5b. Phase 1 product pass: Today keeps Latest; Activity (/jobs) holds
     // Factory schedule, cost + budget lines, and system health.
     check(
-      "Today lists the open dossier with its canonical /dossiers link",
-      homeBody.includes("After that") &&
-        homeBody.includes(`/dossiers/${DOSSIER_ID}`) &&
-        !homeBody.includes(`/library/${DOSSIER_ID}`),
+      "the Desk counts what waits after the decision, and lists none of it",
+      homeBody.includes("After that") && /<a href="\/library">\d+ research drafts?<\/a> with something open/.test(homeBody) &&
+        !homeBody.includes('class="row"'),
       "After that"
     );
     check(
-      "Today omits operator-only Factory/cost/sysline clutter",
+      "The Desk omits operator-only Factory/cost/sysline clutter",
       !homeBody.includes("Factory schedule") && !homeBody.includes("month to date")
     );
     const activityBody = await (await get("/jobs", cookie)).text();
@@ -559,8 +651,11 @@ async function run(): Promise<void> {
       `status ${libRedir.status} loc ${libRedir.headers.get("location")}`
     );
     check(
-      "needs-you includes the unreviewed Burmese dossier with its command",
-      homeBody.includes(`/reviewed ${DOSSIER_ID}`) && homeBody.includes("Waiting for your review"),
+      "the Archive gives the unreviewed Burmese dossier its command",
+      await (async () => {
+        const archive = await (await get("/library", cookie)).text();
+        return archive.includes(`/reviewed ${DOSSIER_ID}`) && archive.includes("Waiting for your review");
+      })(),
       "review item"
     );
 
@@ -634,7 +729,12 @@ async function run(): Promise<void> {
         !/>\s*Ready\s*</.test(libraryBody),
       `status ${library.status}`
     );
-    check("library nav is in the header", libraryBody.includes('href="/library"'));
+    const nav = (b: string): string => b.slice(b.indexOf('<nav aria-label="Main">'), b.indexOf("</nav>"));
+    check(
+      "the menu has three places: Desk, Work, Archive",
+      nav(libraryBody) === '<nav aria-label="Main"><a href="/">Desk</a><a href="/work">Work</a><a href="/library" class="on">Archive</a>',
+      nav(libraryBody)
+    );
 
     const present = await get(`/dossiers/${DOSSIER_ID}`, cookie);
     const presentBody = await present.text();
@@ -754,7 +854,7 @@ async function run(): Promise<void> {
     );
     const homeOther = await get("/", other);
     check(
-      "Today is scoped: no draft from the other workspace",
+      "The Desk is scoped: no draft from the other workspace",
       (await homeOther.text()).includes("Nothing is waiting for your decision.")
     );
     const libOther = await get("/library", other);
@@ -804,6 +904,8 @@ async function run(): Promise<void> {
       "old addresses redirect",
       oldShelf.headers.get("location") === "/books" && oldGuide.headers.get("location") === "/help"
     );
+    const oldPlanner = await Promise.all(["/planner", "/planner?book=abc123", "/planner?book=%3Cscript%3E"].map((x) => get(x, channelWs)));
+    check("the old Planner leads to Work, or to that book", oldPlanner.map((x) => x.headers.get("location")).join(" ") === "/work /books/abc123 /work");
     const coBooks = await get("/books", other);
     const coNav = await (await get("/", other)).text();
     check("Books is channel-only: 404 and no nav link elsewhere", coBooks.status === 404 && !coNav.includes('href="/books"'));
@@ -830,11 +932,11 @@ async function run(): Promise<void> {
         !/eligible|cleared for|>\s*Ready\s*</i.test(pdBook)
     );
     // The six rights checks only: the book text has its own section below them.
-    const rightsPart = pdBook.slice(pdBook.indexOf("<main"), pdBook.indexOf("<h2>If it clears</h2>"));
+    const rightsPart = pdBook.slice(pdBook.indexOf("<main"), pdBook.indexOf('id="stage-2"'));
     const main = pdBook.slice(pdBook.indexOf("<main"), pdBook.indexOf("</main>"));
     check(
       "book page lists six proofs: noted ones unverified, the rest missing",
-      (rightsPart.match(/<li><span class="proof proof-unverified"/g) ?? []).length === 4 &&
+      (rightsPart.match(/<li><span class="proof proof-unverified"/g) ?? []).length === 5 && // four notes and dm's own rule
         (rightsPart.match(/<li><span class="proof proof-missing"/g) ?? []).length === 2 &&
         !main.includes("proof-you")
     );
@@ -848,7 +950,7 @@ async function run(): Promise<void> {
       const b = await (await get(pdHref, channelWs)).text();
       return b.slice(b.indexOf("<main"), b.indexOf("</main>"));
     };
-    check("book page says how to record a check", main.includes(`data-copy="/check ${pdKey}"`));
+    check("book page says how to record a check", main.includes(`data-copy="/check ${pdKey} 2"`) && (main.match(/<details open class="stage"/g) ?? []).length === 1 && main.includes('<details open class="stage" id="stage-1">'));
     recordCheck("web-test", book, { item: "edition", result: "ok", note: "other workspace", ...by });
     check("another workspace's check does not count", !(await main2()).includes("proof-you"));
     recordCheck("audiobooks", book, { item: "edition", result: "ok", note: "1951 <b>copy</b>", sourceUrl: "https://example.org/scan", ...by });
@@ -890,8 +992,8 @@ async function run(): Promise<void> {
       scoutRow("wt-rep-1", [scouted("Repeat Me", 1, "public_domain", true)], 5000),
       scoutRow("wt-rep-2", [scouted("repeat  me", 1, "unknown", false)], 6000),
     ]);
-    const [repBooks, repLib, repScout, repToday] = await Promise.all(
-      ["/books", "/library", "/dossiers/wt-rep-1", "/"].map(async (p) => (await get(p, channelWs)).text())
+    const [repBooks, repLib, repScout, repToday, repWork] = await Promise.all(
+      ["/books", "/library", "/dossiers/wt-rep-1", "/", "/work"].map(async (p) => (await get(p, channelWs)).text())
     );
     for (const id of ["wt-rep-1", "wt-rep-2"]) await db.delete(dossiers).where(eq(dossiers.id, id));
     check(
@@ -900,18 +1002,405 @@ async function run(): Promise<void> {
         repBooks!.includes("Found by 2 scouts") &&
         repBooks!.includes("Scouts disagreed on its rights: unknown, public domain.")
     );
-    check("repeats collapse in the Library", repLib!.includes("Latest of 2 versions"));
+    check("repeats collapse in the Archive", repLib!.includes("Latest of 2 versions"));
     check(
-      "channel Today leads with the furthest book, scouted ones after it",
-      repToday!.includes("Can you narrate မြန်မာဝတ္ထု? Not proven yet.") && repToday!.includes("<h3>repeat  me</h3>")
+      "the channel Desk leads with the furthest book, the others are in Work",
+      repToday!.includes("Can you narrate မြန်မာဝတ္ထု? Not proven yet.") && !repToday!.includes("repeat  me") && /more books?<\/a> to decide on/.test(repToday!) && repWork!.includes(">repeat  me</a></h3>")
     );
 
-    // 8b-2. Planner: queue order, five stages, exact commands, and nothing claimed that dm cannot know.
+    // 8b-0. A company's client stories: answer, approve, say it is posted, write down who called.
+    {
+      const coWs = channelWs.replace("dm_ws=audiobooks", "dm_ws=co-define");
+      const dir = join(OUTPUT_ROOT, "co-define", "stories");
+      const story = (extra = ""): string =>
+        `title: Story <b>\nline: It works.\nwho: For shops.\nrank: 1\nquestions:\n  - { id: may, ask: May you show it?, permission: true }\n  - { id: long, ask: How long did it take? }\n${extra}`;
+      const postFile = join(dir, "wt-story", "posts", "facebook.md");
+      const put = (id: string, body: string, post = ""): void => {
+        mkdirSync(join(dir, id, "posts"), { recursive: true });
+        writeFileSync(join(dir, id, "story.yaml"), body);
+        if (post) writeFileSync(postFile, `---\npictures:\n  - alt: A picture\n---\n\n### Post\n\n${post}\n\nSecond line\n\n### Picture\n\nBig **words**\n`);
+      };
+      const log = join(OUTPUT_ROOT, "co-define", "edits.jsonl");
+      rmSync(log, { force: true });
+      rmSync(dir, { recursive: true, force: true });
+      const deskBefore = (await (await get("/", coWs)).text()).includes(">Desk</a>") && (await get("/stories", coWs)).status === 404;
+      put("wt-story", story(), "Hello <i>you</i>");
+      put("wt-bad", "title: Broken\n");
+      writeFileSync(join(dir, "home.yaml"), "goal: The goal\nheadline: The headline\n");
+      const main = async (path: string): Promise<string> => (await get(path, coWs)).text();
+      const post = (path: string, fields: Record<string, string>, c = coWs): Promise<Response> =>
+        fetch(`${base}${path}`, { method: "POST", redirect: "manual", body: new URLSearchParams(fields), headers: { cookie: c } });
+      const field = (page: string, name: string): string => page.match(new RegExp(`name="${name}" value="([^"]*)"`))?.[1] ?? "";
+      const lines = (file: string): number => (existsSync(join(dir, file)) ? readFileSync(join(dir, file), "utf8").trim().split("\n").filter(Boolean).length : 0);
+      try {
+        const home = await main("/");
+        check("with stories, a company opens on its goal and the step that waits", deskBefore && home.includes("The headline") && home.includes("Answer 2 short questions") && home.includes("Story &lt;b&gt;") && home.includes(">Enquiries</a>"));
+        check("a story that cannot be read is listed with the reason", home.includes("This story cannot be read. story.yaml:") && (await get("/stories/wt-bad", coWs)).status === 500);
+        check("the other workspace has no stories", (await get("/stories/wt-story", channelWs)).status === 404 && (await get("/enquiries", channelWs)).status === 404);
+
+        const first = await main("/stories/wt-story/facebook");
+        const token = field(await main("/stories/wt-story"), "token");
+        const print = field(first, "print");
+        const early = await post("/stories/wt-story/facebook", { token, print, action: "approve" });
+        check("nothing can be approved before you may show the project", early.status === 409 && !first.includes("Approve this") && first.includes("First say whether you may show this project"));
+        const forged = await post("/stories/wt-story/answers", { "q-may": "yes" });
+        const anon = await post("/stories/wt-story/answers", { token, "q-may": "yes" }, "");
+        const other = await post("/stories/wt-story/answers", { token, "q-may": "yes" }, channelWs);
+        const odd = await post("/stories/wt-story/answers", { token, "q-may": "maybe" });
+        const long = await post("/stories/wt-story/answers", { token, "q-long": "x".repeat(2001) });
+        check("answers need a session, this page's token, this workspace, and a fair size", forged.status === 403 && anon.status === 302 && other.status === 404 && odd.status === 400 && long.status === 413 && lines("log.jsonl") === 0);
+
+        await post("/stories/wt-story/answers", { token, "q-may": "no", "q-long": "Two <i>days</i>" });
+        const no = await main("/stories/wt-story");
+        const refused = await post("/stories/wt-story/facebook", { token, print, action: "approve" });
+        check("a no is kept, shown, and still blocks approval", no.includes("You said you may not show this yet") && no.includes("Two &lt;i&gt;days") && refused.status === 409);
+        await post("/stories/wt-story/answers", { token, "q-may": "yes", "q-long": "" });
+        const yes = await main("/stories/wt-story");
+        check("an empty box keeps the earlier answer, and new answers wait to be written in", yes.includes("Two &lt;i&gt;days") && yes.includes("Your answers are saved. Claude Code writes them into the posts next."));
+
+        const undrawn = await post("/stories/wt-story/facebook", { token, print, action: "approve" });
+        check("every page has the Dark switch, and its colour is set before the page is painted", ((h) => h.includes("data-dark") && h.indexOf("dm-dark") > 0 && h.indexOf("dm-dark") < h.indexOf("</head>"))(await main("/")));
+        const images = (): string[] => readdirSync(join(dir, "wt-story", "posts")).filter((f) => f.endsWith(".png"));
+        await post("/stories/wt-story/facebook", { token, print, action: "draw" });
+        const firstPicture = images()[0] ?? "";
+        const look = await main("/stories/wt-story/facebook");
+        check("a post has Edit but not the book pages' Reading mode", look.includes("data-edit-mode") && !look.includes("data-reading") && look.indexOf("/static/app.js") > look.indexOf("</head>"));
+        check("a post cannot be approved before its picture is drawn", undrawn.status === 409 && first.includes("Not drawn yet") && images().length === 1 && look.includes(`/posts/${firstPicture}`) && !look.includes("Not drawn yet"));
+
+        const soon = await post("/stories/wt-story/facebook", { token, print, action: "posted" });
+        await post("/stories/wt-story/facebook", { token, print, action: "approve" });
+        const approved = await main("/stories/wt-story/facebook");
+        const kit = await main("/ready");
+        await connectChecks({ dir, print, token, main, post, coWs, base });
+        const gone = await post("/stories/wt-story/facebook", { token, print, action: "posted", back: "ready" });
+        check(
+          "Ready to post holds an approved post with its picture and words, until you say it is posted",
+          kit.includes("Story &lt;b&gt;") && kit.includes('data-copy="Hello &lt;i&gt;you&lt;/i&gt;') && kit.includes('download="wt-story-facebook.png"') && gone.headers.get("location") === "/ready" && (await main("/ready")).includes("Nothing is waiting to be posted.")
+        );
+        check("a post is approved first, then marked as posted by you", soon.status === 409 && approved.includes("You approved this") && approved.includes("I posted it") && (await main("/stories")).includes("0 enquiries"));
+        check("Copy gives the words of the post, escaped", approved.includes('data-copy="Hello &lt;i&gt;you&lt;/i&gt;\n\nSecond line"') && !approved.includes("<i>you"));
+
+        put("wt-story", story(`used: "${new Date(Date.now() + 1000).toISOString()}"\n`), "Hello again");
+        const stale = await post("/stories/wt-story/facebook", { token, print, action: "approve" });
+        const changed = await main("/stories/wt-story/facebook");
+        check("a changed post must be read again", stale.status === 409 && changed.includes("This changed after your approval") && (await main("/stories/wt-story")).includes("This changed. Read it again"));
+        await post("/stories/wt-story/facebook", { token, print, action: "change", note: "Shorter <u>" });
+        check("a note on an older version is still kept", readFileSync(join(dir, "log.jsonl"), "utf8").includes("Shorter <u>"));
+
+        const edit = (body: object, c = coWs, at = "/stories/wt-story/facebook/edit"): Promise<Response> =>
+          fetch(`${base}${at}`, { method: "POST", redirect: "manual", body: JSON.stringify(body), headers: { cookie: c, "content-type": "application/json" } });
+        const line = { token, scene: 0, block: 0, before: "Hello again", after: "Hello, shop owner" };
+        const refusals = [
+          await edit({ ...line, token: "x" }),
+          await edit(line, ""),
+          await edit(line, channelWs),
+          await edit({ ...line, before: "Not there" }),
+          await edit({ ...line, block: -1, before: "Post", after: "Other" }),
+          await edit(line, coWs, "/stories/wt-story/myspace/edit"),
+          await edit({ ...line, scene: 1, before: "Big **words**", after: "" }),
+        ].map((r) => r.status);
+        check("a post line is changed only from this page, on the line you saw", refusals.join() === "403,302,403,409,409,404,409" && !existsSync(log) && readFileSync(postFile, "utf8").includes("Hello again"));
+        const saved = await edit(line);
+        const kept = images()[0];
+        const onPicture = await edit({ token, scene: 1, block: 0, before: "Big **words**", after: "Small **words**" });
+        const edits = readFileSync(log, "utf8");
+        check("your edit is saved in the post and kept to learn from", saved.status === 200 && readFileSync(postFile, "utf8").includes("Hello, shop owner\n\nSecond line") && edits.includes('"pack":"wt-story/facebook"') && kept === firstPicture);
+        check("new words on a picture draw it again, and the old one goes", onPicture.status === 200 && images().length === 1 && images()[0] !== firstPicture);
+        check("the page says how many edits wait to be learned", (await main("/stories/wt-story/facebook")).includes("2 edits of yours not learned yet"));
+        writeFileSync(join(OUTPUT_ROOT, "co-define", "voice-facebook.md"), `---\nlearned: "${new Date(Date.now() + 1000).toISOString()}"\n---\n\n- **Short.** Say <b>less</b>.\n`);
+        const taught = await main("/stories/wt-story/facebook");
+        check("what was learned is shown for its own platform", taught.includes("Say &lt;b&gt;less") && !taught.includes("not learned yet"));
+        writeFileSync(join(dir, "wt-story", "posts", "myspace.md"), "x");
+        check("a post for a platform nobody set up is reported", (await main("/stories")).includes("posts/myspace.md: platforms.yaml has no platform"));
+        rmSync(join(dir, "wt-story", "posts", "myspace.md"));
+
+        // The plan: more ideas about one project, a day, and setting aside.
+        const idea = (extra = ""): string => `title: Idea <i>\nline: One thing.\nwho: For shops.\nof: wt-story\nfor: [facebook]\nday: "2099-01-05"\nwhy: Because.\n${extra}`;
+        put("wt-idea", idea());
+        const ideaPost = join(dir, "wt-idea", "posts", "facebook.md");
+        writeFileSync(ideaPost, "---\npictures:\n  - alt: A picture\n---\n\n### Post\n\nIdea words\n\n### Picture\n\nBig\n");
+        const plan = await main("/plan");
+        check("the plan lists each idea with its day and its posts, escaped", plan.includes("Idea &lt;i&gt;") && plan.includes("5 January, suggested") && plan.includes('href="/stories/wt-idea/facebook"') && plan.includes("wt-bad cannot be read"));
+        check("an idea is in the plan, not among the projects", !(await main("/stories")).includes("Idea &lt;i&gt;") && (await main("/")).includes("5 January, suggested") && (await get("/plan", channelWs)).status === 404);
+        await post("/stories/wt-idea/facebook", { token, print: "", action: "draw" });
+        const ideaPrint = field(await main("/stories/wt-idea/facebook"), "print");
+        await post("/stories/wt-story/answers", { token, "q-may": "no" });
+        const guarded = await post("/stories/wt-idea/facebook", { token, print: ideaPrint, action: "approve" });
+        await post("/stories/wt-story/answers", { token, "q-may": "yes" });
+        const allowed = await post("/stories/wt-idea/facebook", { token, print: ideaPrint, action: "approve" });
+        check("the project's permission guards every idea about it", guarded.status === 409 && [302, 303].includes(allowed.status));
+        const before = lines("log.jsonl");
+        const wrongDays = [
+          await post("/plan/wt-idea", { token, action: "day", day: "2099-02-31" }),
+          await post("/plan/wt-idea", { token, action: "day", day: "2020-01-01" }),
+          await post("/plan/wt-idea", { token, action: "publish" }),
+          await post("/plan/nope", { token, action: "aside" }),
+          await post("/plan/wt-idea", { action: "aside" }),
+          await post("/plan/wt-idea", { token, action: "aside" }, channelWs),
+        ].map((r) => r.status);
+        check("the plan refuses a wrong day, an unknown button and another page's form", wrongDays.join() === "400,400,400,404,403,404" && lines("log.jsonl") === before);
+        await post("/plan/wt-idea", { token, action: "day", day: "2099-03-04" });
+        const moved = await main("/plan");
+        await post("/plan/wt-idea", { token, action: "aside" });
+        const aside = await main("/plan");
+        await post("/plan/wt-idea", { token, action: "back" });
+        check("you choose the day, set an idea aside and bring it back", moved.includes("4 March</p>") && aside.includes("Put it back in the plan") && !(await main("/plan")).includes("Put it back in the plan"));
+        put("wt-idea", idea().replace("of: wt-story", "of: gone"));
+        check("an idea without its project is reported, never shown unguarded", (await main("/plan")).includes("there is no readable project &quot;gone&quot;") && (await get("/stories/wt-idea", coWs)).status === 500);
+        rmSync(join(dir, "wt-idea"), { recursive: true, force: true });
+
+        const unsaid = await post("/enquiries", { token, who: "Shop", wants: "A site" });
+        const wrongStory = await post("/enquiries", { token, who: "Shop", wants: "A site", story: "nope" });
+        await post("/enquiries", { token, who: "Shop <b>", wants: "A site", story: "wt-story" });
+        const list = await main("/enquiries");
+        const eid = list.match(/action="\/enquiries\/([a-f0-9]+)"/)?.[1] ?? "";
+        check("an enquiry says which story brought it, escaped", unsaid.status === 400 && wrongStory.status === 400 && list.includes("Shop &lt;b&gt;") && (await main("/stories")).includes("1 enquiry"));
+        check("answers and enquiries are never handed out as files", (await get("/assets/co-define/stories/enquiries.jsonl", coWs)).status === 404 && (await get("/assets/co-define/stories/log.jsonl", coWs)).status === 404);
+        await post(`/enquiries/${eid}`, { token, state: "won" });
+        const won = (await main("/enquiries")).includes("st-approved\">Won");
+        await post(`/enquiries/${eid}`, { token, state: "remove" });
+        check("an enquiry can move on, and be removed for good", won && lines("enquiries.jsonl") === 0 && (await post(`/enquiries/${eid}`, { token, state: "won" })).status === 404);
+        const team = await main("/team");
+        const started = await post("/team", { token, action: "start" });
+        const strays = [await post("/team", { action: "start" }), await post("/team", { token, action: "start" }, channelWs), await post("/team", { token, action: "publish" })].map((r) => r.status);
+        check("Team says who does what, and starts nothing without a model or this page's form", team.includes("<h1>Team</h1>") && team.includes("Learner") && team.includes("is not running here") && !team.includes('value="start"') && started.status === 409 && strays.join() === "403,403,400" && !existsSync(join(OUTPUT_ROOT, "team.lock")));
+        const read = await main("/stories/wt-story/facebook");
+        check("the decision stands beside the post, and the menu has five places", read.indexOf('class="beside"') < read.indexOf('id="decide"') && read.includes('<a href="/team">Team</a></nav>') && read.includes('href="/library">Archive</a>'));
+        check("Help shows the stories journey", (await main("/help")).includes("From a project to a client"));
+
+        writeFileSync(join(dir, "log.jsonl"), "not json\n");
+        const broken = await get("/", coWs);
+        check("a damaged answer is reported, not skipped", broken.status === 500 && (await broken.text()).includes("log.jsonl cannot be read"));
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+        rmSync(log, { force: true });
+        rmSync(join(OUTPUT_ROOT, "co-define", "voice-facebook.md"), { force: true });
+      }
+    }
+
+    // 8b-1. The channel's book workspace: choose, approve, ask for a change. The only buttons that save anything.
+    {
+      const showsDir = join(OUTPUT_ROOT, "audiobooks", "shows");
+      const packFile = join(OUTPUT_ROOT, "audiobooks", "packs", "900-wt-show.md");
+      const log = join(showsDir, "decisions.jsonl");
+      const yaml = (title: string, extra = ""): string =>
+        `title: ${title}\nauthor: A. Writer\nlength: One hour\npitch: A pitch.\nwhy: { verdict: Do it., reasons: [{ title: Short, text: It is short. }] }\n${extra}`;
+      const plan = (stops: string): string => `plan: { parts: [{ title: One, chapters: [1], minutes: 9, opens: A door., stops: ${stops} }] }\n`;
+      const put = (id: string, body: string): void => {
+        mkdirSync(join(showsDir, id), { recursive: true });
+        writeFileSync(join(showsDir, id, "show.yaml"), body);
+      };
+      rmSync(showsDir, { recursive: true, force: true });
+      put("wt-one", yaml("Book One <b>", `rank: 1\n${plan("A key.")}`));
+      put("wt-two", yaml("Book Two", "rank: 2\n"));
+      put("wt-bad", "title: Broken\n");
+      const main = async (path: string): Promise<string> => (await get(path, channelWs)).text();
+      const post = (path: string, fields: Record<string, string>, c = channelWs): Promise<Response> =>
+        fetch(`${base}${path}`, { method: "POST", redirect: "manual", body: new URLSearchParams(fields), headers: { cookie: c } });
+      const field = (page: string, name: string): string => page.match(new RegExp(`name="${name}" value="([^"]*)"`))?.[1] ?? "";
+      const saved = (): string[] => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []);
+      try {
+        const choose = await main("/");
+        const token = field(choose, "token");
+        check("with books from the team, the channel opens on the choice, best first", choose.includes("<h1>Choose a book</h1>") && choose.indexOf("Book One") < choose.indexOf("Book Two") && choose.includes("Book One &lt;b&gt;"));
+        check("a book that cannot be read is listed with the reason", choose.includes("This book cannot be read. show.yaml:") && (await get("/shows/wt-bad", channelWs)).status === 500);
+        check("the other workspace has none of this", !(await (await get("/", cookie)).text()).includes("Book One") && (await get("/shows/wt-one", cookie)).status === 404);
+
+        const jobsBefore = (await db.select().from(jobs)).length;
+        const anon = await post("/shows/wt-one/decide", { token, action: "choose" }, "");
+        const forged = await post("/shows/wt-one/decide", { action: "choose" });
+        const otherWs = await post("/shows/wt-one/decide", { token: field(choose, "token"), action: "choose" }, cookie);
+        check("no session, no token or another workspace: refused, nothing saved", anon.status === 302 && forged.status === 403 && otherWs.status === 403 && saved().length === 0, `${anon.status} ${forged.status} ${otherWs.status}`);
+
+        const chose = await post("/shows/wt-one/decide", { token, action: "choose" });
+        const home = await main("/");
+        check("choosing a book makes it the home page, with one next step", chose.status === 302 && home.includes("Read the plan, then approve it") && home.includes(">This book</a>") && saved().length === 1);
+
+        const planPage = await main("/shows/wt-one/plan");
+        const print = field(planPage, "print");
+        const empty = await post("/shows/wt-one/decide", { token, section: "plan", print, action: "change", note: "  " });
+        const long = await post("/shows/wt-one/decide", { token, section: "plan", print, action: "change", note: "x".repeat(2001) });
+        const huge = await post("/shows/wt-one/decide", { token, section: "plan", print, action: "change", note: "x".repeat(70_000) });
+        const wrong = await post("/shows/wt-one/decide", { token, section: "launch", print, action: "approve" });
+        const read = await post("/shows/wt-one/decide", { token, section: "why", print, action: "approve" });
+        check("an empty, long or misplaced decision is refused, nothing saved", [empty, long, huge, wrong, read].map((r) => r.status).join() === "400,413,413,400,400" && saved().length === 1, [empty, long, huge, wrong, read].map((r) => r.status).join());
+
+        await post("/shows/wt-one/decide", { token, section: "plan", print, action: "change", note: "Shorter <i>please</i>\nနည်းနည်း တိုပါ" });
+        const asked = await main("/shows/wt-one/plan");
+        check("a note is saved, shown escaped, and says who does it next", asked.includes("You asked for a change") && asked.includes("Shorter &lt;i&gt;please") && asked.includes("နည်းနည်း တိုပါ") && asked.includes('<a href="/team">team</a> does it next'));
+
+        await post("/shows/wt-one/decide", { token, section: "plan", print, action: "change", note: "And a second note" });
+        const twice = await main("/shows/wt-one/plan");
+        check("a second note does not hide the first", twice.includes("Shorter &lt;i&gt;please") && twice.includes("And a second note"));
+
+        put("wt-one", yaml("Book One", plan("A letter, unquoted.")));
+        const strays = await get("/shows/wt-one", channelWs);
+        check("a stray comma in show.yaml is reported, not dropped", strays.status === 500 && /unquoted/.test(await strays.text()));
+        put("wt-one", yaml("Book One", plan("A letter.")));
+        const revised = await main("/shows/wt-one/plan");
+        const stale = await post("/shows/wt-one/decide", { token, section: "plan", print, action: "approve" });
+        check("a changed plan is your turn again, and the old text cannot be approved", revised.includes("This changed after your note") && stale.status === 409 && saved().length === 3);
+        await post("/shows/wt-one/decide", { token, section: "plan", print: field(revised, "print"), action: "approve" });
+        check("an approved plan makes part 1 the next step", (await main("/")).includes("Part 1 is next") && (await main("/shows/wt-one/plan")).includes("You approved the plan"));
+
+        mkdirSync(dirname(packFile), { recursive: true });
+        writeFileSync(packFile, "---\ntitle: Script one\nline: books\nshow: wt-one\npart: 1\n---\n### Start\n\nHello.\n");
+        const script = await main("/work/pack/900-wt-show");
+        check(
+          "a script has a reading mode, set before the page is painted; other pages do not",
+          script.includes('role="switch"') && script.indexOf("/static/app.js") < script.indexOf("</head>") && script.split("/static/app.js").length === 2 && !(await main("/")).includes('class="read-bar"')
+        );
+        check("a finished script is the next step, with its own buttons", (await main("/")).includes("Part 1 is written") && script.includes("Approve this script"));
+        await post("/shows/wt-one/decide", { token, section: "script-1", print: field(script, "print"), action: "approve" });
+
+        const rootDir = dirname(showsDir), editLog = join(rootDir, "edits.jsonl"), voiceFile = join(rootDir, "voice.md");
+        const whole = "---\ntitle: Script one\nline: books\nshow: wt-one\npart: 1\n---\n### Start\n\nHello.\n\n*pause*\n\nSame.\n\nSame.\n\n### End\n\nBye.\n\n---\n\n## Sources\n\nKept.\n";
+        rmSync(editLog, { force: true });
+        rmSync(voiceFile, { force: true });
+        try {
+          writeFileSync(packFile, whole);
+          const edit = (scene: number, block: number, before: string, after: string, c = channelWs, t = token): Promise<Response> =>
+            fetch(`${base}/work/pack/900-wt-show/edit`, { method: "POST", redirect: "manual", body: JSON.stringify({ token: t, scene, block, before, after }), headers: { cookie: c, "content-type": "application/json" } });
+          const now = (): string => readFileSync(packFile, "utf8");
+          const refused = [
+            await edit(0, 0, "Hello.", "X", ""), await edit(0, 0, "Hello.", "X", channelWs, "bad"), await edit(0, 0, "Hello.", "X", cookie),
+            await edit(0, 0, "Old words.", "X"), await edit(0, 0, "Hello.", "a\n---\nb"), await edit(0, 0, "Hello.", "### New"), await edit(0, -1, "Start", ""), await edit(1, 0, "Bye.", ""), await edit(9, 0, "Bye.", "X"),
+            await edit(0, 0, "Hello.", "x".repeat(70_000)),
+          ].map((r) => r.status);
+          check("an edit without a session or token, of old words, or that would break the script is refused", refused.join() === "302,403,403,409,409,409,409,409,409,413" && now() === whole && !existsSync(editLog), refused.join());
+
+          const page = await main("/work/pack/900-wt-show");
+          check("only a book's own script can be edited", page.includes("data-edit-mode") && page.includes('data-src="*pause*"') && !(await main("/shows/wt-one/plan")).includes("data-edit-mode"));
+          await edit(0, 3, "Same.", "Second <b>only</b>.\n\nနောက်တစ်ကြောင်း");
+          await edit(1, -1, "End", "The end");
+          const after = await main("/work/pack/900-wt-show");
+          check(
+            "an edit changes that line and nothing else, is shown escaped, and makes the script your turn again",
+            now() === whole.replace("Same.\n\n### End", "Second <b>only</b>.\n\nနောက်တစ်ကြောင်း\n\n### The end") && after.includes("Second &lt;b&gt;only") && after.includes("Approve this script"),
+            now()
+          );
+          await edit(0, 0, "Hello.", "");
+          await edit(0, 0, "", "Hello.");
+          await edit(0, 3, "Second <b>only</b>.", "Second.");
+          const net = newEdits("audiobooks");
+          check("the record keeps every edit, and what is learned leaves out what was undone or changed again", readEdits("audiobooks").length === 5 && net.length === 2 && net[0]!.before === "Same." && net[0]!.after === "Second.\n\nနောက်တစ်ကြောင်း", JSON.stringify(net));
+          check("the Team page has a job to learn from new edits", (await main("/team")).includes("Learn from your script edits"));
+          writeFileSync(voiceFile, `---\nlearned: "${readEdits("audiobooks").at(-1)!.at}"\n---\n\n### Always\n\n- **Short lines.** One <i>idea</i> each.\n`);
+          const learned = await main("/team");
+          check("what was learned is shown, and nothing waits", learned.includes("<strong>Short lines.</strong> One &lt;i&gt;idea") && !learned.includes("Learn from your script edits") && newEdits("audiobooks").length === 0);
+        } finally {
+          rmSync(editLog, { force: true });
+          rmSync(voiceFile, { force: true });
+        }
+        // Ready to post: a part needs your approval, the rights, a recording and its video. Only then the kit appears.
+        {
+          const launch = (rights: string): string => `rank: 1\ncover: cover.png\n${plan("A key.")}launch: { order: [Weekly], titles: [One], descriptionMy: About <it>, askMy: Why?, rights: [${rights}] }\n`;
+          put("wt-one", yaml("Book One", launch("Check the term")));
+          cpSync("tenants/co-define/logo.png", join(showsDir, "wt-one", "cover.png"));
+          writeFileSync(packFile, "---\ntitle: Script one\nline: books\nshow: wt-one\npart: 1\n---\n### Start\n\nA.\n\n### Middle\n\nB.\n\n### End\n\nC.\n");
+          const ok = async (section: string, page: string): Promise<number> => {
+            const prints = [...(await main(page)).matchAll(/name="section" value="([^"]*)"><input type="hidden" name="print" value="([^"]*)"/g)];
+            return (await post("/shows/wt-one/decide", { token, section, print: prints.find((m) => m[1] === section)?.[2] ?? "", action: "approve" })).status;
+          };
+          const send = (body: Buffer, type: string, t = token): Promise<Response> =>
+            fetch(`${base}/ready/wt-one/1/recording`, { method: "POST", redirect: "manual", body: new Uint8Array(body), headers: { cookie: channelWs, "x-form-token": t, "x-file-type": type } });
+          const start = await main("/ready");
+          await ok("plan", "/shows/wt-one/plan");
+          await ok("script-1", "/work/pack/900-wt-show");
+          await ok("launch", "/shows/wt-one/launch");
+          const unchecked = await main("/ready");
+          await ok("rights", "/shows/wt-one/launch");
+          check("each part shows the one thing it needs next", start.includes("Read the script") && unchecked.includes("See what to check") && (await main("/ready")).includes('data-upload="/ready/wt-one/1/recording"') && (await main("/")).includes("Record part 1"));
+
+          const wav = Buffer.alloc(44 + 40 * 8000, 128); // 40 silent seconds
+          wav.write("RIFF", 0); wav.writeUInt32LE(wav.length - 8, 4); wav.write("WAVEfmt ", 8); wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+          wav.writeUInt32LE(8000, 24); wav.writeUInt32LE(8000, 28); wav.writeUInt16LE(1, 32); wav.writeUInt16LE(8, 34); wav.write("data", 36); wav.writeUInt32LE(40 * 8000, 40);
+          const audio = join(showsDir, "wt-one", "audio");
+          const bad = [await send(wav, ".wav", "forged"), await send(wav, ".exe"), await send(Buffer.alloc(0), ".wav"), await send(wav, "/../../x.wav")].map((r) => r.status);
+          const kept = existsSync(audio) ? readdirSync(audio).filter((f) => !/^part-1\.wav$/.test(f)) : [];
+          check("a recording needs the page's own form, a sound file and some sound", bad.slice(0, 3).join() === "403,400,400" && kept.length === 0, `${bad.join()} ${kept.join()}`);
+          rmSync(audio, { recursive: true, force: true });
+          await send(Buffer.from("not sound"), ".wav");
+          const broke = await post("/ready/wt-one/1", { token, action: "video" });
+          check("a video that cannot be made says why, and leaves nothing behind", broke.status === 500 && (await broke.text()).includes("Your recording is safe.") && readdirSync(audio).join() === "part-1.wav");
+          await send(wav, ".wav");
+          check("a new recording never deletes the old one", readdirSync(audio).filter((f) => f.startsWith("old-")).length === 1);
+
+          const early = await post("/ready/wt-one/1", { token, action: "posted" });
+          const { videoOf, readTimes } = await import("../src/show/recording.js");
+          if (process.platform === "darwin") {
+            await Promise.all([post("/ready/wt-one/1", { token, action: "video" }), post("/ready/wt-one/1", { token, action: "video" })]);
+            const { listShows } = await import("../src/show/store.js");
+            const entry = listShows("audiobooks").find((x) => x.id === "wt-one")!;
+            const made = "show" in entry ? videoOf("audiobooks", entry.show, 1) : null;
+            const film = await get(`/assets/audiobooks/shows/wt-one/audio/${made?.file}`, channelWs);
+            check("the video is as long as the recording, and is made once", made?.seconds === 40 && film.headers.get("content-type") === "video/mp4" && readdirSync(audio).filter((f) => f.endsWith(".mp4")).length === 1);
+            const times = (t: string[]): Promise<Response> => fetch(`${base}/ready/wt-one/1`, { method: "POST", redirect: "manual", headers: { cookie: channelWs }, body: new URLSearchParams([["token", token], ["action", "times"], ...t.map((x) => ["t", x])]) });
+            const wrong = await times(["0:00", "0:05", "0:20"]);
+            await times(["0:00", "0:12", "0:25"]);
+            const kit = await main("/ready");
+            check("the kit has the title, the words with chapters, the video and the thumbnail", early.status === 409 && wrong.status === 400 && kit.includes('data-copy="Script one"') && kit.includes("About &lt;it&gt;\n\n0:00 Start\n0:12 Middle\n0:25 End\n\nWhy?\n\nBook One, A. Writer") && kit.includes("does not take &lt; or &gt;") && kit.includes('download="wt-one-part-1.mp4"') && kit.includes('download="wt-one-part-1.png"'));
+            put("wt-one", yaml("Book One", launch("Check the term, And the translator")));
+            await ok("launch", "/shows/wt-one/launch");
+            check("a changed rights list has to be checked again", (await main("/ready")).includes("See what to check") && (await post("/ready/wt-one/1", { token, action: "posted" })).status === 409);
+            await ok("rights", "/shows/wt-one/launch");
+            await post("/ready/wt-one/1", { token, action: "posted" });
+            check("a posted part leaves the list", (await main("/ready")).includes("Everything written so far is posted.") && (await main("/")).includes("Every part is on the channel"));
+          }
+          const refused = [["0:00", "1:00"], ["0:01", "1:00", "2:00"], ["0:00", "2:00", "1:00"], ["0:00", "1:00", "9:55"], ["0:00", "x", "2:00"]].filter((t) => { try { readTimes(t, 600); return false; } catch { return true; } });
+          check("chapter times YouTube would ignore are refused", refused.length === 5 && readTimes(["0:00", "1:05", "1:00:00"], 4000).join() === "0,65,3600");
+        }
+        put("wt-one", yaml("Book One", plan("Something else.")));
+        check("editing an approved plan withdraws the approval", (await main("/")).includes("The plan changed. Read it again.") && (await main("/shows/wt-one/plan")).includes("This changed after your approval"));
+        check("deciding starts no job", (await db.select().from(jobs)).length === jobsBefore);
+
+        writeFileSync(packFile, "---\ntitle: Test script\nline: books\nshow: wt-two\npart: 1\n---\n### Start\n\nHello.\n");
+        const early = await main("/shows/wt-two/script");
+        check("a test script is listed before its book has a plan", early.includes(">Test script</a>") && early.includes("as a test"));
+
+        put("wt-two", yaml("Book Two", `rank: 2\nhold: Settle the rights.\n${plan("A key.").replace("minutes: 9, ", "")}`));
+        const heldPlan = await main("/shows/wt-two/plan");
+        const jumped = await post("/shows/wt-two/decide", { token, section: "plan", print: field(heldPlan, "print"), action: "approve" });
+        check("a book on hold says why, and cannot be approved", heldPlan.includes("Settle the rights.") && !heldPlan.includes("Approve the plan") && heldPlan.includes("not measured yet") && jumped.status === 409 && (await main("/shows")).includes("Settle the rights."));
+
+        const withBook = (second: string): string =>
+          yaml("Book Two", `rank: 2\nbook: { short: In short., chapters: [{ title: First, heading: ONE, text: a }, { title: Second, heading: ${second}, text: b }] }\n`);
+        put("wt-two", withBook("TWO"));
+        check("without a file, the tab says the original is missing", (await main("/shows/wt-two/book")).includes("The original book is not on file here"));
+        writeFileSync(join(showsDir, "wt-two", "original.txt"), "Contents\n\nONE\n\nTWO\n\nONE\n\nIt _began_ <b>here</b>.\n\nTWO\n\nIt ended.\n\n*** END OF THE BOOK ***\nLicence words\n");
+        const [bookTab, ch1, ch2, ch3] = [await main("/shows/wt-two/book"), await main("/shows/wt-two/read/1"), await main("/shows/wt-two/read/2"), await get("/shows/wt-two/read/3", channelWs)];
+        check(
+          "the whole original book can be read, chapter by chapter, without the contents page or licence",
+          bookTab.includes("2 chapters, 5 words") && ch1.includes("It <em>began</em> &lt;b&gt;here&lt;/b&gt;.") && !ch1.includes("It ended") && ch2.includes("It ended.") && !ch2.includes("Licence") && ch3.status === 404
+        );
+        const matched = (to: string): string => `---\ntitle: Test script\nline: books\nshow: wt-two\npart: 1\noriginal:\n  - [{ chapter: 1, from: it began, to: "${to}" }]\n  - []\n---\n### Start\n\nHello.\n\n### Next\n\nMore.\n`;
+        writeFileSync(packFile, matched("here"));
+        const beside = await main("/work/pack/900-wt-show");
+        writeFileSync(packFile, matched("not there"));
+        const lost = await get("/work/pack/900-wt-show", channelWs);
+        check(
+          "each scene carries its passage of the original, and a passage that is not found is reported beside a readable script",
+          beside.includes("<p>It <em>began</em> &lt;b&gt;here") && beside.includes("Nothing in the book stands behind this scene") && lost.status === 200 && (await lost.text()).includes("is not in chapter 1 after the first words")
+        );
+        put("wt-two", withBook("THREE"));
+        const gap = await get("/shows/wt-two/book", channelWs);
+        check("a chapter missing from the original is reported", gap.status === 500 && (await gap.text()).includes("is not in original.txt"));
+
+        writeFileSync(log, `${readFileSync(log, "utf8")}not json\n`);
+        const broken = await get("/", channelWs);
+        check("a damaged decision is reported, not skipped", broken.status === 500 && (await broken.text()).includes("decisions.jsonl cannot be read"));
+      } finally {
+        rmSync(showsDir, { recursive: true, force: true });
+        rmSync(packFile, { force: true });
+      }
+    }
+
+    // 8b-2. Work and one book: queue order, five stages, exact commands, and nothing claimed that dm cannot know.
     const planner = async (c: string, q = ""): Promise<string> => {
-      const b = await (await get(`/planner${q}`, c)).text();
+      const b = await (await get(q ? `/books/${q.replace("?book=", "")}` : "/work", c)).text();
       return b.slice(b.indexOf("<main"), b.indexOf("</main>"));
     };
-    check("/planner without a session → login", (await get("/planner")).status === 302);
+    check("/work without a session → login", (await get("/work")).headers.get("location") === "/" && (await get("/work/pack/x")).headers.get("location") === "/");
     const { bookKey } = await import("../src/checks/checks.js");
     const plKey = bookKey("Plan Me", "Test Author");
     const evil = "<img src=x onerror=alert(1)>";
@@ -938,49 +1427,49 @@ async function run(): Promise<void> {
     };
     const pl = await planner(channelWs);
     check(
-      "Planner queue: furthest stage first, then the newest scout's order",
+      "Work queue: furthest stage first, then the newest scout's order",
       order(pl, ["မြန်မာဝတ္ထု", "Old Burmese Classic", "Plan Me", "Fresh Find", "Older Find"])
     );
     check(
-      "Planner marks one active item and says why it is blocked",
+      "Work marks one active item and says why it is blocked",
       (pl.match(/>Active(, blocked)?</g) ?? []).length === 1 && pl.includes(">Active, blocked<") &&
         pl.includes("6 rights checks not passed by you. dm’s own rule says commentary only: rights unverified or verification stale.")
     );
     const rowsOf = pl.split('<div class="row">').slice(1, 6);
     check(
-      "Planner rows say commentary only for every book but the one dm's rule allows",
+      "Work rows say commentary only for every book but the one dm's rule allows",
       rowsOf.length === 5 && rowsOf.every((r) => r.includes("Commentary only, by dm’s own rule.") !== r.includes(">Old Burmese Classic<"))
     );
-    const plNav = await (await get("/planner", channelWs)).text();
     check(
-      "Planner is in both workspaces' nav, active on its own page",
-      plNav.includes('<a href="/planner" class="on">Planner</a>') && coNav.includes('<a href="/planner">Planner</a>')
+      "Work follows work.yaml: each line's name, promise and rules, a paused one says so",
+      order(pl, ["Plan Me"]) && pl.indexOf('id="books"') > 0 && pl.indexOf('id="curiosity"') > pl.indexOf('id="books"') &&
+        pl.includes("No clear rights, no book.") && /Curiosity <span class="chip chip-idle">Paused/.test(pl) && !/Whole books <span/.test(pl)
     );
     const picked = await planner(channelWs, `?book=${plKey}`);
     check(
-      "Planner shows the five stages in order",
+      "Book page shows the five stages in order",
       ["1. Rights and edition", "2. Source and translation", "3. Episodes and narration", "4. Cover", "5. Publish and export"]
         .map((n) => picked.indexOf(`<span>${n}</span>`)).every((x, i, a) => x > 0 && (i === 0 || x > a[i - 1]!))
     );
     check(
-      "Planner gives an exact /check command per item, edition first",
+      "Book page gives an exact /check command per item, edition first",
       [1, 2, 3, 4, 5, 6].every((n) => picked.includes(`data-copy="/check ${plKey} ${n}"`)) && picked.includes("Do item 2, the exact edition, first.")
     );
     check(
-      "Planner: a drafted plan is reused, an old scout's rank is never offered to /shortlist",
+      "Book page: a drafted plan is reused, an old scout's rank is never offered to /shortlist",
       picked.includes('data-copy="/shortlist 1"') && pl.includes('data-copy="/shortlist 2"') &&
         picked.includes('<strong>Next in Telegram:</strong> <code class="cmd">/shortlist 1</code>') &&
         (await planner(channelWs, `?book=${bookKey("Older Find", "Test Author")}`)).includes('<strong>Next in Telegram:</strong> <code class="cmd">/episode wt-ch-scout-01 #1</code>')
     );
     check(
-      "Planner warns about an uncleared Full reading badge and names what is missing",
+      "Book page warns about an uncleared Full reading badge and names what is missing",
       picked.includes("Badge not cleared") && picked.includes("Do not publish this cover. 0 of 6") && picked.includes("No recording is on file.") &&
         picked.includes("The plan holds only an opening.") && picked.includes("dm’s own rule now says commentary only.") &&
         !picked.includes("proof-you")
     );
-    check("Planner escapes drafts", picked.includes("&lt;img src=x") && !picked.includes("<img src=x"));
+    check("Book page escapes drafts", picked.includes("&lt;img src=x") && !picked.includes("<img src=x"));
     check(
-      "Planner flags what dm cannot do in stages 2 to 5",
+      "Book page flags what dm cannot do in stages 2 to 5",
       (picked.match(/dm can’t do this yet:/g) ?? []).length === 4 && (await (await get("/help", channelWs)).text()).includes("Needs a rebuild")
     );
 
@@ -1006,7 +1495,7 @@ async function run(): Promise<void> {
         "a half-finished summary shows its quotes, what was dropped and what is missing, escaped",
         half.includes("He &lt;u&gt;walks&lt;/u&gt;") && half.includes("2 points dropped") && half.includes("Missing, not summarized yet") && half.includes("Missing, not made yet") && !/<u>|<b>x|<i>H/.test(half)
       );
-      check("Planner shows how far the summary is", (await planner(channelWs, `?book=${plKey}`)).includes("1 of 2 chapters summarized"));
+      check("Book page shows how far the summary is", (await planner(channelWs, `?book=${plKey}`)).includes("1 of 2 chapters summarized"));
       saveNotes(id, 2, { points: [], dropped: 1 }, "m");
       saveNotes(id, 0, { overview: [{ point: "He <u>stays</u> quiet", chapter: 1, quote: "said nothing at all" }], concepts: [{ kind: "theme", name: "Silence", explanation: "He is quiet.", evidence: [{ chapter: 1, quote: "said nothing at all" }] }], dropped: 0 }, "m");
       const full = (await inside()).body;
@@ -1068,7 +1557,7 @@ async function run(): Promise<void> {
       writeList(`script:\n  - id: names\n    check: "Names <b>right</b>"\n    how: Compare them\ncover:\n  - id: spacing\n    check: Nothing touches\n`);
       const own = await planner(channelWs, `?book=${plKey}`);
       check(
-        "Planner lists your own script and cover checks, escaped, with commands and the file to edit",
+        "Book page lists your own script and cover checks, escaped, with commands and the file to edit",
         own.includes("7. Names &lt;b&gt;right&lt;/b&gt;") && own.includes(`data-copy="/check ${plKey} 7"`) && own.includes(`data-copy="/check ${plKey} 8"`) &&
           own.includes("tenants/audiobooks/review-checks.yaml") && own.includes("0 of 1 checked by you") && !own.includes("<b>right")
       );
@@ -1077,17 +1566,17 @@ async function run(): Promise<void> {
       recordCheck("audiobooks", target, { item: "cover:wt-pl-plan:spacing", result: "problem", note: "lines touch", ...by });
       const reviewed = await planner(channelWs, `?book=${plKey}`);
       check(
-        "Planner: a reviewed script is verified by you; a cover problem never counts as a rights problem",
+        "Book page: a reviewed script is verified by you; a cover problem never counts as a rights problem",
         reviewed.includes("1 item checked by you") && reviewed.includes("compared all") && reviewed.includes("lines touch") &&
           reviewed.includes("0 of 6 checked by you") && !reviewed.includes("You found a problem:") && order(await planner(channelWs), ["Plan Me", "Fresh Find"])
       );
       check("an uncleared badge still shows over cover checks", reviewed.includes('Badge not cleared</span></h2>'));
       writeList("script:\n  - id: pace\n    check: The pace is calm\n");
       const edited = await planner(channelWs, `?book=${plKey}`);
-      check("Planner shows an edited list on the next load", edited.includes("7. The pace is calm") && !edited.includes("Names &lt;b&gt;") && edited.includes("None listed. Add your own in"));
+      check("Book page shows an edited list on the next load", edited.includes("7. The pace is calm") && !edited.includes("Names &lt;b&gt;") && edited.includes("None listed. Add your own in"));
       writeList("script:\n  - id: a\n    check: One of them\n  - id: a\n    check: Two of them\n");
       const broken = await planner(channelWs, `?book=${plKey}`);
-      check("Planner says why a broken list is off and keeps the rights checks", broken.includes("List not readable") && broken.includes("is used twice") && broken.includes(`data-copy="/check ${plKey} 6"`));
+      check("Book page says why a broken list is off and keeps the rights checks", broken.includes("List not readable") && broken.includes("is used twice") && broken.includes(`data-copy="/check ${plKey} 6"`));
     } finally {
       setReviewRoot();
       await db.delete(operatorChecks).where(eq(operatorChecks.subjectId, plKey));
@@ -1105,8 +1594,8 @@ async function run(): Promise<void> {
         demoted.includes("You found a problem: Translator’s rights.")
     );
     const todayAfter = await (await get("/", channelWs)).text();
-    check("Today and the Planner agree on the active book", todayAfter.includes("Can you narrate Old Burmese Classic?") && demoted.includes('<h2 class="bookname">Old Burmese Classic</h2>'));
-    check("Planner: an edition check sets the text to read from", await (async () => {
+    check("the Desk and Work agree on the active book", todayAfter.includes("Can you narrate Old Burmese Classic?") && /<h3><a [^>]*>Old Burmese Classic<\/a><\/h3>(?:(?!class="row").)*>Active/s.test(demoted));
+    check("Book page: an edition check sets the text to read from", await (async () => {
       recordCheck("audiobooks", { kind: "book", id: plKey }, { item: "edition", result: "ok", note: "1914 Heinemann", ...by });
       const b = await planner(channelWs, `?book=${plKey}`);
       return b.includes("<strong>Text you will read from</strong>: 1914 Heinemann") && b.includes("Changing the edition reopens items 3, 4 and 5.") && !b.includes(`data-copy="/check ${plKey} 2"`);
@@ -1121,7 +1610,7 @@ async function run(): Promise<void> {
     check("a shortlisted book with a plan moves on without paying for another", (await planner(channelWs, `?book=${plKey}`)).includes('data-copy="/stage bk-wt-plan episode_plan"'));
     await db.update(books).set({ stage: "published" }).where(eq(books.id, "bk-wt-plan"));
     const pub = await planner(channelWs, `?book=${plKey}`);
-    check("a published stage is the operator's record, not proof", pub.includes("not proof that anything went live") && pub.includes("Recorded or published"));
+    check("a published stage is the operator's record, not proof", pub.includes("not proof that anything went live") && (await planner(channelWs)).includes("Recorded or published: <a href=\"/books/" + plKey));
     await db.delete(books).where(eq(books.id, "bk-wt-plan"));
     await db.update(books).set({ stage: "episode_plan" }).where(eq(books.id, "bk-wt-unk"));
 
@@ -1131,17 +1620,73 @@ async function run(): Promise<void> {
     const co = await planner(cookie);
     await db.delete(jobs).where(eq(jobs.id, "wt-pl-appr"));
     check(
-      "company Planner: drafts, then unpublished posts, then scheduled topics; no books",
+      "company Work: drafts, then unpublished posts; no books, and no standing topics",
       co.indexOf(`/jobs/${CREATE_JOB}`) > 0 && co.indexOf('data-copy="/retry wt-pl-appr"') > co.indexOf(`/jobs/${CREATE_JOB}`) &&
-        co.indexOf("Scheduled topics") > co.indexOf("/retry wt-pl-appr") && co.includes("Stale topic that failed") &&
+        !co.includes("Stale topic that failed") &&
         !co.includes("Old Burmese Classic") && !co.includes("Rights and edition")
     );
-    check("channel Planner never shows company posts", !pl.includes(CREATE_JOB));
+    check("channel Work never shows company posts", !pl.includes(CREATE_JOB));
     check(
-      "Planner: another workspace's or unknown book → 404",
-      (await get(`/planner?book=${plKey}`, cookie)).status === 404 && (await get("/planner?book=%3Cscript%3E", channelWs)).status === 404
+      "Book page: another workspace's or unknown book → 404",
+      (await get(`/books/${plKey}`, cookie)).status === 404 && (await get("/books/%3Cscript%3E", channelWs)).status === 404
     );
-    check("Planner is read-only", !/<form|method="post"/i.test(pl + picked + co));
+    // Packs: files in the workspace's own folder.
+    {
+      const packDir = join(OUTPUT_ROOT, TENANT, "packs");
+      mkdirSync(packDir, { recursive: true });
+      const put = (id: string, text: string): void => writeFileSync(join(packDir, `${id}.md`), text);
+      try {
+        put("001-good", "---\ntitle: Why <b>salt</b>?\nline: gone\nnote: Sample\n---\n\n### One\n\n*Picture: a pan*\n\nHello <img src=x>\n\n### Two\n\nBye\n\n---\n\n## Sources\n\n| Part | Source |\n|---|---|\n| 1 | [Paper](https://example.org/p) and [bad](javascript:alert(1)) |\n");
+        put("002-bad", "no header at all");
+        put("003-mine", "---\ntitle: Chapter one\nline: posts\n---\n\n### One\n\nHi\n");
+        const list = await planner(cookie);
+        check(
+          "a workspace without work.yaml still shows its posts, and Packs no line covers",
+          list.includes('id="posts"') && list.includes("Other Packs") && list.includes('href="/work/pack/001-good"') && list.includes("Why &lt;b&gt;salt&lt;/b&gt;?")
+        );
+        const own = list.slice(list.indexOf('id="posts"'), list.indexOf("Other Packs"));
+        check(
+          "a Pack sits under the line it names, once",
+          own.includes('href="/work/pack/003-mine"') && !own.includes("001-good") && list.split("/work/pack/003-mine").length === 2
+        );
+        check("a Pack that cannot be read is listed with the reason", list.includes("File not readable") && list.includes("does not start with a --- block"));
+        const packRes = await get("/work/pack/001-good", cookie);
+        const pack = await packRes.text();
+        check(
+          "a Pack reads as a script, part by part, escaped, with its sources folded away",
+          packRes.status === 200 && (pack.match(/<section data-slide/g) ?? []).length === 2 && pack.includes('<p class="cue">Picture: a pan</p>') &&
+            pack.includes("&lt;img src=x&gt;") && !pack.includes("<img src=x") && !pack.includes('href="javascript:') &&
+            pack.includes('<a href="https://example.org/p"') && pack.indexOf("Sources and everything behind it") > pack.indexOf("Bye")
+        );
+        check(
+          "Packs stay in their workspace, and a broken one says why",
+          (await get("/work/pack/001-good", channelWs)).status === 404 && (await get("/work/pack/..%2F001-good", cookie)).status === 404 &&
+            (await (await get("/work/pack/002-bad", cookie)).text()).includes("does not start with a --- block")
+        );
+      } finally {
+        rmSync(packDir, { recursive: true, force: true });
+      }
+    }
+    {
+      // The real workspace folder: write one file of our own and remove only that.
+      const dir = join(OUTPUT_ROOT, "audiobooks", "packs");
+      const own = join(dir, "wt-book-script.md");
+      mkdirSync(dir, { recursive: true });
+      try {
+        writeFileSync(own, `---\ntitle: Plan Me, chapter 1\nline: books\nbook: "${plKey}"\n---\n\n### One\n\nHi\n`);
+        const mine = await planner(channelWs, `?book=${plKey}`);
+        const other = await planner(channelWs, `?book=${bookKey("Fresh Find", "Test Author")}`);
+        check(
+          "a book's page lists its own scripts first, and no other book's",
+          mine.indexOf("/work/pack/wt-book-script") > mine.indexOf("<h2>Read it</h2>") && mine.indexOf("<h2>Read it</h2>") > 0 &&
+            mine.indexOf('class="verdict"') > mine.indexOf("/work/pack/wt-book-script") &&
+            other.includes("<h1>Fresh Find</h1>") && !other.includes("Read it</h2>")
+        );
+      } finally {
+        rmSync(own, { force: true });
+      }
+    }
+    check("Work is read-only", !/<form|method="post"/i.test(pl + picked + co));
     for (const id of ["wt-pl-old", "wt-pl-new", "wt-pl-plan"]) await db.delete(dossiers).where(eq(dossiers.id, id));
     rmSync(coverDir, { recursive: true, force: true });
     check(
@@ -1181,8 +1726,8 @@ async function run(): Promise<void> {
         broken.join(", ")
       );
     };
-    await crawl(cookie, ["/", "/planner", "/library", "/jobs", "/intel", "/help"], "web-test");
-    await crawl(channelWs, ["/", "/planner", "/library", "/books", "/jobs", "/intel", "/help"], "audiobooks");
+    await crawl(cookie, ["/", "/work", "/library", "/jobs", "/intel", "/help"], "web-test");
+    await crawl(channelWs, ["/", "/work", "/library", "/books", "/jobs", "/intel", "/help"], "audiobooks");
 
     // 8d. Client script + the two endpoints it calls.
     const appJs = await get("/static/app.js", cookie);
@@ -1200,7 +1745,7 @@ async function run(): Promise<void> {
       ((await (await get("/api/pulse", cookie)).json()) as { sig: string }).sig;
     const sig = await sigOf();
     const todayNow = await (await get("/", cookie)).text();
-    check("Today embeds the same signature /api/pulse returns", todayNow.includes(`data-sig="${sig}"`), sig);
+    check("The Desk embeds the same signature /api/pulse returns", todayNow.includes(`data-sig="${sig}"`), sig);
     // Flip the review flag from whatever earlier checks left, then restore it.
     const [before] = await db
       .select({ reviewedAt: dossiers.reviewedAt })
@@ -1257,9 +1802,8 @@ async function run(): Promise<void> {
         guide.includes("How a claim in a post is checked") && (await guideHtml(channelWs)).includes("Where a summary point comes from")
     );
     check(
-      "Help is in the nav, active on its own page only",
-      guide.includes('<a href="/help" class="on">Help</a>') &&
-        todayNow.includes('<a href="/help">Help</a>')
+      "Help is in every footer, not in the menu",
+      todayNow.lastIndexOf('<a href="/help">Help</a>') > todayNow.indexOf("<footer") && !nav(todayNow).includes("/help")
     );
     check("Help is read-only", !/<form|method="post"/i.test(guide));
     const cited = [...guide.matchAll(/<code class="mono">([^<]+)<\/code>/g)].map((m) => m[1]!);
@@ -1371,7 +1915,7 @@ async function run(): Promise<void> {
         !claimsPost!.slice(claimsPost!.indexOf("<main"), claimsPost!.indexOf("</main>")).includes("proof-you")
     );
     check(
-      "Today names what has no source, and what dm did not check",
+      "The Desk names what has no source, and what dm did not check",
       claimsToday!.includes(" 62%</strong>") &&
         claimsToday!.includes(" Golden Duck</strong>") &&
         claimsToday!.includes("dm compares only numbers and client names.")

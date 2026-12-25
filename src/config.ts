@@ -27,6 +27,18 @@ const envSchema = z.object({
   DOSSIER_MAX_SINGLE_SOURCE_SHARE: z.coerce.number().min(0).max(1).default(0.5),
   DOSSIER_MIN_CLAIMS: z.coerce.number().int().min(0).default(1),
 
+  // The team's own model (src/team/engine.ts). On this computer it is free. An address
+  // anywhere else is refused until TEAM_PAID=yes.
+  TEAM_BASE_URL: z.string().url().default("http://127.0.0.1:1238/v1"),
+  /** A .gguf file, or part of its name. Empty = the first one in LM Studio's models folder. */
+  TEAM_MODEL: z.string().default(""),
+  TEAM_API_KEY: z.string().default(""),
+  TEAM_PAID: z.enum(["", "yes"]).default(""),
+  // New sentences need a stronger model. Tried on 2026-12-25, the small one swapped who did
+  // what in a book and turned a post's meaning around, and no code check can see that.
+  // Without a yes it learns, plans and cuts.
+  TEAM_WRITES: z.enum(["", "yes"]).default(""),
+
   SEARCH_PROVIDER: z
     .enum(["", "tavily", "serper", "brave"])
     .default(""),

@@ -1,4 +1,8 @@
-# FACTORY.md — Current Status
+# FACTORY.md: build history
+
+> What dm is for is in [CONCEPT.md](CONCEPT.md). This file records how the
+> machinery was built. Names such as Today, Planner, Library and Shelf are the
+> old ones: they are now Desk, Work and Archive.
 
 DM is a background research **factory** for one presenter with two workspaces:
 - **company** (`co-define`): product/engineering growth desk, English.

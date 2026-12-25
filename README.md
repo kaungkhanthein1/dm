@@ -1,9 +1,33 @@
 # DM Agent — Multi-tenant Digital Marketing & Growth Agent
 
-A Telegram-controlled growth agent for multiple brand tenants. One operator,
-one bot: research markets, generate channel-native copy, score it for
-SEO / AEO / GEO, render branded PNG graphics on demand, approve via inline
-buttons, and publish through pluggable adapters.
+The content team behind one presenter. dm finds, checks and drafts; the
+presenter chooses, corrects and presents. What it is meant to make, and why,
+is in [docs/CONCEPT.md](docs/CONCEPT.md). Read that first: a feature that does
+not serve it is not built.
+
+**How it is organized**
+
+| Place | What it is |
+|---|---|
+| Telegram | Where you talk to dm. Plain words work; it asks before it starts paid work. |
+| Desk (`/`) | The one thing that needs you now. |
+| Work (`/work`) | What each workspace makes, line by line, from `tenants/<slug>/work.yaml`. |
+| Archive (`/library`) | The research and drafts behind the work. |
+
+When a channel has books from the team (`OUTPUT_DIR/<slug>/shows/<id>/show.yaml`,
+format in `src/show/store.ts`), it opens on the chosen book: why, inspiration,
+whole book, plan, channel. You choose, approve and ask for changes on the
+page. Decisions are kept in `shows/decisions.jsonl`.
+A script can be edited on its page: the change goes into the file and into `edits.jsonl`, and `npm run edits -- <workspace>` lists them. These files are not in git
+and not in the daily backup, so copy `OUTPUT_DIR` yourself.
+
+**Team** (`/team`, or `npm run team -- <workspace>`) does small daily jobs with a free model on your Mac
+(`brew install llama.cpp`, and one `.gguf` file in LM Studio's models folder): it learns from your edits, plans the next idea and makes a post shorter by leaving out sentences. New posts and scripts are
+written in Claude Code, because the small model changed what was meant (`TEAM_WRITES=yes` lets a stronger model write). Nothing is approved or posted
+without you. "Work every morning" is off until you switch it on, and needs the dashboard open.
+
+A finished piece is a Pack: one Markdown file in `OUTPUT_DIR/<slug>/packs/`
+(format in `src/pack/store.ts`).
 
 **Current status: Factory Phases A–G complete.** Two workspaces (`co-define`
 company + `audiobooks` Burmese-language channel), evidence-gated research &
@@ -65,7 +89,7 @@ cp .env.example .env
 | `DOSSIER_MIN_DOMAINS` / `DOSSIER_MAX_SINGLE_SOURCE_SHARE` / `DOSSIER_MIN_CLAIMS` | | reliability thresholds; below these a dossier is marked `thin` (defaults `2` / `0.5` / `1`) |
 | `DASHBOARD_PASSWORD` | | enables the read-only dashboard; empty leaves `/` as EB JSON health |
 | `PLAYWRIGHT_BROWSERS_PATH` | | optional browser cache path (used on Elastic Beanstalk) |
-| `PUBLISHER` | | `dryrun` (default: nothing is posted, even with tokens set), `live` (Meta/LinkedIn) or `webhook` (webhook plus Meta/LinkedIn) |
+| `PUBLISHER` | | `dryrun` (default: nothing is posted, even with tokens set or a Page connected on the dashboard), `live` (Meta/LinkedIn) or `webhook` (webhook plus Meta/LinkedIn) |
 | `PUBLISHER_WEBHOOK_URL` | | Make/n8n/Zapier endpoint when `PUBLISHER=webhook` |
 | `META_PAGE_ID` | | Facebook Page id — Meta adapter activates when set with the token |
 | `META_ACCESS_TOKEN` | | long-lived Page token (`pages_manage_posts`, `pages_read_user_content`) |
@@ -368,7 +392,8 @@ fast with a readable error instead of producing bad content.
 
 ## Web dashboard
 
-The same Node process that runs the bot also serves a read-only dashboard
+The same Node process that runs the bot also serves a dashboard (read-only, except
+choosing, approving and noting changes on a channel's book)
 over the SQLite history the bot already writes — research briefs, content
 packages, scores, rendered PNGs, approval decisions and publications.
 

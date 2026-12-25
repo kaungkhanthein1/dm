@@ -9,7 +9,7 @@
 import { RIGHTS_ITEMS, bookIdentity as identity, bookKey, openRights, type Checks, type RightsItem } from "../checks/checks.js";
 import { bookRightsSchema, readingDecision, type BookRights } from "../channel/rights.js";
 import { nextStep, stageIndex, type ShelfBook } from "../channel/shelf.js";
-import { checkHint, copyBtn, layout, pageHead, safeLink, timeTag } from "./html.js";
+import { checkHint, copyBtn, crumb, layout, pageHead, safeLink, timeTag } from "./html.js";
 import { esc, proofLabel, proofList, type ProofItem } from "./labels.js";
 import { textProof, type InsideData } from "./inside.js";
 import { operatorProof, type Decision, type TodayRow } from "./today.js";
@@ -271,7 +271,7 @@ function noteProofs(v: BookView): Record<RightsItem, RightsProof> {
 const plural = (n: number, one: string, many = `${one}s`): string => `${n} ${n === 1 ? one : many}`;
 
 /** Different scouts, different answers: worth saying out loud. */
-function disagreement(v: BookView): string {
+export function disagreement(v: BookView): string {
   const statuses = [...new Set(v.sightings.map((s) => words(s.status)))];
   return statuses.length > 1 ? `Scouts disagreed on its rights: ${statuses.join(", ")}.` : "";
 }
@@ -282,7 +282,7 @@ export function stillToDecide(v: BookView): boolean {
 }
 
 /**
- * The one queue order, for Today and the Planner: problems last, then the
+ * The one queue order, for the Desk and Work: problems last, then the
  * furthest stage, then the scout's order. A book not on the shelf counts as
  * scouted. The sort is stable, so equal books keep the order they came in.
  */
@@ -357,13 +357,13 @@ export function booksPage(books: BookView[]): string {
   });
   return layout(
     "Books",
-    `${pageHead("Books", books.length ? `${plural(books.length, "book")} scouted. Open one to see what is left to prove before you record it.` : "")}
+    `${crumb(["/work", "Work"])}${pageHead("All books", books.length ? `${plural(books.length, "book")} scouted. Open one to see what is left to prove before you record it.` : "")}
      ${
        rows.length
          ? `<div class="rows">${rows.join("")}</div>`
          : `<div class="empty">No books yet. Send <span class="mono">/scout &lt;topic&gt;</span> in Telegram.</div>`
      }`,
-    "/books"
+    "/work"
   );
 }
 
@@ -396,93 +396,4 @@ export function nextMove(v: BookView, channel: Channel): { command: string; bloc
   if (v.shelf.stage === "shortlisted" && v.plans.length) return go(`/stage ${v.shelf.id} episode_plan`);
   const step = nextStep(v.shelf, channel, openRights(v.checks));
   return go(step.kind === "command" ? step.command : "");
-}
-
-export function bookPage(v: BookView, channel: Channel, inside: InsideData): string {
-  const proofs = rightsProofs(v);
-  const host = hostOf(v.sourceUrl);
-  const plan = v.plans[0];
-  const { command } = nextMove(v, channel);
-  const allowed = v.sightings.filter((s) => s.allowed).length;
-  const cover = v.coverUrl
-    ? `<figure><a href="${esc(v.coverUrl)}" data-preview="${esc(v.coverUrl)}"><img src="${esc(v.coverUrl)}" alt="Draft Burmese cover"></a><figcaption>${esc(coverCaption(v))}</figcaption></figure>`
-    : "";
-
-  const planBlock = plan
-    ? `<p>${plural(plan.episodes, "episode")}, ${plural(plan.minutes, "minute")} in total, ${
-        plan.mode === "full-reading"
-          ? "written as a full reading. Check that this is long enough for the whole book."
-          : "written as commentary."
-      }</p>
-       <p>${proofLabel("unverified", "Needs your review")}</p>
-       <p><a href="/dossiers/${esc(plan.id)}">Open the plan</a>${
-         v.plans.length > 1 ? `, latest of ${v.plans.length}` : ""
-       }</p>`
-    : `<p>No episode plan yet.</p>`;
-
-  const burmeseTitle = /[\u1000-\u109F]/.test(v.title);
-  const textBlock = burmeseTitle
-    ? `<p>The scout lists this book under a Burmese title. Confirm which Burmese text you would read from.</p><p>${proofLabel("unverified")}</p>`
-    : `<p>No Burmese text is on file. To narrate in Burmese you also need a translation, and the right to use it.</p><p>${proofLabel("missing")}</p>`;
-
-  const history = v.sightings.length
-    ? `<p>${
-        v.sightings.length === 1
-          ? `Found by one scout, which ${allowed ? "allowed a full reading" : "did not allow a full reading"}.`
-          : `Found by ${v.sightings.length} scouts. ${allowed} allowed a full reading and ${v.sightings.length - allowed} did not.`
-      } ${esc(disagreement(v))}</p>
-       <p>${proofLabel("record")}</p>
-       <p><a href="/dossiers/${esc(v.sightings[0]!.scoutId)}">Open the latest scout</a>, ${timeTag(v.sightings[0]!.at)}</p>`
-    : `<p>No scout report on file for this book.</p>`;
-
-  return layout(
-    v.title,
-    `<p class="kick"><a href="/books">Books</a></p>
-     <div class="bookhead${cover ? "" : " no-cover"}">${cover}<div>
-       <h1>${esc(v.title)}</h1>
-       <p class="lead">${esc(v.author)}</p>
-       ${plan?.titleMy ? `<p class="my" lang="my">${esc(plan.titleMy)}</p><p class="kick">AI draft of the Burmese title</p>` : ""}
-       <div class="verdict"><p>${
-         hasProblem(v)
-           ? "<strong>Do not record.</strong> You found a problem."
-           : allPassed(v)
-             ? "<strong>You have checked all six.</strong> This is your judgement, not legal clearance."
-             : "<strong>Do not record yet.</strong>"
-       } ${passed(v)} of 6 rights checks are done.${
-         allPassed(v)
-           ? v.dmAllows
-             ? ""
-             : " dm’s own rule still says commentary only, so /stage will refuse script_ready."
-           : v.dmAllows
-           ? ` dm’s own rule would allow a full reading${host ? `, based on ${esc(host)}` : ""}. That is not a check by you.`
-           : ""
-       }</p></div>
-     </div></div>
-
-     <section><h2>Before you record</h2>
-       ${proofList(proofs)}
-       ${checkHint(v.key)}
-     </section>
-
-     <section><h2>If it clears</h2><div class="two">
-       <div><h3>Episode plan</h3>${planBlock}${
-         command
-           ? `<p>Next in Telegram: <code class="cmd">${esc(command)}</code>${copyBtn(command, "Copy")}</p>`
-           : ""
-       }</div>
-       <div><h3>The Burmese text</h3>${textBlock}</div>
-     </div></section>
-
-     <section><h2>Inside the book</h2>${proofList([textProof(v, inside)])}</section>
-
-     <section><h2>Why it was suggested</h2><div class="two">
-       <div>${
-         v.whyFit || v.summary
-           ? `<p class="pull">“${esc(v.whyFit || v.summary)}”</p><p class="muted">AI opinion, not a fact.</p>`
-           : `<p>No reason on file.</p>`
-       }</div>
-       <div>${history}${v.shelf ? `<p>Stage on record: ${esc(words(v.shelf.stage))}.</p>` : ""}</div>
-     </div></section>`,
-    "/books"
-  );
 }

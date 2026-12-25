@@ -4,20 +4,13 @@
  * be judged in its place.
  */
 import { fullText } from "../book/store.js";
+import { findQuote } from "../pack/quote.js";
 import type { BookView } from "./books.js";
-import { esc, layout } from "./html.js";
+import { esc, layout, readBar } from "./html.js";
 import type { InsideData } from "./inside.js";
 
 const plural = (n: number, one: string): string => `${n.toLocaleString("en-US")} ${one}${n === 1 ? "" : "s"}`;
 export const readHref = (key: string, chapter: number): string => `/books/${key}/read/${chapter}`;
-
-/** Finds a quote again in the raw text, whatever its line breaks, italics marks and quote marks. */
-function findQuote(text: string, quote: string): [number, number] | null {
-  const words = quote.match(/[\p{L}\p{M}\p{N}]+/gu);
-  if (!words) return null;
-  const hit = new RegExp(words.join("[^\\p{L}\\p{M}\\p{N}]+"), "iu").exec(text);
-  return hit ? [hit.index, hit.index + hit[0].length] : null;
-}
 
 /** Plain text to paragraphs, with the quoted passages marked. */
 export function chapterHtml(text: string, quotes: string[]): string {
@@ -67,7 +60,7 @@ export function readerPage(v: BookView, d: InsideData, chapter: number): string 
   const moved = edition?.result !== "ok" || edition.note !== text.editionNote;
   return layout(
     `${c.title}, ${v.title}`,
-    `<p class="kick"><a href="/books">Books</a> / <a href="/books/${v.key}">${esc(v.title)}</a> / <a href="/books/${v.key}/inside">Inside the book</a></p>
+    `<p class="kick"><a href="/work">Work</a> / <a href="/books/${v.key}">${esc(v.title)}</a> / <a href="/books/${v.key}/inside">Inside the book</a></p>
      <h1>${esc(c.title)}</h1>
      <p class="kick reader-facts">Chapter ${c.n} of ${chapters.length}, ${plural(c.words, "word")}. Your file, “${esc(text.editionNote)}”.${
        quotes.length ? " Marked passages are quoted in the summary." : ""
@@ -78,8 +71,8 @@ export function readerPage(v: BookView, d: InsideData, chapter: number): string 
        .join("")}</ol>${
        text.split.wordsLeftOut ? `<p class="hint">${plural(text.split.wordsLeftOut, "word")} outside any chapter (title page, preface, licence) are not shown.</p>` : ""
      }</details>
-     <article class="reader">${chapterHtml(fullText(text.id).slice(c.start, c.end), quotes)}</article>
+     ${readBar()}<article class="reader">${chapterHtml(fullText(text.id).slice(c.start, c.end), quotes)}</article>
      ${turn}`,
-    "/books"
+    "/work"
   );
 }

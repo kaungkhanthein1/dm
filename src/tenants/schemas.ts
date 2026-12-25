@@ -155,6 +155,43 @@ export const channelSchema = z.object({
 });
 export type ChannelConfig = z.infer<typeof channelSchema>;
 
+/** work.yaml: the product lines a workspace makes, in the order Work shows them. */
+export const workLineSchema = z.object({
+  id: z.string().regex(/^[a-z0-9-]+$/),
+  name: z.string().min(1),
+  /** One sentence: what the audience gets. */
+  promise: z.string().min(1),
+  /** Which stored work fills the line. */
+  holds: z.enum(["books", "posts", "packs"]),
+  state: z.enum(["active", "paused"]).default("active"),
+  delivers: z.array(z.string().min(1)).default([]),
+  rules: z.array(z.string().min(1)).default([]),
+});
+export type WorkLine = z.infer<typeof workLineSchema>;
+
+/** platforms.yaml: where a company's client stories are posted, one post each. */
+export const platformSchema = z.strictObject({
+  id: z.string().regex(/^[a-z]+$/).refine((x) => !["answers", "website", "offer", "demo"].includes(x), "this name is taken by a page"),
+  name: z.string().min(1),
+  feel: z.string().min(1),
+  look: z.enum(["clean", "fun", "settled", "plain"]),
+  size: z.tuple([z.number().int().min(300).max(2000), z.number().int().min(300).max(2000)]),
+  open: z.string().url().startsWith("https://"),
+  rules: z.array(z.string().min(1)).default([]),
+  steps: z.array(z.string().min(1)).default([]),
+});
+export type Platform = z.infer<typeof platformSchema>;
+export const platformsSchema = z.object({
+  platforms: z.array(platformSchema).refine((l) => new Set(l.map((x) => x.id)).size === l.length, "two platforms share an id"),
+});
+
+export const workSchema = z.object({
+  lines: z
+    .array(workLineSchema)
+    .min(1)
+    .refine((l) => new Set(l.map((x) => x.id)).size === l.length, "two lines share an id"),
+});
+
 /** Aggregate tenant bundle. */
 export const tenantSchema = z.object({
   brand: brandSchema,
@@ -164,5 +201,7 @@ export const tenantSchema = z.object({
   sources: sourcesSchema.optional(),
   topics: topicsSchema.optional(),
   channel: channelSchema.optional(),
+  work: workSchema.optional(),
+  platforms: platformsSchema.optional(),
 });
 export type TenantBundle = z.infer<typeof tenantSchema>;

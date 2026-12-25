@@ -11,6 +11,8 @@ import {
   type SourcePolicy,
   type StandingTopic,
   type ChannelConfig,
+  type WorkLine,
+  type Platform,
 } from "./schemas.js";
 
 const TENANTS_DIR = resolve("tenants");
@@ -31,7 +33,21 @@ export interface Tenant {
   topics: StandingTopic[];
   /** channel.yaml for `kind: channel` tenants; null for companies. */
   channel: ChannelConfig | null;
+  /** What this workspace makes, from work.yaml; a plain default when absent. */
+  lines: WorkLine[];
+  /** Where client stories are posted, from platforms.yaml; empty when absent. */
+  platforms: Platform[];
 }
+
+const defaultLine = (kind: Tenant["kind"]): WorkLine => ({
+  id: kind === "channel" ? "books" : "posts",
+  name: kind === "channel" ? "Books" : "Posts",
+  promise: kind === "channel" ? "Books on their way to a recording." : "Posts on their way out.",
+  holds: kind === "channel" ? "books" : "posts",
+  state: "active",
+  delivers: [],
+  rules: [],
+});
 
 const cache = new Map<string, Tenant>();
 
@@ -66,6 +82,8 @@ export function loadTenant(slug: string): Tenant {
     sources: loadYamlOptional(join(dir, "sources.yaml")),
     topics: loadYamlOptional(join(dir, "topics.yaml")),
     channel: loadYamlOptional(join(dir, "channel.yaml")),
+    work: loadYamlOptional(join(dir, "work.yaml")),
+    platforms: loadYamlOptional(join(dir, "platforms.yaml")),
   };
 
   const result = tenantSchema.safeParse(raw);
@@ -99,6 +117,8 @@ export function loadTenant(slug: string): Tenant {
     sources: parsed.sources ?? { tiers: [], trusted: [], blocked: [], freshness: { maxAgeDays: 730 } },
     topics: parsed.topics?.topics ?? [],
     channel: parsed.brand.kind === "channel" ? parsed.channel ?? null : null,
+    lines: parsed.work?.lines ?? [defaultLine(parsed.brand.kind)],
+    platforms: parsed.platforms?.platforms ?? [],
   };
   cache.set(slug, tenant);
   return tenant;

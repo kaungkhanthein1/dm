@@ -1,0 +1,55 @@
+# Where the client stories are posted, one post each. Order = the order they are shown.
+# look picks the picture design in src/story/picture.ts: posters in frosted glass, never a screenshot (operator, 2026-12-25). The first `feel` words are the operator's (2026-12-25).
+platforms:
+  - id: facebook
+    name: Facebook
+    feel: Clean and elegant
+    look: clean
+    size: [1080, 1080]
+    open: https://www.facebook.com/
+    rules:
+      - Burmese. The first line must make sense alone, because the rest is folded away.
+      - One idea in the picture, one piece of glass, and empty space around it.
+      - The logo, the headline and the glass sit in the same places every time.
+    steps:
+      - Save the picture and copy the text.
+      - Make a new post on your Page, paste the text, add the picture.
+  - id: tiktok
+    name: TikTok
+    feel: Interesting and fun
+    look: fun
+    size: [1080, 1920]
+    open: https://www.tiktok.com/upload
+    rules:
+      - Burmese, the way friends talk. A joke about the work, never about a person or a client.
+      - Pictures to swipe, no video. One short thought on each.
+      - The last picture asks something people can answer in a comment.
+    steps:
+      - Save the pictures to your phone and copy the caption.
+      - In TikTok, add all the pictures in order as one photo post.
+      - Pick a sound inside the app. Business accounts can use only its commercial sounds.
+  - id: linkedin
+    name: LinkedIn
+    feel: Professional, settled and modern
+    look: settled
+    size: [1080, 1350]
+    open: https://www.linkedin.com/feed/
+    rules:
+      - English. The work first, then one decision behind it, then a question.
+      - No emoji, no slogans, no number that is not proven.
+    steps:
+      - Save the picture and copy the text.
+      - Start a post as the company page, paste the text, add the picture.
+  - id: clutch
+    name: Clutch
+    feel: For owners comparing software companies
+    look: plain
+    size: [1000, 700]
+    open: https://clutch.co/get-listed
+    rules:
+      - English. A project entry on a company profile, not a post in a feed.
+      - Say the need, what was built, and how it behaves. Nothing about results without proof.
+    steps:
+      - Make a free company profile once. Then open Projects and add an item.
+      - Copy each part into its own field and upload the picture. Items without one are not shown.
+      - Ask a past client for a review. That part cannot be written for you.

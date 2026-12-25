@@ -1,0 +1,36 @@
+# What this workspace makes. The Work page is built from this file, in this
+# order. The reasoning is in docs/CONCEPT.md. Restart the app after an edit.
+#
+# holds: books | posts | packs   which finished or waiting work the line shows
+# state: active | paused
+
+lines:
+  - id: books
+    name: Whole books
+    promise: One book from start to finish, retold simply, as if a friend were telling it.
+    holds: books
+    state: active
+    delivers:
+      - A script for every chapter
+      - One fixed list of names
+      - A cover and a short trailer
+    rules:
+      - Every chapter, main character and the ending are kept.
+      - Nothing that happens is changed.
+      - No clear rights, no book.
+
+  - id: curiosity
+    name: Curiosity
+    promise: A question many Burmese people have wondered about, answered with a true story.
+    holds: packs
+    state: paused
+    delivers:
+      - A full spoken script
+      - A picture idea for each part
+      - A source behind each fact
+    rules:
+      - People already ask it.
+      - It touches Burmese daily life.
+      - The true answer is not what most people expect.
+      - Two good sources, one of them original.
+      - The listener can do something new afterwards.

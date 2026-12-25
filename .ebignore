@@ -26,3 +26,8 @@ output
 
 # Local caches (Docker preflight browser binaries) — never uploaded.
 .cache
+
+# Not needed to run: code history, the EB tool's own files, Claude Code's rules and skills.
+.git
+.elasticbeanstalk
+.claude

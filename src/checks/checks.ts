@@ -109,7 +109,7 @@ export function reviewOf(tenantSlug: string, key: string, planId: string | null,
   return { file, error, items };
 }
 
-/** The newest episode plan of a book: the one the Planner shows. */
+/** The newest episode plan of a book: the one its page shows. */
 function latestPlan(tenantSlug: string, key: string): string | null {
   const rows = db
     .select({ id: dossiers.id, raw: dossiers.payloadJson })

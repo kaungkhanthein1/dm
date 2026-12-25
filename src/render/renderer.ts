@@ -47,7 +47,7 @@ function assertRenderable(browser: Browser): void {
 export async function renderSlides(
   tenant: Tenant,
   jobId: string,
-  slides: Slide[]
+  slides: Array<Omit<Slide, "variant"> & Partial<Slide>>
 ): Promise<string[]> {
   if (!slides.length) return [];
   const outDir = jobOutputDir(tenant.slug, jobId);

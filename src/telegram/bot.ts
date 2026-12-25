@@ -54,37 +54,48 @@ const pendingChats = new Map<string, number>();
 /** jobId → summary message carrying the inline approval keyboard. */
 const summaries = new Map<string, { chatId: number; messageId: number; text: string }>();
 
-export const HELP = `🤖 DM Agent — commands
+/** The first thing dm says. Commands wait in /help. */
+export const startText = (tenant: string): string => `I find, check and draft. You choose, correct and present.
 
-/research <topic>      Research pain points, angles, keywords & communities
-/start                 Show this message (same as /help)
-/dossier <topic|briefId>  Build a dossier: summary, findings, references, PDF + Markdown (add --my/--en)
-/scout <topic>       Rank candidate books for a channel workspace (rights-gated)
-/episode <scoutJobId> [#n]  Episode plan + Burmese script draft + cover PNG
-/shortlist <n>        Shortlist book #n from the newest scout report (channel Shelf)
-/stage <book> <stage> Advance a shelf book: scouted → shortlisted → episode_plan → script_ready → recorded → published (rights-gated)
-/book <id>             A book’s chapters, summaries and AI estimate. Add run, stop or redo <n>. Add a text: send a .txt with this as the caption
+Tell me what you need in plain words, for example "Write a LinkedIn post about the new menu for Ramon Cafe". I ask before I start anything.
+
+What needs you, and what you are making, is on the dashboard: Desk and Work.
+
+You are in ${tenant}. Every command: /help`;
+
+export const HELP = `Plain words work for a post. These are the exact commands.
+
+BOOKS
+/scout <topic>       Suggest books to consider, best first
+/shortlist <n>        Keep book #n from the newest scout report
 /check <id>            List what a book or post still needs from you
 /check <id> <n> <note> [link]   Record your own check (put problem before the note if it fails)
 /uncheck <id> <n>      Take a check back
-/create <brief>        Generate social copy + SEO/AEO/GEO package + design PNGs
-/create <brief> --research <jobId>   Reuse a research brief's context
-/create <brief> --dossier <id>       Ground copy in a dossier's verified findings & talking points
+/book <id>             A book’s chapters, summaries and AI estimate. Add run, stop or redo <n>. Add a text: send a .txt with this as the caption
+/episode <scoutJobId> [#n]  Episode plan, Burmese script opening and cover
+/stage <book> <stage> Move a book on: scouted → shortlisted → episode_plan → script_ready → recorded → published (rights-gated)
+
+POSTS
+/create <brief>        Write a post for each channel, with images
+/create <brief> --research <jobId>   Reuse a research brief
+/create <brief> --dossier <id>       Build it on a dossier’s quoted findings
 /retry <jobId>         Retry a failed publish (channels that already posted are skipped)
+/jsonld <jobId>        The JSON-LD block of a finished post
+
+RESEARCH
+/research <topic>      Look a topic up and keep the sources
+/dossier <topic|briefId>  Findings with quotes, as PDF and Markdown (add --my/--en)
+/reviewed <dossierId>  You have read a Burmese dossier: drops its draft banner
+
+DM
 /status                Recent jobs and their states
-/reviewed <dossierId>  Narrator approved a Burmese dossier — drops its draft banner
-/tenants               List configured tenant brands
-/tenant <slug>         Switch active tenant (default: ${defaultTenantSlugSafe()})
-/jsonld <jobId>        Fetch the JSON-LD block for a finished content job
-/help                  This message
+/tenants               Your workspaces
+/tenant <slug>         Switch workspace
+/start                 The short welcome
+/help                  This list
 
-Content jobs finish with a rendered design preview and buttons:
-✅ Approve & Publish · 🔄 Regenerate Design · ✍️ Regenerate Copy · 💾 Save Draft
-
-Anything you send that reads like a brief becomes a /create job; anything
-else is answered as a short chat reply.
-
-Current tenant: ${defaultTenantSlugSafe()} · switch with /tenant`;
+A finished post arrives with buttons:
+✅ Approve & Publish · 🔄 Regenerate Design · ✍️ Regenerate Copy · 💾 Save Draft`;
 
 function defaultTenantSlugSafe(): string {
   try {
@@ -303,7 +314,7 @@ export function createBot(): Bot {
   });
 
   // ── Simple commands ────────────────────────────────────────────────
-  cmd("start", (ctx) => ctx.reply(HELP));
+  cmd("start", (ctx) => ctx.reply(startText(activeTenant)));
   cmd("help", (ctx) => ctx.reply(HELP));
 
   cmd("tenants", (ctx) => {
@@ -459,7 +470,7 @@ export function createBot(): Bot {
     try {
       const tenant = loadTenant(activeTenant);
       if (tenant.brand.kind !== "channel") {
-        return ctx.reply("The Shelf lives in a channel workspace — /tenant audiobooks first.");
+        return ctx.reply("Books belong to a channel workspace. Send /tenant audiobooks first.");
       }
       const row = db
         .select({ payloadJson: dossiers.payloadJson, jobId: dossiers.jobId })
@@ -538,11 +549,11 @@ export function createBot(): Bot {
     try {
       const tenant = loadTenant(activeTenant);
       if (tenant.brand.kind !== "channel") {
-        return ctx.reply("The Shelf lives in a channel workspace — /tenant audiobooks first.");
+        return ctx.reply("Books belong to a channel workspace. Send /tenant audiobooks first.");
       }
       const book = findBook(activeTenant, m[1]!.trim());
       if (!book) {
-        return ctx.reply(`No shelf book matches "${m[1]!.trim()}" — see the Shelf on the dashboard.`);
+        return ctx.reply(`No shelf book matches "${m[1]!.trim()}" — see Work on the dashboard.`);
       }
       const res = advanceStage(book, m[2]!, tenant.channel ?? null, rightsOpen(book));
       if (!res.ok) return ctx.reply(`❌ ${book.title}: ${res.reason}${rightsOpen(book).length ? `\nSee the list: /check ${book.id}` : ""}`);
@@ -695,18 +706,26 @@ export function createBot(): Bot {
     await handleCreate(ctx, (ctx.match ?? "").toString());
   });
 
+  /** Free-text briefs waiting for a yes, by message id. Lost on a restart, and then the button says so. */
+  const askedBriefs = new Map<string, { text: string; tenant: string }>();
+
   bot.on("message:text", async (ctx) => {
     const text = ctx.message.text.trim();
     if (text.startsWith("/")) {
       await ctx.reply("Unknown command. Try /help.");
       return;
     }
-    // Route by intent: a brief becomes a job, anything else gets a short
-    // conversational reply instead of silently spawning a content pipeline.
+    // Route by intent: a brief is offered as a job, anything else gets a short
+    // reply. Free text never starts paid work without a yes: a chatty message
+    // can look like a brief. /create still starts at once.
     try {
       const routed = await routeFreeText(text);
       if (routed.intent === "create") {
-        await handleCreate(ctx, text);
+        const key = String(ctx.message.message_id);
+        askedBriefs.set(key, { text, tenant: activeTenant });
+        await ctx.reply(`Shall I write a post from this for ${activeTenant}? It uses paid AI.`, {
+          reply_markup: new InlineKeyboard().text("Yes, write it", `go:${key}`).text("No", `no:${key}`),
+        });
       } else {
         await ctx.reply(routed.reply);
       }
@@ -738,6 +757,18 @@ export function createBot(): Bot {
     const chatId = ctx.chat?.id ?? Number(ADMIN_CHAT_ID);
 
     try {
+      if (action === "go" || action === "no") {
+        const asked = askedBriefs.get(jobId ?? "");
+        askedBriefs.delete(jobId ?? ""); // first: a double tap must not start two jobs
+        await ctx.answerCallbackQuery();
+        await ctx.editMessageReplyMarkup().catch((err) => console.error("[telegram] could not remove the buttons:", err));
+        if (!asked) await deliver(chatId, "That question is no longer open. Send the message again.");
+        else if (action === "no") await deliver(chatId, "Okay, nothing started.");
+        else if (asked.tenant !== activeTenant) {
+          await deliver(chatId, `You have switched from ${asked.tenant} to ${activeTenant} since. Nothing started. Send the message again.`);
+        } else await handleCreate({ reply: (t) => ctx.reply(t), chat: { id: chatId } }, asked.text);
+        return;
+      }
       const job = getJob(jobId ?? "");
       if (!job || job.type !== "create") {
         await ctx.answerCallbackQuery({ text: `❌ Unknown content job "${jobId}"` });

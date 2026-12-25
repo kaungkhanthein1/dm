@@ -56,9 +56,9 @@ const KINDS: Array<[Concept["kind"], string]> = [
 
 export function insidePage(v: BookView, d: InsideData, review: string, sig: string): string {
   const { text, notes } = d;
-  const head = `<p class="kick"><a href="/books">Books</a> / <a href="/books/${v.key}">${esc(v.title)}</a></p><h1>Inside the book</h1>`;
+  const head = `<p class="kick"><a href="/work">Work</a> / <a href="/books/${v.key}">${esc(v.title)}</a></p><h1>Inside the book</h1>`;
   const foot = `<div class="foot"><p id="pulse" data-sig="${esc(sig)}"><span id="pulse-status">Read when you opened this page.</span></p></div>`;
-  if (!text || !notes) return layout("Inside the book", `${head}<section>${proofList([textProof(v, d)])}</section>${foot}`, "/books");
+  if (!text || !notes) return layout("Inside the book", `${head}<section>${proofList([textProof(v, d)])}</section>${foot}`, "/work");
 
   const { chapters, wordsLeftOut, warnings } = text.split;
   const edition = v.checks.get("edition");
@@ -140,6 +140,6 @@ export function insidePage(v: BookView, d: InsideData, review: string, sig: stri
      <section><h2>Core concepts</h2>${concepts}</section></div>
      <section><h2>Chapters</h2>${list}</section>
      ${review ? `<section>${review}</section>` : ""}${foot}`,
-    "/books"
+    "/work"
   );
 }

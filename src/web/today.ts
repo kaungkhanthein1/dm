@@ -1,6 +1,6 @@
 /**
- * Today: one decision, with the evidence for it, then everything else that
- * waits. It shows only what the database holds. Where dm has not checked
+ * The Desk: one decision, with the evidence for it, and one line on what waits
+ * after it. The rest lives in Work and the Archive. It shows only what the database holds. Where dm has not checked
  * something, the line says so and names the check to do.
  */
 import { copyBtn, humanJobTitle, layout, safeLink, timeTag } from "./html.js";
@@ -29,7 +29,8 @@ export interface TodayData {
   decision: Decision | null;
   /** Shown instead of a decision: what is true when nothing waits. */
   quiet: string;
-  sections: Array<{ title: string; rows: TodayRow[]; more?: { href: string; text: string } }>;
+  /** What waits after it, each one line of HTML, already escaped. */
+  then: string[];
   /** Closing facts, HTML, already escaped. */
   foot: string[];
   /** Signature of the live counts, compared by app.js with /api/pulse. */
@@ -69,7 +70,7 @@ const CHANNEL_NAME: Record<string, string> = {
 };
 const plural = (n: number, one: string, many = `${one}s`): string => `${n} ${n === 1 ? one : many}`;
 
-/** What stands behind a draft. The same line on Today and on the job page. */
+/** What stands behind a draft. The same line on the Desk and on the job page. */
 export function draftEvidence(e: DraftEvidence | null): ProofItem {
   if (!e) {
     return {
@@ -246,18 +247,13 @@ export function todayPage(d: TodayData): string {
       }</div>`
     : `<h1>Nothing is waiting for your decision.</h1><p class="lead">${esc(d.quiet)}</p>`;
 
-  const sections = d.sections
-    .filter((s) => s.rows.length)
-    .map(
-      (s) => `<section><h2>${esc(s.title)}</h2><div class="rows">${s.rows.map(rowHtml).join("")}</div>${
-        s.more ? `<p class="more"><a href="${esc(s.more.href)}">${esc(s.more.text)}</a></p>` : ""
-      }</section>`
-    )
-    .join("");
+  const then = d.then.length
+    ? `<section class="then"><h2>After that</h2><ul>${d.then.map((t) => `<li>${t}</li>`).join("")}</ul></section>`
+    : "";
 
   return layout(
-    "Today",
-    `${lead}${sections}
+    "Desk",
+    `${lead}${then}
      <div class="foot">${d.foot.map((f) => `<p>${f}</p>`).join("")}
        <p id="pulse" data-sig="${esc(d.sig)}"><span id="pulse-status">Read when you opened this page.</span></p></div>`,
     "/"

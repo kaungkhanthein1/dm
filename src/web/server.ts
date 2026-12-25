@@ -1,3 +1,12 @@
+import { addDecision, chosenId, listShows, printOf, readDecisions, scriptsOf, sectionContent } from "../show/store.js";
+import { saveTeam, teamPage } from "./team.js";
+import { sourceHtml, choosePage, isTab, originalPage, overviewPage, reviewBar, showCrumb, tabPage, type ShowCtx } from "./show.js";
+import { listStories } from "../story/store.js";
+import { enquiriesPage, saveAnswers, saveEnquiry, savePiece, savePostLine, storiesPage, storyHomePage, storyPage } from "./story.js";
+import { planPage, savePlan } from "./plan.js";
+import { backFromFacebook, connectPage, postToFacebook, saveConnect } from "./connect.js";
+import { readyParts, readyPosts, saveReady } from "./ready.js";
+import { RECORDING_LIMIT, RecordingRefused, saveRecording } from "../show/recording.js";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { extname, join, relative, resolve, sep } from "node:path";
@@ -27,8 +36,11 @@ import type { PostText } from "../content/claims.js";
 import { postSources, type PostSource } from "../content/post-sources.js";
 import { hasQuotedEvidence, quotedEvidence } from "../research/evidence.js";
 import {
+  SESSION_COOKIE,
+  checkFormToken,
   checkPassword,
   clearCookie,
+  formToken,
   dashboardEnabled,
   readCookie,
   sessionCookie,
@@ -52,9 +64,12 @@ import {
   type LibraryItem,
   type LibraryKind,
 } from "./html.js";
-import { bookDecision, bookPage, bookRow, booksPage, collectBooks, queueBooks, stillToDecide, type BookView } from "./books.js";
+import { bookDecision, booksPage, collectBooks, queueBooks, stillToDecide, type BookView } from "./books.js";
 import { helpPage } from "./guide.js";
-import { plannerPage, reviewBlock } from "./planner.js";
+import { bookPage, packPage, reviewBlock, workPage } from "./work.js";
+import { z } from "zod";
+import { EditRefused, saveEdit } from "../pack/edits.js";
+import { findPack, listPacks, type Pack } from "../pack/store.js";
 import { readerPage } from "./reader.js";
 import { insidePage, type InsideData } from "./inside.js";
 import { currentText, notesOf } from "../book/store.js";
@@ -65,7 +80,6 @@ import {
   draftDecision,
   claimProofs,
   draftEvidence,
-  draftRow,
   todayPage,
   type Draft,
   type DraftEvidence,
@@ -77,7 +91,7 @@ import {
 const APP_JS = readFileSync(new URL("./app.js", import.meta.url), "utf8");
 
 /**
- * Signature of everything Today and the Planner show from this workspace. The page embeds
+ * Signature of everything the Desk and Work show from this workspace. The page embeds
  * it and app.js polls /api/pulse: a different value means "refresh".
  */
 function pulseSig(ws: string): string {
@@ -104,7 +118,7 @@ interface SearchItem {
   s?: string;
 }
 
-/** Palette index for ONE workspace: library, research, books, then jobs. */
+/** Palette index for ONE workspace: archive, research, books, Packs, then jobs. */
 async function searchIndex(ws: string): Promise<SearchItem[]> {
   const [artefacts, briefs, jobRows] = await Promise.all([
     db
@@ -143,6 +157,9 @@ async function searchIndex(ws: string): Promise<SearchItem[]> {
     ...(isChannel
       ? (await booksOf(ws)).map((b) => ({ t: b.title, k: "Book", h: `/books/${b.key}`, s: b.author }))
       : []),
+    ...listShows(ws).flatMap((e) => ("show" in e ? [{ t: e.show.title, k: "Book", h: `/shows/${e.id}`, s: `${e.show.author} ${e.show.titleMy}` }] : [])),
+    ...listStories(ws).flatMap((e) => ("story" in e ? [{ t: e.story.title, k: e.story.of ? "In the plan" : "Story", h: `/stories/${e.id}`, s: e.story.who }] : [])),
+    ...listPacks(ws).flatMap((p) => ("pack" in p ? [{ t: p.pack.title, k: "Pack", h: `/work/pack/${p.id}`, s: p.pack.line }] : [])),
     ...jobRows.map((j) => ({
       t: humanJobTitle(j.prompt),
       k: dated("Job", j.at),
@@ -190,7 +207,7 @@ function stateOf(
   domainDates: Record<string, DomainDates>
 ): ItemState {
   if (d.kind === "scout") {
-    return { proof: "unverified", text: "Rights unverified", next: "See each book under Books" };
+    return { proof: "unverified", text: "Rights unverified", next: "See each book in Work" };
   }
   if (d.kind === "episode") {
     return { proof: "unverified", text: "Needs your review", next: "Read the script draft and check the rights" };
@@ -287,6 +304,7 @@ const MIME: Record<string, string> = {
   ".jpeg": "image/jpeg",
   ".webp": "image/webp",
   ".gif": "image/gif",
+  ".mp4": "video/mp4",
   ".svg": "image/svg+xml",
   ".css": "text/css; charset=utf-8",
   ".json": "application/json; charset=utf-8",
@@ -359,6 +377,8 @@ function serveAsset(res: ServerResponse, relPath: string): void {
     json(res, 404, { error: "not found" });
     return;
   }
+  // Answers and enquiries are shown on their pages, never handed out as files a browser may keep.
+  if (extname(target).toLowerCase() === ".jsonl") return json(res, 404, { error: "not found" });
   const type = MIME[extname(target).toLowerCase()] ?? "application/octet-stream";
   res.writeHead(200, { "content-type": type, "cache-control": "public, max-age=3600" });
   res.end(readFileSync(target));
@@ -430,7 +450,7 @@ async function draftsOf(ws: string): Promise<Draft[]> {
   });
 }
 
-/** Today: the one next decision, then what waits after it. */
+/** The Desk: the one next decision, then what waits after it. */
 async function today(ws: string): Promise<string> {
   // Taken before the reads: a change mid-render then triggers one extra
   // refresh instead of being missed.
@@ -465,7 +485,7 @@ async function today(ws: string): Promise<string> {
     .innerJoin(jobs, eq(jobs.id, dossiers.jobId))
     .where(and(eq(jobs.tenantSlug, ws), eq(dossiers.kind, "dossier")))
     .orderBy(desc(dossiers.createdAt), sql`dossiers.rowid DESC`);
-  const openDossiers: TodayRow[] = groupVersions(
+  const openDossiers = groupVersions(
     dossierRows.map(({ d }) => ({
       id: d.id,
       jobId: d.jobId,
@@ -475,41 +495,17 @@ async function today(ws: string): Promise<string> {
       state: stateOf(d, domainDates),
       createdAt: d.createdAt.getTime(),
     }))
-  ).flatMap(({ latest, older }) => {
-    const st = latest.state;
-    if (!st?.next) return [];
-    return [
-      {
-        href: `/dossiers/${latest.id}`,
-        title: `${latest.topic}, dossier`,
-        note: [older.length ? `Latest of ${older.length + 1} versions.` : "", st.note ?? ""].filter(Boolean).join(" "),
-        state: { ...st, next: st.command ? `Read it, then send ${st.command}` : st.next },
-      },
-    ];
-  });
+  ).filter(({ latest }) => latest.state?.next).length;
 
   const awaiting = Number(counts.awaiting);
-  const [book, ...otherBooks] = books;
+  const book = books[0];
   const leadDraft = book ? undefined : drafts[0];
-  const waitingDrafts = drafts.filter((d) => d !== leadDraft);
-  const SHOWN = 5;
-
-  const sections: TodayData["sections"] = [
-    {
-      title: "After that",
-      rows: [...waitingDrafts.map(draftRow), ...openDossiers.slice(0, SHOWN)],
-      ...(awaiting > drafts.length
-        ? { more: { href: "/jobs?status=awaiting_approval", text: `See all ${awaiting} drafts waiting` } }
-        : openDossiers.length > SHOWN
-          ? { more: { href: "/library", text: `${openDossiers.length - SHOWN} more in the Library` } }
-          : {}),
-    },
-    {
-      title: "Other scouted books",
-      rows: otherBooks.slice(0, SHOWN).map(bookRow),
-      ...(otherBooks.length > SHOWN ? { more: { href: "/books", text: `See all ${books.length} books` } } : {}),
-    },
-    ...(isChannel ? [] : [{ title: "Search visibility", rows: await visibilityRow(ws) }]),
+  const n = (count: number, one: string, many: string): string => `${count} ${count === 1 ? one : many}`;
+  const otherDrafts = awaiting - (leadDraft ? 1 : 0);
+  const then = [
+    ...(books.length > 1 ? [`<a href="/work">${n(books.length - 1, "more book", "more books")}</a> to decide on`] : []),
+    ...(otherDrafts > 0 ? [`<a href="/work">${n(otherDrafts, "more post", "more posts")}</a> to read`] : []),
+    ...(openDossiers ? [`<a href="/library">${n(openDossiers, "research draft", "research drafts")}</a> with something open`] : []),
   ];
 
   const s = (n: number, one: string, many: string): string => (n === 1 ? one : many.replace("#", String(n)));
@@ -540,47 +536,209 @@ async function today(ws: string): Promise<string> {
     quiet: Number(counts.total)
       ? "New drafts appear here as soon as a job finishes."
       : `No jobs have run yet. ${isChannel ? "Send /scout and a topic" : "Send a brief"} in Telegram to start.`,
-    sections,
+    then,
     foot,
     sig,
   });
 }
 
-/** Planner: the queue, then one book's stages. Null = no such book here. */
-async function planner(ws: string, key: string | null): Promise<string | null> {
-  const sig = pulseSig(ws); // before the reads, as on Today
+/** Work: every product line of this workspace, with what waits in it. */
+async function work(ws: string): Promise<string> {
+  const sig = pulseSig(ws); // before the reads, as on the Desk
   const tenant = listTenants().includes(ws) ? loadTenant(ws) : null;
   const isChannel = tenant?.kind === "channel";
   const all = isChannel ? await booksOf(ws) : [];
-  const queued = queueBooks(all);
-  const selected = key ? all.find((b) => b.key === key) : queued[0];
-  if (key && !selected) return null;
   const withStatus = (status: "awaiting_approval" | "approved") =>
     db
       .select({ id: jobs.id, prompt: jobs.prompt })
       .from(jobs)
       .where(and(eq(jobs.tenantSlug, ws), eq(jobs.status, status)))
       .orderBy(desc(jobs.createdAt));
-  const [drafts, awaiting, unpublished] = await Promise.all([
+  const [drafts, awaiting, unpublished, results] = await Promise.all([
     draftsOf(ws),
     withStatus("awaiting_approval"),
     withStatus("approved"),
+    visibilityRow(ws),
   ]);
-  return plannerPage({
+  return workPage({
+    lines: tenant?.lines ?? [],
     channel: tenant?.channel ?? null,
-    books: queued,
+    books: queueBooks(all),
     done: all.filter((b) => !stillToDecide(b)),
-    selected: selected ?? null,
-    review: selected ? reviewOf(ws, selected.key, selected.plans[0]?.id ?? null, selected.checks) : null,
-    inside: selected ? insideOf(ws, selected.key) : { text: null, notes: null },
     drafts,
     awaiting: awaiting.length,
     unpublished,
-    topics: collectTopics([ws]),
-    publisher: env.PUBLISHER,
-    isChannel,
+    packs: listPacks(ws),
+    results,
     sig,
   });
+}
+
+// ── The channel's book workspace (src/web/show.ts) ──────────────────────
+const NO_SHOW = (): { code: number; html: string } => ({
+  code: 404,
+  html: errorPage(404, "Book not found", "The team has no book at this address in this workspace.", "/shows", "Back to Books"),
+});
+
+function showCtx(ws: string, id: string, session: string): ShowCtx | { error: string } | null {
+  const e = listShows(ws).find((x) => x.id === id);
+  if (!e) return null;
+  if (!("show" in e)) return { error: e.error };
+  const decisions = readDecisions(ws);
+  return { ws, show: e.show, scripts: scriptsOf(ws, id), decisions, chosen: chosenId(decisions) === id, token: formToken(session, ws) };
+}
+
+function showHtml(ws: string, id: string, tab: string | undefined, session: string, chapter = 0): { code: number; html: string } {
+  const c = showCtx(ws, id, session);
+  if (!c) return NO_SHOW();
+  if ("error" in c) return { code: 500, html: errorPage(500, "This book cannot be read", `${id}/show.yaml: ${c.error}`, "/shows", "Back to Books") };
+  const page = chapter ? originalPage(c, chapter) : tab === undefined ? overviewPage(c) : isTab(tab) ? tabPage(c, tab) : null;
+  return page ? { code: 200, html: page } : NO_SHOW();
+}
+
+/** The home page of a channel with books: the chosen one, or the choice. Null = this workspace has none. */
+function showHome(ws: string, session: string): { code: number; html: string } | null {
+  const entries = listShows(ws);
+  if (!entries.length) return null;
+  const chosen = chosenId(readDecisions(ws));
+  return chosen && entries.some((e) => e.id === chosen)
+    ? showHtml(ws, chosen, undefined, session)
+    : { code: 200, html: choosePage(ws, entries, null, formToken(session, ws)) };
+}
+
+const editForm = z.object({ token: z.string(), scene: z.number().int(), block: z.number().int(), before: z.string(), after: z.string() });
+const STORY_LIMIT = 256 * 1024; // several long Burmese answers in one form
+const FORM_LIMIT = 64 * 1024; // 2,000 Burmese letters are about 18 KB in a form
+
+type StoryDone = { to: string } | { code: number; html: string };
+/** A form on the story pages: checked here, saved in src/web/story.ts. */
+async function saveStoryForm(req: IncomingMessage, ws: string, session: string, save: (form: URLSearchParams) => StoryDone | Promise<StoryDone>): Promise<{ to: string } | { code: number; html: string }> {
+  const refuse = (code: number, title: string, why: string) => ({ code, html: errorPage(code, title, `Nothing was saved. ${why}`, "/", "Back to Home") });
+  const size = Number(req.headers["content-length"]);
+  if (!Number.isFinite(size) || size > STORY_LIMIT) return refuse(413, "That is too long", "Shorten your answers and try again.");
+  const form = new URLSearchParams(await readBody(req, STORY_LIMIT));
+  if (!checkFormToken(form.get("token") ?? "", session, ws)) {
+    return refuse(403, "This page is out of date", "You signed in again or changed workspace since it opened. Open it again and retry.");
+  }
+  return save(form);
+}
+
+/** Save one decision. It starts no job, no AI and no publishing. */
+async function decide(req: IncomingMessage, ws: string, id: string, session: string): Promise<{ to: string } | { code: number; html: string }> {
+  const refuse = (code: number, title: string, why: string, back = `/shows/${id}`) => ({ code, html: errorPage(code, title, why, back, "Back to the book") });
+  const size = Number(req.headers["content-length"]);
+  if (!Number.isFinite(size) || size > FORM_LIMIT) return refuse(413, "That note is too long", "Nothing was saved. Keep it under 2,000 characters.");
+  const form = new URLSearchParams(await readBody(req, FORM_LIMIT));
+  if (!checkFormToken(form.get("token") ?? "", session, ws)) {
+    return refuse(403, "This page is out of date", "Nothing was saved. You signed in again or changed workspace since it opened. Open the book and try once more.");
+  }
+  const c = showCtx(ws, id, session);
+  if (!c) return NO_SHOW();
+  if ("error" in c) return refuse(500, "This book cannot be read", `Nothing was saved. ${id}/show.yaml: ${c.error}`, "/shows");
+
+  const action = form.get("action");
+  if (action === "choose") {
+    if (!c.chosen) addDecision(ws, { show: id, section: "why", action, note: "", print: printOf(c.show.why) });
+    return { to: "/" };
+  }
+  const section = form.get("section") ?? "";
+  const content = sectionContent(c.show, c.scripts, section);
+  const note = (form.get("note") ?? "").trim();
+  const canApprove = section === "plan" || section === "launch" || section === "rights" || section.startsWith("script-");
+  if (content === undefined || !(action === "change" || (action === "approve" && canApprove))) {
+    return refuse(400, "That cannot be decided here", "Nothing was saved.");
+  }
+  if (action === "approve" && c.show.hold) return refuse(409, "Something must be settled first", `Nothing was saved. ${c.show.hold}`, "/shows/" + id);
+  if (action === "change" && !note) return refuse(400, "The note is empty", "Nothing was saved. Say what should be different.");
+  if (note.length > 2000) return refuse(413, "That note is too long", "Nothing was saved. Keep it under 2,000 characters.");
+  const script = section.match(/^script-(\d+)$/);
+  const back = script ? `/work/pack/${c.scripts.get(Number(script[1]))!.id}` : section === "rights" ? `/shows/${id}/launch` : `/shows/${id}/${section}`;
+  // Only what was on the page counts: a text that changed meanwhile must be read again.
+  // A note is still welcome then, so it is never thrown away.
+  if (action === "approve" && form.get("print") !== printOf(content)) {
+    return refuse(409, "It changed while you were reading", "Nothing was saved. Read the new version, then approve it.", back);
+  }
+  const read = form.get("print") ?? "";
+  addDecision(ws, { show: id, section, action, note: action === "change" ? note : "", print: /^[a-f0-9]{16}$/.test(read) ? read : printOf(content) });
+  return { to: action === "change" ? `${back}#decide` : section === "rights" && c.chosen ? "/ready" : c.chosen ? "/" : `/shows/${id}` };
+}
+
+/** Ready to post for the chosen book. */
+function readyHtml(ws: string, session: string): { code: number; html: string } | { to: string } {
+  const chosen = chosenId(readDecisions(ws));
+  if (!chosen) return { to: "/" };
+  const c = showCtx(ws, chosen, session);
+  if (!c) return NO_SHOW();
+  if ("error" in c) return { code: 500, html: errorPage(500, "This book cannot be read", `${chosen}/show.yaml: ${c.error}`, "/shows", "Back to Books") };
+  return { code: 200, html: readyParts(c) };
+}
+
+/** A recording, sent as the file itself: it can be hundreds of MB, so it goes straight to disk. */
+async function addRecording(req: IncomingMessage, ws: string, id: string, part: number, session: string): Promise<{ code: number; error?: string }> {
+  if (!checkFormToken(String(req.headers["x-form-token"] ?? ""), session, ws)) return { code: 403, error: "You signed in again or changed workspace since this page opened. Refresh, then try again." };
+  if (Number(req.headers["content-length"]) > RECORDING_LIMIT) return { code: 413, error: "That file is over 1 GB. Save it as m4a and try again." };
+  const c = showCtx(ws, id, session);
+  if (!c || "error" in c || !c.scripts.has(part)) return { code: 404, error: "This book has no script for that part." };
+  try {
+    await saveRecording(ws, id, part, `recording${String(req.headers["x-file-type"] ?? "")}`, req);
+    return { code: 200 };
+  } catch (err) {
+    if (err instanceof RecordingRefused) return { code: 400, error: err.message };
+    throw err;
+  }
+}
+
+/** One line of a book's script, changed by the presenter while reading. The page sends and reads JSON. */
+async function readEdit(req: IncomingMessage, ws: string, session: string): Promise<{ data: z.infer<typeof editForm> } | { code: number; error: string }> {
+  const size = Number(req.headers["content-length"]);
+  if (!Number.isFinite(size) || size > FORM_LIMIT) return { code: 413, error: "That is too long for one line. Split it into smaller pieces." };
+  let sent: unknown;
+  try {
+    sent = JSON.parse(await readBody(req, FORM_LIMIT));
+  } catch {
+    return { code: 400, error: "The page sent something dm cannot read." };
+  }
+  const form = editForm.safeParse(sent);
+  if (!form.success) return { code: 400, error: "The page sent something dm cannot read." };
+  if (!checkFormToken(form.data.token, session, ws)) return { code: 403, error: "You signed in again or changed workspace since this page opened. Copy your text, then refresh." };
+  return { data: form.data };
+}
+
+async function editScript(req: IncomingMessage, ws: string, id: string, session: string): Promise<{ code: number; error?: string }> {
+  const form = await readEdit(req, ws, session);
+  if (!("data" in form)) return form;
+  const entry = findPack(ws, id);
+  const show = entry && "pack" in entry && entry.pack.part ? showCtx(ws, entry.pack.show, session) : null;
+  if (!show || "error" in show || show.scripts.get((entry as { pack: Pack }).pack.part!)?.id !== id) return { code: 404, error: "This is not a book’s current script, so it cannot be edited here." };
+  try {
+    saveEdit(ws, id, form.data);
+    return { code: 200 };
+  } catch (err) {
+    if (err instanceof EditRefused) return { code: 409, error: err.message };
+    throw err;
+  }
+}
+
+/** One finished Pack, set for reading. */
+function packDetail(ws: string, id: string, session: string): { code: number; html: string } {
+  const entry = findPack(ws, id);
+  if (!entry) return { code: 404, html: errorPage(404, "Pack not found", "No Pack at this address in this workspace.", "/work", "Back to Work") };
+  if (!("pack" in entry)) {
+    return { code: 500, html: errorPage(500, "This Pack cannot be read", `${id}.md: ${entry.error}`, "/work", "Back to Work") };
+  }
+  const line = loadTenant(ws).lines.find((l) => l.id === entry.pack.line);
+  const { show, part } = entry.pack;
+  const c = show && part ? showCtx(ws, show, session) : null;
+  // An older file for the same part is no longer the script, so it gets no buttons.
+  const current = c && !("error" in c) && c.scripts.get(part!)?.id === id ? c : null;
+  return {
+    code: 200,
+    html: packPage(
+      entry.pack,
+      line?.name ?? entry.pack.line,
+      current ? { crumb: showCrumb(current, part!), review: reviewBar(current, `script-${part}`, "this script"), token: current.token, source: sourceHtml(current, entry.pack) } : undefined
+    ),
+  };
 }
 
 /** One line on where this workspace's site ranks, from the newest check of each search. */
@@ -830,11 +988,21 @@ async function libraryList(ws: string): Promise<string> {
 
 /** Books: channel workspaces only. No key = the list. */
 async function booksHtml(ws: string, key?: string): Promise<string | null> {
+  const sig = pulseSig(ws);
   if (loadTenant(ws).kind !== "channel") return null;
   const books = await booksOf(ws);
   if (!key) return booksPage(books);
   const book = books.find((b) => b.key === key);
-  return book ? bookPage(book, loadTenant(ws).channel ?? null, insideOf(ws, book.key)) : null;
+  return book
+    ? bookPage(book, {
+        channel: loadTenant(ws).channel,
+        review: reviewOf(ws, book.key, book.plans[0]?.id ?? null, book.checks),
+        inside: insideOf(ws, book.key),
+        scripts: listPacks(ws).filter((p) => "pack" in p && p.pack.book === book.key).reverse(),
+        publisher: env.PUBLISHER,
+        sig,
+      })
+    : null;
 }
 
 function insideOf(ws: string, key: string): InsideData {
@@ -1086,7 +1254,7 @@ function wrongWorkspace(owner: string, what: string): string {
     `Belongs to the ${owner} workspace`,
     `This ${what.toLowerCase()} was built in the "${owner}" workspace. You are viewing another one, so nothing is shown here — switch workspaces to see it.`,
     canSwitch ? `/workspace/${owner}` : "/",
-    canSwitch ? `Switch to ${owner}` : "Back to Today"
+    canSwitch ? `Switch to ${owner}` : "Back to the Desk"
   );
 }
 
@@ -1115,7 +1283,8 @@ export function createHandler(getSystem: SystemInfo) {
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const url = parseUrl(req);
     const path = url.pathname;
-    const authed = verifySession(readCookie(req.headers.cookie, "dm_dash"));
+    const session = readCookie(req.headers.cookie, SESSION_COOKIE) ?? "";
+    const authed = verifySession(session);
 
     try {
       // ── Health (never authenticated; EB and my own probes use it) ──
@@ -1191,18 +1360,107 @@ export function createHandler(getSystem: SystemInfo) {
       setActiveTenant(ws);
 
       if (path === "/" && req.method === "GET") {
-        return html(res, 200, await today(ws));
+        if (listStories(ws).length) return html(res, 200, storyHomePage({ ws, token: formToken(session, ws) }));
+        const book = showHome(ws, session);
+        return book ? html(res, book.code, book.html) : html(res, 200, await today(ws));
       }
 
-      if (path === "/planner" && req.method === "GET") {
-        const page = await planner(ws, url.searchParams.get("book"));
-        return page
-          ? html(res, 200, page)
-          : html(
-              res,
-              404,
-              errorPage(404, "Book not found", "No scouted book at this address in this workspace.", "/planner", "Back to the Planner")
-            );
+      const postEdit = path.match(/^\/stories\/([a-z0-9-]+)\/([a-z]+)\/edit$/);
+      if (postEdit && req.method === "POST") {
+        const form = await readEdit(req, ws, session);
+        const done = "data" in form ? await savePostLine(ws, postEdit[1]!, postEdit[2]!, form.data) : form;
+        return json(res, done.code, done.error ? { error: `Not saved. ${done.error}` } : { ok: true, ...("warning" in done ? { warning: done.warning } : {}) });
+      }
+
+      // Client stories (src/web/story.ts). A workspace without them has none of these pages.
+      const storyMatch = path.match(/^\/(stories|enquiries|plan)(?:\/([a-z0-9-]+))?(?:\/([a-z]+))?$/);
+      if (storyMatch && listStories(ws).length) {
+        const [, area, id = "", part = ""] = storyMatch;
+        const c = { ws, token: formToken(session, ws) };
+        if (req.method === "POST" && (area === "enquiries" ? !part : area === "plan" ? id && !part : id && part)) {
+          const done = await saveStoryForm(req, ws, session, (form) =>
+            area === "enquiries" ? saveEnquiry(ws, id, form) : area === "plan" ? savePlan(ws, id, form) : part === "answers" ? saveAnswers(ws, id, form) : savePiece(ws, id, part, form)
+          );
+          return "to" in done ? redirect(res, done.to) : html(res, done.code, done.html);
+        }
+        if (req.method === "GET" && area === "stories") {
+          const page = id ? storyPage(c, id, part) : { code: 200, html: storiesPage(c) };
+          return html(res, page.code, page.html);
+        }
+        if (req.method === "GET" && !id) return html(res, 200, area === "plan" ? planPage(c) : enquiriesPage(c));
+      }
+
+      if (path === "/team") {
+        if (req.method === "GET") return html(res, 200, await teamPage({ ws, token: formToken(session, ws) }));
+        if (req.method === "POST") {
+          const done = await saveStoryForm(req, ws, session, (form) => saveTeam(ws, form));
+          return "to" in done ? redirect(res, done.to) : html(res, done.code, done.html);
+        }
+      }
+
+      if (path === "/connect" && req.method === "GET") return html(res, 200, connectPage({ ws, token: formToken(session, ws) }, req.headers.host));
+      const connectMatch = path.match(/^\/connect\/([a-z]+)\/([a-z]+)$/);
+      if (connectMatch && (req.method === "POST" || (path === "/connect/facebook/back" && req.method === "GET"))) {
+        const [, id, action] = connectMatch;
+        const done =
+          req.method === "GET"
+            ? await backFromFacebook(ws, url.searchParams)
+            : await saveStoryForm(req, ws, session, (form) => (id === "facebook" && action === "post" ? postToFacebook(ws, form) : saveConnect(ws, id!, action!, form, req.headers.host)));
+        return "to" in done ? redirect(res, done.to) : html(res, done.code, done.html);
+      }
+
+      if (path === "/ready" && req.method === "GET") {
+        if (listStories(ws).length) return html(res, 200, readyPosts({ ws, token: formToken(session, ws) }));
+        const page = readyHtml(ws, session);
+        return "to" in page ? redirect(res, page.to) : html(res, page.code, page.html);
+      }
+      const readyMatch = path.match(/^\/ready\/([a-z0-9-]+)\/([1-9]\d{0,2})(\/recording)?$/);
+      if (readyMatch && req.method === "POST") {
+        const [, id, n, file] = readyMatch;
+        if (file) {
+          const done = await addRecording(req, ws, id!, Number(n), session);
+          if (done.error) res.setHeader("connection", "close"); // the rest of the file may still be on its way
+          return json(res, done.code, done.error ? { error: `Not added. ${done.error}` } : { ok: true });
+        }
+        const done = await saveStoryForm(req, ws, session, (form) => {
+          const c = showCtx(ws, id!, session);
+          return !c || "error" in c ? NO_SHOW() : saveReady(c, Number(n), form);
+        });
+        return "to" in done ? redirect(res, done.to) : html(res, done.code, done.html);
+      }
+
+      if (path === "/shows" && req.method === "GET") {
+        const entries = listShows(ws);
+        if (!entries.length) return redirect(res, "/");
+        return html(res, 200, choosePage(ws, entries, chosenId(readDecisions(ws)), formToken(session, ws)));
+      }
+      const showMatch = path.match(/^\/shows\/([a-z0-9-]+)(?:\/([a-z]+))?$/);
+      if (showMatch && showMatch[2] === "decide" && req.method === "POST") {
+        const done = await decide(req, ws, showMatch[1]!, session);
+        return "to" in done ? redirect(res, done.to) : html(res, done.code, done.html);
+      }
+      const readMatch = path.match(/^\/shows\/([a-z0-9-]+)\/read\/([1-9]\d{0,2})$/);
+      if (readMatch && req.method === "GET") {
+        const page = showHtml(ws, readMatch[1]!, undefined, session, Number(readMatch[2]));
+        return html(res, page.code, page.html);
+      }
+      if (showMatch && req.method === "GET") {
+        const page = showHtml(ws, showMatch[1]!, showMatch[2], session);
+        return html(res, page.code, page.html);
+      }
+
+      if (path === "/work" && req.method === "GET") {
+        return html(res, 200, await work(ws));
+      }
+      const editMatch = path.match(/^\/work\/pack\/([a-z0-9-]+)\/edit$/);
+      if (editMatch && req.method === "POST") {
+        const done = await editScript(req, ws, editMatch[1]!, session);
+        return json(res, done.code, done.error ? { error: `Not saved. ${done.error}` } : { ok: true });
+      }
+      const packMatch = path.match(/^\/work\/pack\/([a-z0-9-]+)$/);
+      if (packMatch && req.method === "GET") {
+        const page = packDetail(ws, packMatch[1]!, session);
+        return html(res, page.code, page.html);
       }
 
       if (path === "/library" && req.method === "GET") {
@@ -1218,11 +1476,15 @@ export function createHandler(getSystem: SystemInfo) {
               res,
               404,
               bookMatch[1]
-                ? errorPage(404, "Book not found", "No scouted book at this address in this workspace.", "/books", "Back to Books")
+                ? errorPage(404, "Book not found", "No scouted book at this address in this workspace.", "/work", "Back to Work")
                 : errorPage(404, "No books here", "Books belong to a channel workspace.")
             );
       }
       // Old addresses, still in bookmarks and earlier Telegram messages.
+      if (path === "/planner") {
+        const book = url.searchParams.get("book") ?? "";
+        return redirect(res, /^[a-f0-9]+$/.test(book) ? `/books/${book}` : "/work");
+      }
       if (path === "/shelf") return redirect(res, "/books");
       if (path === "/guide") return redirect(res, "/help");
 
@@ -1234,7 +1496,7 @@ export function createHandler(getSystem: SystemInfo) {
           return html(
             res,
             404,
-            errorPage(404, "Workspace not found", "No tenant by that name.", "/library", "Back to Library")
+            errorPage(404, "Workspace not found", "No tenant by that name.", "/", "Back to the Desk")
           );
         }
         return redirect(res, "/", `dm_ws=${encodeURIComponent(slug)}; Path=/; HttpOnly; SameSite=Lax`);
@@ -1242,7 +1504,7 @@ export function createHandler(getSystem: SystemInfo) {
 
       const dossierMatch = path.match(/^\/dossiers\/([A-Za-z0-9_-]+)$/);
       if (dossierMatch && req.method === "GET") {
-        return sendDetail(res, await libraryDetail(ws, dossierMatch[1]!), "Dossier", "/library", "Library");
+        return sendDetail(res, await libraryDetail(ws, dossierMatch[1]!), "Dossier", "/library", "the Archive");
       }
 
       const pdfMatch = path.match(/^\/dossiers\/([A-Za-z0-9_-]+)\/pdf$/);
@@ -1297,7 +1559,7 @@ export function createHandler(getSystem: SystemInfo) {
       html(
         res,
         404,
-        errorPage(404, "Page not found", "There's nothing at this address.", "/", "Back to Today")
+        errorPage(404, "Page not found", "There's nothing at this address.", "/", "Back to the Desk")
       );
     } catch (err) {
       // A dashboard bug must never take down the health check the platform
@@ -1312,7 +1574,7 @@ export function createHandler(getSystem: SystemInfo) {
             "Something went wrong",
             err instanceof Error ? err.message : String(err),
             "/",
-            "Back to Today"
+            "Back to the Desk"
           )
         );
       } else {

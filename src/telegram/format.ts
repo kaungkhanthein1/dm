@@ -64,7 +64,7 @@ export function formatScout(report: ScoutReport, jobId: string): string {
     lines.push("");
   }
   lines.push(
-    `📚 On the Shelf: /shortlist <n> shortlists #n (1–${report.books.length}); stages advance with /stage <book> <stage>.`
+    `📚 Keep one: /shortlist <n> shortlists #n (1–${report.books.length}); stages advance with /stage <book> <stage>.`
   );
   return lines.join("\n").trimEnd();
 }

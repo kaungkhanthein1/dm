@@ -1,0 +1,20 @@
+# What this workspace makes. The Work page is built from this file, in this
+# order. The reasoning is in docs/CONCEPT.md. Restart the app after an edit.
+#
+# holds: books | posts | packs   which finished or waiting work the line shows
+# state: active | paused
+
+lines:
+  - id: brand-week
+    name: Brand week
+    promise: One real thing from the week's work, turned into a week of posts.
+    holds: posts
+    state: active
+    delivers:
+      - One main post
+      - A truly different version for each platform
+      - One visual from the real product
+    rules:
+      - It starts from something that really happened.
+      - Every number comes from you or a named source.
+      - No news means no post, not general advice.

@@ -12,6 +12,8 @@
 import { readFileSync } from "node:fs";
 import { defaultTenantSlug, listTenants, loadTenant } from "../tenants/loader.js";
 import { myanmarFaceCss } from "../render/fonts.js";
+import { listShows } from "../show/store.js";
+import { listStories } from "../story/store.js";
 import { hasQuotedEvidence } from "../research/evidence.js";
 import { esc, proofLabel, proofLegend, proofList, type ItemState, type ProofItem } from "./labels.js";
 
@@ -91,17 +93,28 @@ function fmtBytes(n: number): string {
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
-/** Books belongs to a channel workspace, Visibility to a company one. */
-function navEntries(channel: boolean): Array<[string, string]> {
-  return [
-    ["/", "Today"],
-    ["/planner", "Planner"],
-    ...(channel ? ([["/books", "Books"]] as Array<[string, string]>) : []),
-    ["/library", "Library"],
-    ...(channel ? [] : ([["/intel", "Visibility"]] as Array<[string, string]>)),
-    ["/help", "Help"],
-  ];
-}
+/** Three places: what needs you, what you make, and everything behind it. */
+const NAV: Array<[string, string]> = [
+  ["/", "Desk"],
+  ["/work", "Work"],
+  ["/library", "Archive"],
+];
+/** A channel with books from the team is about one book at a time (src/web/show.ts). */
+const SHOW_NAV: typeof NAV = [
+  ["/", "This book"],
+  ["/shows", "Books"],
+  ["/ready", "Ready to post"],
+  ["/team", "Team"],
+];
+
+/** A company with client stories is about winning the next client (src/web/story.ts). */
+const STORY_NAV: typeof NAV = [
+  ["/", "Home"],
+  ["/plan", "Plan"],
+  ["/ready", "Ready to post"],
+  ["/enquiries", "Enquiries"],
+  ["/team", "Team"],
+];
 
 /** "5 days ago" — exact UTC rides along in the title attribute. */
 function ago(ms: number): string {
@@ -266,13 +279,20 @@ type Shell = ReturnType<typeof shell>;
 
 const STYLES = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
 
+/**
+ * Dark or light, set before the first paint so a dark page never flashes white.
+ * Until the Dark switch is used (app.js), the page follows the computer's own setting.
+ */
+const THEME = `<script>(function(){var d=null;try{d=localStorage.getItem("dm-dark")}catch(e){}document.documentElement.classList.toggle("dark",d?d==="on":matchMedia("(prefers-color-scheme: dark)").matches)})()</script>`;
+
 function head(title: string, s: Shell, burmese = false): string {
   return `<meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
 <title>${esc(title)} · DM Agent</title>
 <style>${STYLES}
-${burmese ? myanmarFaceCss() : ""}:root{--head:${esc(s.head)};--accent:${esc(s.accent)}}</style>`;
+${burmese ? myanmarFaceCss() : ""}:root{--head:${esc(s.head)};--accent:${esc(s.accent)}}</style>
+${THEME}`;
 }
 
 /** The dark header every page shares: workspaces, that workspace's pages, search. */
@@ -293,7 +313,7 @@ function headerBar(s: Shell, active: string, signedIn: boolean): string {
         )
         .join("")
     : `<a href="/" class="on">${esc(s.label)}</a>`;
-  const nav = navEntries(s.channel)
+  const nav = (listStories(activeTenantSlug()).length ? STORY_NAV : listShows(activeTenantSlug()).length ? SHOW_NAV : NAV)
     .map(([href, label]) => `<a href="${href}"${on(active === href)}>${label}</a>`)
     .join("");
   return `<header><div class="wrap">
@@ -301,29 +321,40 @@ function headerBar(s: Shell, active: string, signedIn: boolean): string {
   ${
     signedIn
       ? `<nav aria-label="Main">${nav}</nav>
-  <button type="button" class="find" data-palette aria-label="Search">Search <kbd>/</kbd></button>`
+  <button type="button" class="find" data-palette aria-label="Search">Search <kbd>/</kbd></button>
+  <button type="button" class="find switch" role="switch" aria-checked="false" data-dark hidden>Dark</button>`
       : ""
   }
 </div></header>`;
 }
 
+/**
+ * Reading mode: a dark, quiet page for long reading, with its own text size.
+ * app.js remembers both in this browser and shows the bar, which does nothing without it.
+ */
+export const readBar = (edit = false): string =>
+  `<div class="read-bar" hidden>${edit ? `<button type="button" class="switch" role="switch" aria-checked="false" data-edit-mode>Edit</button>` : ""}<span class="sizes" role="group" aria-label="Text size"><button type="button" data-size="-1" aria-label="Smaller text">A−</button><button type="button" data-size="1" aria-label="Larger text">A+</button></span><button type="button" class="switch" role="switch" aria-checked="false" data-reading>Reading mode</button></div>`;
+
 export function layout(title: string, body: string, active = "", bodyClass = ""): string {
   const s = shell();
   // The Myanmar subset is 150 KB — only ship it when the page has Burmese.
   const burmese = /[\u1000-\u109F]/.test(body);
+  // On a reading page the script runs before the first paint, so a dark page never flashes white.
+  const reads = body.includes(" data-reading");
+  const script = (attr: string): string => `<script src="/static/app.js"${attr}></script>`;
   const classes = [s.channel ? "channel" : "", bodyClass].filter(Boolean).join(" ");
   return `<!doctype html>
 <html lang="en">
 <head>
-${head(title, s, burmese)}
+${head(title, s, burmese)}${reads ? `\n${script("")}` : ""}
 </head>
 <body${classes ? ` class="${esc(classes)}"` : ""}>
 ${headerBar(s, active, true)}
 <main class="wrap">${body}</main>
 <footer class="wrap">${body.includes('class="proof ') ? proofLegend() : ""}
-  <p class="foot-links"><a href="/jobs">Activity</a> <a href="/logout">Sign out</a> <span>Times are UTC</span></p>
+  <p class="foot-links"><a href="/help">Help</a> <a href="/library">Archive</a> <a href="/jobs">Activity</a> <a href="/logout">Sign out</a> <span>Times are UTC</span></p>
 </footer>
-<script src="/static/app.js" defer></script>
+${reads ? "" : script(" defer")}
 </body>
 </html>`;
 }
@@ -341,6 +372,10 @@ function sourceWarning(brief: Record<string, unknown>): string {
   )} Treat everything here as the AI's general knowledge. Do not quote it as fact.</div>`;
 }
 
+/** The way back up, above a page title. */
+export const crumb = (...steps: Array<[string, string]>): string =>
+  `<p class="kick">${steps.map(([href, label]) => `<a href="${esc(href)}">${esc(label)}</a>`).join(" / ")}</p>`;
+
 /** The page head every content page shares: serif title, one line, hairline. */
 export function pageHead(title: string, line: string, extra = ""): string {
   return `<div class="pagehead"><h1>${title}</h1>${line ? `<p class="sub">${line}</p>` : ""}${extra}</div>`;
@@ -352,7 +387,7 @@ export function errorPage(
   title: string,
   message: string,
   backHref = "/",
-  backLabel = "Back to Today"
+  backLabel = "Back to the Desk"
 ): string {
   const s = shell();
   const burmese = /[\u1000-\u109F]/.test(`${title}${message}`);
@@ -889,7 +924,7 @@ export function libraryPage(groups: LibraryGroup[]): string {
   const kinds = [...new Set(groups.map((g) => g.latest.kind))];
   const controls =
     groups.length > 1
-      ? `<div class="lib-controls" role="group" aria-label="Filter the Library">
+      ? `<div class="lib-controls" role="group" aria-label="Filter the Archive">
           <input id="lib-q" class="lib-search" type="search" placeholder="Filter by title" aria-label="Filter by title">
           ${
             kinds.length > 1
@@ -906,8 +941,8 @@ export function libraryPage(groups: LibraryGroup[]): string {
       : "";
 
   return layout(
-    "Library",
-    `${pageHead("Library", groups.length ? "Everything dm has built here. Repeats sit under the latest version." : "")}
+    "Archive",
+    `${pageHead("Archive", groups.length ? "The research and drafts behind your work. Repeats sit under the latest version." : "")}
      ${controls}
      ${
        groups.length
@@ -1115,7 +1150,7 @@ export function intelPage(views: IntelView[]): string {
          slug || "this workspace"
        )}</span>.<br>
        Add <span class="mono">tenants/${esc(slug)}/intelligence.yaml</span> to switch monitoring on — other workspaces keep their own file.</div>`,
-      "/intel");
+      "/library");
   }
 
   const blocks = views.map((v) => {
@@ -1204,5 +1239,5 @@ export function intelPage(views: IntelView[]): string {
   return layout(
     "Visibility",
     blocks.join('<hr class="tenant-sep">'),
-    "/intel");
+    "/library");
 }

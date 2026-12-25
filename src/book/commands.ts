@@ -162,7 +162,7 @@ function statusText(tenantSlug: string, key: string, title: string): string {
       ? [`Running now. Stop it: /book ${key} stop`]
       : e.calls
         ? [...estimateLines(e), "", `Chapters look right? The text then goes to your AI provider: /book ${key} run`]
-        : [`Finished. Read it under Books, “Inside the book”.`, `Redo one chapter: /book ${key} redo <number>`]),
+        : [`Finished. Read it in Work, on the book’s page, stage 2.`, `Redo one chapter: /book ${key} redo <number>`]),
   ].join("\n");
 }
 
@@ -248,7 +248,7 @@ async function runAll(
         `${count(points, "chapter point")}, ${count(end.concepts?.overview.length ?? 0, "full-book point")} and ${count(end.concepts?.concepts.length ?? 0, "core concept")}, each with a quote from the text. ${n(dropped)} dropped because no quote backed them.`,
         ...(empty.length ? [`⚠️ Nothing kept for: ${empty.map((c) => `${c.n}. ${c.title}`).join("; ")}`] : []),
         `This run used ${n(used)} tokens.`,
-        "A quote proves the passage exists, not that the point reads it correctly. Read it under Books, “Inside the book”.",
+        "A quote proves the passage exists, not that the point reads it correctly. Read it in Work, on the book’s page, stage 2.",
       ].join("\n")
     );
   } catch (err) {

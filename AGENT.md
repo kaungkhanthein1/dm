@@ -6,6 +6,78 @@ Multi-tenant Digital Marketing & Growth Agent ("DM Agent"). A single operator
 controls it through a Telegram bot. Tenant brand knowledge lives in
 `tenants/<slug>/` YAML — core code must stay tenant-agnostic.
 
+**`docs/CONCEPT.md` decides what this product is.** The dashboard has three
+places only: Desk, Work and Archive. A new feature goes inside one of them; it
+does not add a menu entry. (The two richer layouts below have one more place, Team, asked for on 2026-12-25.) What a workspace makes is data in
+`tenants/<slug>/work.yaml`.
+
+**A channel with books from the team opens on one book instead** (`src/show/store.ts`,
+`src/web/show.ts`): This book, Books, Ready to post, Team. Archive is in the footer. Each book is one file,
+`OUTPUT_DIR/<slug>/shows/<id>/show.yaml`; its scripts are Packs with `show` and
+`part`. The presenter allowed three saving actions there on 2026-12-25: choose a
+book, approve, ask for a change. They append to `shows/decisions.jsonl` and must
+never start a job, paid AI or publishing. The bar inside a book holds Overview, Whole book, Plan and Channel; "why" and "inspiration" open from the plan. The presenter can also edit a book's
+current script line by line (`src/pack/edits.ts`): that changes the Pack file and
+adds to `OUTPUT_DIR/<slug>/edits.jsonl`. Use the `presenter-voice` skill before
+writing any script: it learns from those edits and keeps `voice.md`. Everything else on the web stays
+read-only. Write part N's script only after the plan is approved, and read the
+open notes in `decisions.jsonl` before changing a book.
+`original.txt` beside `show.yaml` is the complete book, cut at each chapter's
+`heading`; keep one only when the book is free to keep, otherwise set
+`book.originalUrl`. `hold` says what must be settled first (rights, usually) and
+blocks every approval while set: remove it only when the operator says it is settled.
+Pages for long reading call `readBar()` (`html.ts`): a dark reading mode and text
+size, remembered in the browser. The Dark switch in the header covers every page
+(`html.dark`, set in `<head>` by `html.ts`; it follows the computer until used).
+Both share one palette in `styles.css`: neutral charcoal and one gold. Use the colour
+variables, never a fixed colour, so a new page works in both.
+
+**Ready to post** (`src/web/ready.ts`, asked for on 2026-12-25) shows only what the operator approved, with
+everything one post needs. The operator posts it: dm never signs in to a platform or clicks there, because
+that is what gets accounts marked as spam. **Your pages** (`/connect`, `src/web/connect.ts`, `src/connect/`) holds the
+addresses of the operator's pages in `OUTPUT_DIR/<slug>/pages.json`. Facebook can also be connected through its official
+API: then an approved post has a "Post now" button. It is the only thing in the dashboard that publishes, it needs the
+operator's click each time, and `PUBLISHER=dryrun` turns it off. The app secret and the Page access are in the Mac's
+Keychain, never in a file, a log or a page. Do not add posting for TikTok, YouTube or Clutch: `src/connect/pages.ts`
+says why. A part of a book also needs the operator's own word on `rights`, and a
+recording. dm turns the recording and the part's picture into a video with macOS's own tools
+(`src/show/recording.ts`, `still-video.swift`): Mac only, free, no network. A replaced recording is kept
+as `old-…` in `shows/<id>/audio`.
+
+**A company with client stories opens on them** (`src/story/store.ts`,
+`src/web/story.ts`): Home, Plan, Ready to post, Enquiries, Team. Home is one queue: the next post to read,
+then what else waits. Approving a post opens the next unread one. `/stories` is linked under Plan. Plan (`src/web/plan.ts`) lists
+every set of posts by day: a story with `of: <project>` is one more idea about that project,
+held by the project's permission. The operator's day and "set aside" are lines in `log.jsonl`. The purpose is to win the next
+client, decided by the operator on 2026-12-25. Each story is one real project,
+`OUTPUT_DIR/<slug>/stories/<id>/story.yaml`, made into one post per platform, a website
+page, an offer and a demo; `stories/home.yaml` holds the goal. The operator may answer questions,
+approve, ask for a change, say "I posted it", and keep a list of enquiries; none of these
+may start a job, paid AI or publishing. Before writing a story, read its answers and notes
+in `stories/log.jsonl`. After writing the answers in, set `used:` to the time now. Say only
+what the answers or the project itself prove, and move a line from `cannot` to `can` only
+then. Pictures are glass posters drawn from a `scene`, never screenshots, with made-up data and no real customer, serial or brand. Never answer a
+`permission` question for the operator. `enquiries.jsonl` names people: do not copy it
+elsewhere.
+
+Posts are `stories/<id>/posts/<platform>.md` (format: top of `src/story/posts.ts`). The
+platforms, their feel and their rules are `tenants/<slug>/platforms.yaml`. The operator may
+change any line on the page, on the picture too. Each edit goes to `edits.jsonl` under
+`<story>/<platform>`, and the page draws that picture again (local Chromium, no AI, no
+publishing). After writing or changing a post by hand run `npm run posts -- <slug>`. Use the
+`platform-voice` skill before writing any post.
+
+**Team** (`src/team/`, `src/web/team.ts`, asked for on 2026-12-25) does the daily work with a small free model on
+this computer (llama.cpp, started for the job and closed after it). `crew.ts` picks the jobs from the files alone: learn from new edits, shorten a post by
+leaving out sentences (`cutPost`), plan an idea when the plan runs low. Only with `TEAM_WRITES=yes` does it also write new
+sentences (posts, notes, answers, the next approved part): the small model turned a post's meaning around when tried.
+Code decides everything that can be decided: three edits make a rule, exact quotes, days, facts, file formats, and
+`checks.ts` refuses what it can prove wrong. A draft goes back twice at most, then the job stops with the reason in
+`OUTPUT_DIR/<slug>/team.jsonl`. A replaced file is kept in `team-old/`. The team follows the same rules and files as the
+two skills: change a rule in both places. It never approves, answers a `permission` question, or posts. It uses `TEAM_*`
+settings only, never the paid `LLM_*` ones, and refuses an address outside this computer until the operator sets
+`TEAM_PAID=yes`. Work it is not trusted with is listed under "Not now" for Claude Code.
+
 ## Hard rules
 
 1. **Tenants are data, never code.** Never hardcode a brand name, color,
@@ -59,7 +131,8 @@ controls it through a Telegram bot. Tenant brand knowledge lives in
     if research fails, ship with an empty community list instead.
 15. **Free text is routed, never assumed.** `bot.on("message:text")` must go
     through `routeFreeText()` in `src/telegram/intent.ts` — casual messages
-    get a short reply, only briefs spawn jobs. Never wire raw text straight
+    get a short reply, and a brief is offered with a yes/no button before any
+    paid job starts (`/create` starts at once). Never wire raw text straight
     into `handleCreate`, and never dump JSON-LD into the chat (it is
     `/jsonld <jobId>` on demand).
 16. **Deployment invariants.** Never set `PORT` in `.ebextensions` or
@@ -219,7 +292,7 @@ LLM so the whole draft → repair → editor chain is asserted offline.
   else gets a short reply; deterministic fast paths for obvious shapes),
   JSON-LD moved to `/jsonld <jobId>`, and design headlines are clamped at a
   sentence/clause boundary instead of mid-phrase. Verify with `npm run route`.
-- **Web dashboard (done)**: password-gated, read-only server-rendered views
+- **Web dashboard (done)**: password-gated server-rendered views, read-only except a channel's book decisions,
   over the data the bot already writes — `/`, `/jobs`, `/research`, `/intel`,
   `/assets` for PNGs. Stateless HMAC session, constant-time password check,
   login throttle, everything escaped, assets confined to `OUTPUT_DIR`.
