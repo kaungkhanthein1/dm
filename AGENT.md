@@ -135,21 +135,16 @@ settings only, never the paid `LLM_*` ones, and refuses an address outside this 
     paid job starts (`/create` starts at once). Never wire raw text straight
     into `handleCreate`, and never dump JSON-LD into the chat (it is
     `/jsonld <jobId>` on demand).
-16. **Deployment invariants.** Never set `PORT` in `.ebextensions` or
-    `eb setenv` — Elastic Beanstalk injects it with the port nginx proxies
-    to, and overriding it fails the health check. Never put a secret in
-    `.ebextensions` (they are committed; secrets go in `eb setenv`). State
-    that must survive a redeploy — `DATABASE_PATH`, `OUTPUT_DIR` — lives
-    under `/var/app/data`, because `/var/app/current` is replaced wholesale.
-    Verify renderer assumptions with `scripts/verify-eb-stack.sh` before
-    deploying.
-17. **Keep `setDefaultAutoSelectFamily(false)`.** The instance has a global
+16. **The live site reads, the Mac works.** Elastic Beanstalk runs `src/live.ts` with `VIEW_ONLY=yes`: no bot, no
+    schedule, no AI, no keys except `DASHBOARD_PASSWORD`. A new page is closed there until it is listed in
+    `src/web/view.ts`, and every change is refused. `npm run live` sends the copy; never add enquiries or the database to
+    it. Never set `PORT` or a secret in `.ebextensions`. Check with `npm run test:live` and `scripts/verify-eb-stack.sh`.
+17. **Keep `setDefaultAutoSelectFamily(false)` for the bot.** The first server had a global
     IPv6 address on `ens5` with no IPv6 route, so Node's happy-eyeballs picks
     the IPv6 candidate and times out after 250 ms instead of falling back to
     IPv4 — every Telegram call fails, grammY retries forever, and the bot
     never starts while `/health` still returns 200. It is called at import
-    time in `src/index.ts` (before any socket opens) alongside
-    `NODE_OPTIONS=--dns-result-order=ipv4first` in `.ebextensions`. Diagnose
+    time in `src/index.ts`, before any socket opens. Diagnose
     with the `/health` `probe` and `net` fields — never by SSH, which this
     account cannot do.
 18. **LLM failures are per-model and per-shape; diagnose before swapping
@@ -254,7 +249,8 @@ npm run backup          # manual online SQLite snapshot + prune
 npm run quality         # LIVE: research → content vs the real LLM (uses .env)
 npm run route           # LIVE: free-text intent routing vs the real LLM
 npm run dev             # only with real .env keys
-scripts/verify-eb-stack.sh # Docker: AL2023 + Chromium + full suite, no AWS spend
+npm run test:live       # the live site: pages can be read, every change is refused
+scripts/verify-eb-stack.sh # Docker: the exact live bundle on AL2023, no AWS spend
 ```
 
 When changing content logic, extend `scripts/smoke.ts` (or

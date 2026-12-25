@@ -2,10 +2,12 @@ import "dotenv/config";
 import { z } from "zod";
 
 const envSchema = z.object({
-  TELEGRAM_BOT_TOKEN: z.string().min(1, "TELEGRAM_BOT_TOKEN is required"),
-  TELEGRAM_ADMIN_CHAT_ID: z
-    .string()
-    .min(1, "TELEGRAM_ADMIN_CHAT_ID is required"),
+  /** The live site (src/live.ts): pages can be read, nothing can be changed. */
+  VIEW_ONLY: z.enum(["", "yes"]).default(""),
+
+  // Required, except on the live site: it runs no bot (see loadEnv).
+  TELEGRAM_BOT_TOKEN: z.string().default(""),
+  TELEGRAM_ADMIN_CHAT_ID: z.string().default(""),
 
   LLM_BASE_URL: z.string().url().default("https://api.openai.com/v1"),
   LLM_API_KEY: z.string().default(""),
@@ -92,6 +94,12 @@ function loadEnv(): Env {
       .map((i) => `  - ${i.path.join(".")}: ${i.message}`)
       .join("\n");
     console.error(`Invalid environment configuration:\n${issues}`);
+    console.error("\nCopy .env.example to .env and fill in the values.");
+    process.exit(1);
+  }
+  const missing = parsed.data.VIEW_ONLY ? [] : (["TELEGRAM_BOT_TOKEN", "TELEGRAM_ADMIN_CHAT_ID"] as const).filter((k) => !parsed.data[k]);
+  if (missing.length) {
+    console.error(`Invalid environment configuration:\n${missing.map((k) => `  - ${k}: ${k} is required`).join("\n")}`);
     console.error("\nCopy .env.example to .env and fill in the values.");
     process.exit(1);
   }

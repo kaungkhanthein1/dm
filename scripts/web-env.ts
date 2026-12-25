@@ -20,5 +20,6 @@ process.env.MONTHLY_BUDGET_USD ??= "1000";
 // Nobody listens there: a test must never wake the real model on this computer.
 process.env.TEAM_BASE_URL = "http://127.0.0.1:9/v1";
 process.env.TEAM_WRITES = "";
+process.env.VIEW_ONLY = "";
 
 export {};

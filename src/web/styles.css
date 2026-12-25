@@ -1141,3 +1141,6 @@ div.stage.burmese .stage-slide :is(p, li, td, .claim, .note, h2) { line-height: 
   .with-side { grid-template-columns: minmax(0, 1fr); gap: 36px; }
   .with-side > .beside { position: static; }
 }
+
+/* The live site: a copy to read. */
+.view-only { margin: 0 0 22px; }

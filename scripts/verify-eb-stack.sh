@@ -1,71 +1,44 @@
 #!/usr/bin/env bash
+# Start the exact live bundle on Amazon Linux 2023 with Node 22, like Elastic Beanstalk
+# does, and read its pages. Costs nothing and sends nothing: a stand-in replaces `aws`.
 #
-# Verify the Elastic Beanstalk stack WITHOUT spending money on AWS.
-#
-# Reproduces the server on the official amazonlinux:2023 image: installs the
-# exact package list from .ebextensions/20-chromium.config, the same Node major
-# version as the EB platform, our dependencies, Playwright's Chromium, and then
-# runs the full test suite (which renders real PNGs in that Chromium).
-#
-# If this passes, the only unknown left on AWS is Elastic Beanstalk itself.
-#
-# Usage: scripts/verify-eb-stack.sh
+# Usage: scripts/verify-eb-stack.sh   (needs Docker)
 set -euo pipefail
-
 cd "$(dirname "$0")/.."
 
-# --- package list comes from the deploy config, so the two cannot drift -------
-PKGS=$(awk '
-  /^packages:/            { f = 1; next }
-  f && /^[^ ]/            { exit }
-  f && /^    [A-Za-z0-9]/ { sub(/:.*/, "", $1); print $1 }
-' .ebextensions/20-chromium.config)
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$WORK/app" "$WORK/bucket/co-define/stories/demo"
+# What git holds plus what is not committed yet, minus what .ebignore leaves out.
+git ls-files -co --exclude-standard | grep -vE '^(\.claude|\.elasticbeanstalk|\.git)/' | while read -r f; do [ -f "$f" ] && echo "$f"; done | tar -cf - -T - | tar -xf - -C "$WORK/app"
+echo '{"at":"2026-01-01T00:00:00.000Z"}' > "$WORK/bucket/live.json"
+printf 'goal: Goal\nheadline: It arrived\n' > "$WORK/bucket/co-define/stories/home.yaml"
+printf 'title: Demo story\nline: One line.\nwho: For shops.\nrank: 1\nquestions: [{ id: may, ask: May you?, permission: true }]\ncan: [It works.]\n' > "$WORK/bucket/co-define/stories/demo/story.yaml"
+cat > "$WORK/aws" <<'A'
+#!/bin/sh
+case "$1 $2" in
+  "sts get-caller-identity") echo 123456789012 ;;
+  "s3 cp") cat /bucket/live.json ;;
+  "s3 sync") cp -R /bucket/. "$4"/ && rm -f "$4/live.json" ;;
+esac
+A
+chmod +x "$WORK/aws"
 
-echo "packages: $(echo "$PKGS" | wc -l | tr -d ' ')"
-
-# --- same Node major version as the EB Node.js 22 platform -------------------
-NODE_TARBALL=$(curl -fsSL https://nodejs.org/dist/latest-v22.x/SHASUMS256.txt \
-  | grep -o 'node-v[0-9.]*-linux-'"$(uname -m | sed 's/x86_64/x64/')"'\.tar\.xz' \
-  | head -1)
-echo "node: $NODE_TARBALL"
-
-docker run --rm \
-  -v "$PWD":/src:ro \
-  -v "$PWD/.cache/playwright-linux":/opt/pw \
-  -e NODE_TARBALL="$NODE_TARBALL" \
-  -e PKGS="$PKGS" \
-  -w /work \
-  amazonlinux:2023 \
-  bash -euxo pipefail -c '
-    # tar/xz/gzip are absent from the base image; curl is already there as
-    # curl-minimal and explicitly requesting it would conflict with it.
-    # procps-ng supplies pgrep, which scripts/render-test.ts uses to count
-    # browser processes (tests only — src/ never shells out).
-    dnf -y install --setopt=install_weak_deps=False $PKGS tar xz gzip procps-ng
-
-    curl -fsSL "https://nodejs.org/dist/latest-v22.x/$NODE_TARBALL" \
-      | tar -xJ -C /usr/local --strip-components=1
-    node --version && npm --version
-
-    # Must be exported for BOTH the install and the tests: Playwright resolves
-    # the browser path at launch time, so a value scoped to the install line
-    # alone makes the renderer look in the wrong cache directory.
-    export PLAYWRIGHT_BROWSERS_PATH=/opt/pw
-
-    mkdir -p /work
-    tar --exclude=node_modules --exclude=data --exclude=output \
-        --exclude=.env --exclude=.git --exclude=.ebignore --exclude=.cache \
-        -cf - -C /src . | tar -xf - -C /work
-
-    # The suite writes data/test.db and output/ — same dirs the server creates.
-    mkdir -p /work/data /work/output
-
-    npm install --no-audit --no-fund
-    npx playwright install chromium
-
-    # Full suite: typecheck, smoke, pipeline, and real PNG rendering in the
-    # Chromium that would run on the server.
-    npm test
-  '
-
-echo "AL2023 stack verified."
+docker run --rm --platform "${PLATFORM:-linux/amd64}" -v "$WORK/app:/src:ro" -v "$WORK/bucket:/bucket:ro" -v "$WORK/aws:/usr/local/bin/aws:ro" amazonlinux:2023 bash -c '
+set -eE; trap '\''echo "failed at: $BASH_COMMAND"'\'' ERR
+dnf install -y -q nodejs22 nodejs22-npm tar shadow-utils util-linux >/dev/null 2>&1
+export PATH=/usr/lib/nodejs22/bin:$PATH; command -v node >/dev/null || ln -s "$(ls /usr/bin/node-22)" /usr/bin/node
+node --version
+useradd webapp; mkdir -p /var/app/current /var/app/live/output; cp -R /src/. /var/app/current; cd /var/app/current
+npm install --omit=dev --no-audit --no-fund --loglevel=error || npm-22 install --omit=dev --no-audit --no-fund
+chown -R webapp /var/app
+CMD=$(sed "s/^web: //" Procfile)
+su webapp -s /bin/bash -c "cd /var/app/current; PATH=$PATH VIEW_ONLY=yes AWS_DEFAULT_REGION=ap-southeast-2 OUTPUT_DIR=/var/app/live/output DATABASE_PATH=/var/app/live/empty.db DASHBOARD_PASSWORD=only-in-this-test PORT=8080 exec $CMD" &
+for i in $(seq 60); do sleep 1; curl -fs localhost:8080/health | grep -q "\"copy\":\"2026" && break; done
+curl -fs localhost:8080/health; echo
+curl -s -c /tmp/c -o /dev/null -d password=only-in-this-test localhost:8080/login
+curl -s -b /tmp/c localhost:8080/ | grep -q "It arrived"
+[ "$(curl -s -b /tmp/c -o /dev/null -w "%{http_code}" -X POST localhost:8080/plan/demo)" = 403 ]
+[ "$(curl -s -b /tmp/c -o /dev/null -w "%{http_code}" localhost:8080/enquiries)" = 404 ]
+'
+echo "✅ the live bundle starts on Amazon Linux 2023, shows the copy and refuses changes"

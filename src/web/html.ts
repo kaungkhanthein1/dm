@@ -16,6 +16,7 @@ import { listShows } from "../show/store.js";
 import { listStories } from "../story/store.js";
 import { hasQuotedEvidence } from "../research/evidence.js";
 import { esc, proofLabel, proofLegend, proofList, type ItemState, type ProofItem } from "./labels.js";
+import { copyFrom, mayView, viewOnly } from "./view.js";
 
 export { esc };
 
@@ -314,6 +315,7 @@ function headerBar(s: Shell, active: string, signedIn: boolean): string {
         .join("")
     : `<a href="/" class="on">${esc(s.label)}</a>`;
   const nav = (listStories(activeTenantSlug()).length ? STORY_NAV : listShows(activeTenantSlug()).length ? SHOW_NAV : NAV)
+    .filter(([href]) => !viewOnly() || mayView("GET", href))
     .map(([href, label]) => `<a href="${href}"${on(active === href)}>${label}</a>`)
     .join("");
   return `<header><div class="wrap">
@@ -335,6 +337,13 @@ function headerBar(s: Shell, active: string, signedIn: boolean): string {
 export const readBar = (edit = false): string =>
   `<div class="read-bar" hidden>${edit ? `<button type="button" class="switch" role="switch" aria-checked="false" data-edit-mode>Edit</button>` : ""}<span class="sizes" role="group" aria-label="Text size"><button type="button" data-size="-1" aria-label="Smaller text">A−</button><button type="button" data-size="1" aria-label="Larger text">A+</button></span><button type="button" class="switch" role="switch" aria-checked="false" data-reading>Reading mode</button></div>`;
 
+function viewLine(): string {
+  const at = copyFrom();
+  if (!at) return "";
+  const when = new Date(at).toLocaleString("en-GB", { day: "numeric", month: "long", hour: "2-digit", minute: "2-digit", timeZone: "UTC" });
+  return `<p class="hint view-only">A copy to read, sent ${esc(when)}. Approve and edit on your Mac.</p>`;
+}
+
 export function layout(title: string, body: string, active = "", bodyClass = ""): string {
   const s = shell();
   // The Myanmar subset is 150 KB — only ship it when the page has Burmese.
@@ -350,9 +359,9 @@ ${head(title, s, burmese)}${reads ? `\n${script("")}` : ""}
 </head>
 <body${classes ? ` class="${esc(classes)}"` : ""}>
 ${headerBar(s, active, true)}
-<main class="wrap">${body}</main>
+<main class="wrap">${viewOnly() ? viewLine() : ""}${body}</main>
 <footer class="wrap">${body.includes('class="proof ') ? proofLegend() : ""}
-  <p class="foot-links"><a href="/help">Help</a> <a href="/library">Archive</a> <a href="/jobs">Activity</a> <a href="/logout">Sign out</a> <span>Times are UTC</span></p>
+  <p class="foot-links">${viewOnly() ? "" : `<a href="/help">Help</a> <a href="/library">Archive</a> <a href="/jobs">Activity</a> `}<a href="/logout">Sign out</a> <span>Times are UTC</span></p>
 </footer>
 ${reads ? "" : script(" defer")}
 </body>

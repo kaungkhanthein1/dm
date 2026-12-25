@@ -167,7 +167,7 @@ cp data/backups/dm-agent-YYYY-MM-DD.db data/dm-agent.db
 # 4. Restart the bot/server and verify /health + /status + dashboard.
 ```
 
-> Off-host durability: on Elastic Beanstalk, `/var/app/data` survives redeploys but **not** instance replacement. Sync `<BACKUP_DIR>` to S3 or enable EBS snapshots before relying on it as your sole disaster-recovery copy.
+> Off-host durability: the backup and `output/` are on this Mac only. Copy both to another disk. The live site holds a copy to read, not a backup.
 
 ### Approval queue (inline buttons)
 
@@ -241,91 +241,42 @@ product if needed → OAuth 2 with `w_organization_social` +
 Adapters activate once their env pair is present and `PUBLISHER` is `live`
 (or `webhook`). With `PUBLISHER=dryrun` they never run. Unconfigured adapters simply never run.
 
-## Deployment (AWS Elastic Beanstalk)
+## The live site (AWS Elastic Beanstalk)
 
-The bot long-polls Telegram from a single `t3.micro` in `ap-southeast-2`
-(Node.js 22 platform), so it keeps answering without the Mac awake. The
-existing `tourapp-server` application is untouched.
+The live site is the dashboard only, and only to read. Work is made, edited and approved on the Mac. One command sends a
+copy to the site:
 
-**What ships, and what deliberately doesn't**
+```bash
+npm run live -- --look   # list what would be sent, send nothing
+npm run live             # send it; the site shows it within five minutes
+```
+
+It sends `stories/`, `shows/` and `packs/` of each workspace to the private bucket Elastic Beanstalk already has. Enquiries
+(people's details), the database and every key stay on the Mac. The Telegram bot, the schedule and the AI do not run on
+the site. `npm start` still runs them on the Mac when you want them.
 
 | File | Role |
 |---|---|
-| `.ebignore` | Keeps `.env`, `node_modules/`, `data/` and `output/` out of the source bundle. **Secrets are never uploaded.** |
-| `.ebextensions/10-runtime.config` | Persistent paths (`DATABASE_PATH`/`OUTPUT_DIR` → `/var/app/data`, which survives redeploys), `PLAYWRIGHT_BROWSERS_PATH`, 1 GB swap for Chromium on 1 GB RAM, and a one-time Chromium install to `/opt`. |
-| `.ebextensions/20-chromium.config` | The RPM list Chromium needs. Playwright's `install-deps` only speaks apt, so Amazon Linux 2023 needs these names by hand — each one verified against the `amazonlinux:2023` image. |
+| `Procfile` | Starts `src/live.ts`. |
+| `.ebextensions/live.config` | `VIEW_ONLY=yes` and the folder for the copy. |
+| `.ebignore` | Keeps `.env`, `data/` and `output/` out of the bundle. |
+| `src/web/view.ts` | The list of pages that may be read. Everything else, and every change, is refused. |
 
-**Deploy**
+The one secret on the server is `DASHBOARD_PASSWORD` (`eb setenv`). Never set `PORT`: Elastic Beanstalk gives it.
+`scripts/verify-eb-stack.sh` starts the exact bundle on Amazon Linux 2023 in Docker, at no cost.
+`/health` says when the copy was sent, and `copyError` when a newer one could not be fetched.
 
-```bash
-scripts/verify-eb-stack.sh        # local preflight: same packages, same Node
-                                  #   major, real PNG rendering in Docker —
-                                  #   catches config errors before AWS charges
-eb init dm-agent --region ap-southeast-2 --platform node.js-22   # once
-eb create dm-agent-env --single --instance_type t3.micro --timeout 30 \
-        --envvars TELEGRAM_BOT_TOKEN=… TELEGRAM_ADMIN_CHAT_ID=… \
-                  LLM_BASE_URL=… LLM_API_KEY=… LLM_MODEL=… \
-                  SEARCH_PROVIDER=tavily SEARCH_API_KEY=…   # from .env
-eb deploy
-eb events                          # deploy progress
-eb health                          # per-instance health, no log perms needed
-```
+**Not solved yet:** the address is plain `http`, so the password can be read on the way. Do not reuse that password
+anywhere. The server's role (`aws-elasticbeanstalk-ec2-role`) has `PowerUserAccess`; it needs only
+`AWSElasticBeanstalkWebTier`.
 
-Secrets (`TELEGRAM_*`, `LLM_API_KEY`, `SEARCH_API_KEY`) go in `.env` and are
-passed with `--envvars` / `eb setenv` — never committed, never in
-`.ebextensions`. Add or change them later with `eb setenv KEY=value`, which
-restarts the app.
-
-`eb logs` fails with **403** under the current IAM user (`Chase` has no
-`elasticbeanstalk:RetrieveLogs`), and there is no key pair for `eb ssh`
-(`ec2:CreateKeyPair` is denied too). Read application output this way instead
-— `retrieve-environment-info` returns a pre-signed S3 URL, fetched directly
-with `s3:GetObject`, which the same user does have:
-
-```bash
-aws elasticbeanstalk request-environment-info \
-  --environment-name dm-agent-env --info-type tail --region ap-southeast-2
-aws elasticbeanstalk retrieve-environment-info \
-  --environment-name dm-agent-env --info-type tail --region ap-southeast-2 \
-  --query 'EnvironmentInfo[0].Message' --output text > /tmp/url.txt
-KEY=$(sed 's|https://[^/]*/||' /tmp/url.txt | cut -d'?' -f1)
-aws s3 cp "s3://elasticbeanstalk-ap-southeast-2-544341920404/$KEY" /tmp/tail.log
-grep 'web\[' /tmp/tail.log        # app stdout
-```
-
-The tail is **cached** — if it looks stale, re-run `request-environment-info`
-first, and expect `None` back if a snapshot isn't ready yet.
-
-Four platform behaviours worth knowing before changing anything:
-
-- **Do not set `PORT`.** The platform injects it with the port nginx
-  proxies to; overriding it fails the health check. It comes up as `:8080`.
-- **`/var/app/current` is replaced on every deploy.** The SQLite database
-  and rendered PNGs live in `/var/app/data` for that reason.
-- **Run one long-poller.** Once AWS is polling, stop the local
-  `npm run dev` — two pollers on one token fight over updates.
-- **The box is IPv4-only but has an IPv6 address.** `ens5` carries a global
-  IPv6 with no route, so Node's happy-eyeballs (`autoSelectFamily`, default
-  on since v20) picks the IPv6 candidate for `api.telegram.org` and dies at
-  its 250 ms attempt timeout — grammY then retries forever and the bot never
-  comes online while `/health` stays 200. `src/index.ts` calls
-  `setDefaultAutoSelectFamily(false)` at import time, and
-  `.ebextensions/10-runtime.config` sets `NODE_OPTIONS=--dns-result-order=ipv4first`.
-  Remove either and the bot silently stops. `/health` reports `bot`,
-  `probe` and `net` so this is visible without SSH.
+To go back: deploy the version before this one from the Elastic Beanstalk console. It needs its old keys and still finds
+its data in `/var/app/data`, which the live site does not touch.
 
 ## Continuous deployment (GitHub Actions)
 
-`.github/workflows/deploy.yml` deploys on every push to `main`:
-
-1. `npm ci` + Chromium install
-2. `npm test` — the same full suite as a local deploy (typecheck, smoke,
-   pipeline, render, web, intel). **A red test stops the deploy.**
-3. `eb deploy dm-agent-env` with a unique version label per run
-4. Polls `/health` until the environment reports `ok:true`, fails otherwise
-
-Docs-only pushes (`*.md`) are ignored, and runs are serialized per
-environment — a deploy already in flight is never cancelled halfway.
+`.github/workflows/deploy.yml` deploys on every push to `main`: install, `npm test` (a red test stops the deploy),
+`eb deploy dm-agent-env`, then it waits for `/health`. Pushes that change only `*.md` are ignored.
 
 Required repository secrets (Settings → Secrets and variables → Actions):
 
@@ -398,7 +349,7 @@ over the SQLite history the bot already writes — research briefs, content
 packages, scores, rendered PNGs, approval decisions and publications.
 
 ```bash
-# enable it on Elastic Beanstalk (never commit a real value)
+# on the live site (never commit a real value)
 eb setenv DASHBOARD_PASSWORD='<a long random password>'
 
 # locally

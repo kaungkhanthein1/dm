@@ -28,9 +28,7 @@ All output is evidence-backed, tenant-agnostic in `src/`, and gated in code
 
 ## Open operational items
 
-- **Off-host backup sync on Elastic Beanstalk**: `/var/app/data` survives
-  redeploys but not instance replacement. Sync `BACKUP_DIR` to S3 or enable
-  EBS snapshots before treating it as full disaster recovery.
+- **Off-host backup**: the work and its backup are on the Mac only. The live site holds a copy to read, not a backup.
 - **Burmese search quality**: tracked honestly in [PROOF.md](PROOF.md);
   Burmese-script `searchQueries:` in `channel.yaml` remain essential.
 - **Live provider keys**: keep `.env` out of git and check `npm run proof`

@@ -46,7 +46,7 @@ import {
   sessionCookie,
   verifySession,
 } from "./auth.js";
-import {
+import { layout,
   KIND_LABEL,
   esc,
   errorPage,
@@ -86,6 +86,7 @@ import {
   type TodayData,
   type TodayRow,
 } from "./today.js";
+import { mayView, viewOnly, withoutControls } from "./view.js";
 
 /** Client script, read once at boot like styles.css. Served behind the session. */
 const APP_JS = readFileSync(new URL("./app.js", import.meta.url), "utf8");
@@ -319,7 +320,8 @@ function loginBlocked(now = Date.now()): boolean {
   return loginFailures.length >= 10;
 }
 
-function html(res: ServerResponse, code: number, body: string): void {
+function html(res: ServerResponse, code: number, page: string): void {
+  const body = viewOnly() ? withoutControls(page) : page;
   res.writeHead(code, {
     "content-type": "text/html; charset=utf-8",
     "cache-control": "no-store",
@@ -1348,6 +1350,13 @@ export function createHandler(getSystem: SystemInfo) {
 
       // Every page renders against the workspace this session switched to.
       const ws = activeWorkspace(req.headers.cookie);
+
+      // The live site: one gate in front of everything below, so a new page is closed until it is listed.
+      if (viewOnly()) {
+        setActiveTenant(ws);
+        if (!mayView(req.method, path)) return html(res, req.method === "GET" ? 404 : 403, errorPage(req.method === "GET" ? 404 : 403, "Only on your Mac", "This site shows a copy to read. Open dm on your Mac for this.", "/", "Back to the start"));
+        if (path === "/" && !listStories(ws).length && !listShows(ws).length) return html(res, 200, layout("Nothing here yet", `<h1>Nothing here yet</h1><p class="lead">No copy of this workspace has arrived. On your Mac, run <code>npm run live</code>.</p>`));
+      }
 
       // JSON for app.js: same session, same workspace scope as the pages.
       if (path === "/api/pulse" && req.method === "GET") {
